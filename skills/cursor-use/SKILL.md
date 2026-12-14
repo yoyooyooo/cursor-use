@@ -47,6 +47,7 @@ cursor-use run \
 ```
 
 - Re-invoking `cursor-use run` with the same `--request-id` after a local timeout replays the recorded `agentId`/`runId` without another `POST /v1/agents` and resumes waiting.
+- Instruct the Cloud Agent to write downloadable artifacts under `/opt/cursor/artifacts/<filename>` inside the Cloud VM (exposed by the v1 API as `artifacts/<filename>`). Files written only inside the git checkout are not indexed by `artifacts list`.
 - Empty terminal replies (`emptyResult: true`) fail with `EMPTY_RESULT` and skip `--archive-on-finish` so forensics remain inspectable.
 
 ## Granular launch & modelRoles
@@ -58,6 +59,7 @@ cursor-use agents launch --env <env-name> --model @worker --prompt-file <task-fi
 ```
 
 - `~/.cursor-use/config.json` (version 2) supports OMP-style `modelRoles` (`@worker`, `@planner`, `@reviewer`, `@flash`, `@default`, etc.), ordered fallback arrays, and `:<level>[:fast|slow]` modifiers (`none|minimal|low|medium|high|xhigh|max`) automatically matched against `GET /v1/models` variants.
+- Role candidate arrays fall back automatically across both catalog availability and synchronous pre-creation `usage_limit_exceeded` quota rejections.
 - `--dry-run` checks local input and `modelRoles` offline (`remoteValidated=false`).
 - Default: `autoCreatePR=false`, `workOnCurrentBranch=false`.
 

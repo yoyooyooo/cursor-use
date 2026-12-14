@@ -51,7 +51,7 @@ export class ReceiptStore extends Context.Service<ReceiptStore, {
   readonly prepare: (receipt: Receipt) => Effect.Effect<Receipt, Fault>;
   readonly get: (requestId: string) => Effect.Effect<Receipt, Fault>;
   readonly claim: (requestId: string) => Effect.Effect<boolean, Fault>;
-  readonly update: (requestId: string, patch: Pick<Receipt, "state"> & Partial<Pick<Receipt, "runId" | "error" | "runAttribution" | "resolvedModel" | "delivery" | "terminalStatus" | "archived" | "usage">>) => Effect.Effect<Receipt, Fault>;
+  readonly update: (requestId: string, patch: Pick<Receipt, "state"> & Partial<Pick<Receipt, "agentId" | "runId" | "error" | "runAttribution" | "resolvedModel" | "delivery" | "terminalStatus" | "archived" | "usage">>) => Effect.Effect<Receipt, Fault>;
   readonly recordTelemetryByAgent: (agentId: string, runId: string | undefined, patch: ReceiptTelemetryPatch) => Effect.Effect<number, Fault>;
   readonly list: () => Effect.Effect<ReadonlyArray<Receipt>, Fault>;
 }>()("cursor-use/ReceiptStore") {}
@@ -111,6 +111,9 @@ export function makeReceiptStore(directory: string): typeof ReceiptStore.Service
       const current = get(db, id);
       // A late timeout or a weaker observation cannot erase an accepted submission.
       if (current.state === "submitted") {
+        if (patch.agentId && patch.agentId !== current.agentId) {
+          throw new Fault({ code: "RECEIPT_CONFLICT", message: "A submitted receipt cannot change its agent ID." });
+        }
         if (patch.state !== "submitted") return current;
         const rank = (attribution: Receipt["runAttribution"]) => attribution === "latest-observed" ? 1 : attribution === "operator-selected" ? 2 : 3;
         if (patch.runAttribution && rank(patch.runAttribution) < rank(current.runAttribution)) return current;
