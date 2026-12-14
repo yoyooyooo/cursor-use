@@ -59,13 +59,14 @@ export function streamAgent<E, R>(agentId: string, options: StreamOptions, emit:
             if (event.event === "done" || (event.event === "status" && event.data.status === "ARCHIVED")) closedCleanly = true;
           })),
         ));
-        if (result._tag === "Success") {
-          closedCleanly = true;
+        if (result._tag === "Success" && closedCleanly) {
           break;
         }
-        const error = result.failure;
-        if (outputFailed || !(error instanceof Fault)) return yield* Effect.fail(error);
-        if (!(error.code === "NETWORK_ERROR" || (error.status !== undefined && error.status >= 500))) return yield* Effect.fail(error);
+        if (result._tag === "Failure") {
+          const error = result.failure;
+          if (outputFailed || !(error instanceof Fault)) return yield* Effect.fail(error);
+          if (!(error.code === "NETWORK_ERROR" || (error.status !== undefined && error.status >= 500))) return yield* Effect.fail(error);
+        }
         if (attempt >= reconnects) {
           return yield* Effect.fail(new Fault({
             code: "STREAM_INTERRUPTED",
@@ -75,7 +76,6 @@ export function streamAgent<E, R>(agentId: string, options: StreamOptions, emit:
         }
         yield* emit({ event: "reconnecting", data: { attempt: attempt + 1, lastEventId } });
         yield* Effect.sleep(Math.min(500 * 2 ** attempt, 5000));
-        if (closedCleanly) break;
       }
       return { agentId, ...(status ? { status } : {}), lastEventId, events, connections, historyComplete, retentionSeconds };
     });

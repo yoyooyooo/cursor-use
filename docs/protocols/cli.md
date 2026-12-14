@@ -21,7 +21,7 @@
 | vm up | 目标或 --agent-id/--request-id，可选 --ttl、--ssh-user、--tailscale-tag | 创建、唤醒或零 Token 热顺延租约锁定的云端 VM，自动探测 Tailscale SSH 与 rsync 可达性 |
 | vm list | 可选 --tailscale-tag、--ssh-user、--all | 基于 Tailscale Tag 与 SSH 探测跨机器发现在线云端 VM 与剩余租约秒数 |
 | vm exec | 可选 --agent-id/--request-id、--cwd、--release，`-- <cmd...>` 或 `--command` | 走 Tailscale SSH 零 Token 远程执行命令，附带 120s 滑动租约续期协程 |
-| vm push / vm pull | `<src> <dst>`，可选 --agent-id/--request-id、--delete | 走 rsync（自动降级 scp / S3 artifacts）定向同步文件或目录 |
+| vm push / vm pull | `<src> <dst>`，可选 --agent-id/--request-id、--delete | `vm push` 走 rsync/scp（需 SSH）；`vm pull` 走 rsync/scp，无 SSH 时支持拉取 `/opt/cursor/artifacts/*` S3 产物 |
 | vm ssh | 可选 --agent-id/--request-id、--print | 交互式接入 Tailscale SSH（带滑动续租）或输出连接元数据 JSON |
 | vm down | 可选 --agent-id/--request-id、--pull-artifacts、--archive | 删除租约锁令 Run 自然结束、回写算力遥测、可选拉取 S3 产物并归档 |
 | agents list | --limit, --cursor, --all, --max-pages, --exclude-archived, --pr-url | 有界分页和提供方过滤 |

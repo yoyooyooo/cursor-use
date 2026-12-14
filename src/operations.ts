@@ -59,7 +59,7 @@ export const capabilities = {
     "artifacts list/url/download",
     "bounded pagination",
     "modelRoles (@role aliases, :level/:fast variant matching, fallback chains)",
-    "PR targeting (--pr with optional --ref, mainline-guarded --push-to-ref)",
+    "PR targeting (--pr, mainline-guarded --push-to-ref)",
     "multiple repositories",
     "launch dry-run",
     "follow-up wait",
@@ -229,7 +229,7 @@ function targetMatches(
       const actual = agent.repos![i]!;
       const expectedRepo = normalizeRepoKey(expected.url);
       if (!expectedRepo || expectedRepo !== normalizeRepoKey(actual.url)) return false;
-      if (expected.startingRef && expected.startingRef !== actual.startingRef) return false;
+      if (!expected.prUrl && expected.startingRef && expected.startingRef !== actual.startingRef) return false;
       if (!expected.prUrl && actual.prUrl !== undefined) return false;
       if (expected.prUrl) {
         const expectedPr = normalizePrKey(expected.prUrl);

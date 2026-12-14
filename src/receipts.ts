@@ -171,9 +171,17 @@ export function makeReceiptStore(directory: string): typeof ReceiptStore.Service
       for (const row of rows) {
         const current = parse(row);
         if (current.agentId !== agentId) continue;
+        const mergedVm: ReceiptVm = {
+          ...current.vm,
+          ...vm,
+          updatedAt: vm.updatedAt ?? now,
+        };
+        if ("leaseRunId" in vm && vm.leaseRunId === undefined) {
+          delete (mergedVm as { leaseRunId?: string }).leaseRunId;
+        }
         save(db, {
           ...current,
-          vm: { ...current.vm, ...vm, updatedAt: vm.updatedAt ?? now },
+          vm: mergedVm,
           updatedAt: now,
         });
         updatedCount++;

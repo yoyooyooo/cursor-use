@@ -1,5 +1,5 @@
 import { lstatSync, mkdirSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { Effect } from "effect";
 import { downloadArtifact, type DownloadOptions, type DownloadReceipt } from "./artifact-download.ts";
 import { assertInput, Fault } from "./errors.ts";
@@ -51,8 +51,30 @@ export function resolveSafeArtifactOutput(rootDir: string, artifactPath: string)
     segments.every((seg) => seg.length > 0 && seg !== "." && seg !== ".." && !/[\\\0\r\n]/.test(seg)),
     `Unsafe provider artifact path "${artifactPath}".`,
   );
+  let cursor = rootDir;
+  for (let i = 0; i < segments.length - 1; i++) {
+    cursor = join(cursor, segments[i]!);
+    try {
+      const info = lstatSync(cursor);
+      assertInput(!info.isSymbolicLink() && info.isDirectory(), "Refusing to write artifact through a symlink or non-directory component.");
+    } catch (error) {
+      if (error instanceof Fault) throw error;
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+        mkdirSync(cursor, { mode: 0o700 });
+        continue;
+      }
+      throw new Fault({ code: "LOCAL_FILE_ERROR", message: "Unable to prepare artifact subdirectory safely." });
+    }
+  }
   const destination = join(rootDir, ...segments);
-  mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+  try {
+    const destInfo = lstatSync(destination);
+    if (destInfo.isSymbolicLink()) {
+      throw new Fault({ code: "OUTPUT_EXISTS", message: "Refusing to overwrite an existing symlink at artifact destination." });
+    }
+  } catch (error) {
+    if (error instanceof Fault) throw error;
+  }
   return destination;
 }
 

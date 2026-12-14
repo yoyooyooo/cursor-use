@@ -88,8 +88,8 @@ export function resolveLaunchPlan(input: LaunchInput): {
     "Choose exactly one of --env, --repo, --repos-file, --pr or --scratch.",
   );
   assertInput(
-    input.ref === undefined || ((Boolean(input.repo) || Boolean(input.pr)) && input.ref.trim().length > 0),
-    "--ref requires --repo or --pr and a non-empty reference, not --env or --repos-file.",
+    input.ref === undefined || (Boolean(input.repo) && input.ref.trim().length > 0),
+    "--ref requires --repo and a non-empty reference, not --env, --pr or --repos-file (Cursor resolves PR refs directly from --pr).",
   );
   assertInput(input.mode === undefined || input.mode === "agent" || input.mode === "plan", "Mode must be agent or plan.");
   assertInput(input.name === undefined || (input.name.trim().length > 0 && input.name.length <= 100), "Agent name must contain 1-100 characters.");
@@ -99,7 +99,7 @@ export function resolveLaunchPlan(input: LaunchInput): {
 
   const parsedPr = input.pr !== undefined ? parsePullRequestUrl(input.pr) : undefined;
   const repos: ReadonlyArray<RepositoryInput> | undefined = input.repos
-    ?? (parsedPr ? [{ url: parsedPr.repoUrl, prUrl: parsedPr.prUrl, ...(input.ref ? { startingRef: input.ref } : {}) }] : undefined)
+    ?? (parsedPr ? [{ url: parsedPr.repoUrl, prUrl: parsedPr.prUrl }] : undefined)
     ?? (input.repo !== undefined ? [{ url: input.repo, ...(input.ref ? { startingRef: input.ref } : {}) }] : undefined);
 
   if (input.pushToRef) {

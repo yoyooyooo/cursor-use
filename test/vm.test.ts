@@ -9,6 +9,7 @@ import { deleteAgent, launchBody, listReceipts } from "../src/operations.ts";
 import { makeReceiptStore, ReceiptStore } from "../src/receipts.ts";
 import {
   listVms,
+  normalizeLocalSyncOperand,
   VM_LEASE_EXPIRES_PATH,
   VM_LEASE_JSON_PATH,
   vmDown,
@@ -27,6 +28,8 @@ function makeMockVmHarness(options: {
   readonly localHasRsync?: boolean;
   readonly remoteHasRsync?: boolean;
   readonly sshReachable?: boolean;
+  readonly unreachableHosts?: ReadonlyArray<string>;
+  readonly sseReadyHostOverride?: string;
   readonly interactiveTty?: boolean;
   readonly initialAgentStatus?: string;
 } = {}) {
@@ -140,7 +143,9 @@ function makeMockVmHarness(options: {
       throw new Error(`Unexpected API call: ${method} ${path}`);
     }),
     events: () => {
-      const hostIp = options.sshReachable === false ? "" : "100.88.1.9";
+      const hostIp = options.sseReadyHostOverride !== undefined
+        ? options.sseReadyHostOverride
+        : (options.sshReachable === false ? "" : "100.88.1.9");
       const readyLine = `CURSOR_USE_VM_READY ${JSON.stringify({
         version: 1,
         agentId: latestAgentId,
@@ -162,7 +167,7 @@ function makeMockVmHarness(options: {
     hasLocalBinary: (bin) => Effect.succeed(bin === "rsync" ? (options.localHasRsync ?? true) : true),
     sshExec: ({ host, user, remoteCommand }) => Effect.sync((): ExecResult => {
       sshCalls.push({ host, user, remoteCommand });
-      if (options.sshReachable === false) {
+      if (options.sshReachable === false || options.unreachableHosts?.includes(host)) {
         return { exitCode: 255, stdout: "", stderr: "Connection timed out" };
       }
       const files = ensureHostFiles(host);
@@ -203,9 +208,15 @@ function makeMockVmHarness(options: {
       }
       // Sliding lease bump
       if (remoteCommand.includes("CAND=$((NOW +")) {
+        if (!files.has(VM_LEASE_EXPIRES_PATH)) {
+          return { exitCode: 2, stdout: "", stderr: "" };
+        }
+        const cur = Number(files.get(VM_LEASE_EXPIRES_PATH) ?? "0");
+        if (!(cur > nowEpoch)) {
+          return { exitCode: 2, stdout: "", stderr: "" };
+        }
         const minMatch = remoteCommand.match(/CAND=\$\(\(NOW \+ (\d+)\)\)/);
         const cand = nowEpoch + (minMatch ? Number(minMatch[1]) : 600);
-        const cur = Number(files.get(VM_LEASE_EXPIRES_PATH) ?? "0");
         if (cand > cur) files.set(VM_LEASE_EXPIRES_PATH, String(cand));
         return { exitCode: 0, stdout: "", stderr: "" };
       }
@@ -295,7 +306,15 @@ test("vm up launches with @flash default, stamps Tailscale SSH lease, hot-extend
       sshUser: "ubuntu",
     },
   }));
-  const h = makeMockVmHarness({ home });
+  const h = makeMockVmHarness({
+    home,
+    peers: [{
+      ip: "100.88.1.9",
+      hostName: "cursor-cloud-vm01",
+      online: true,
+      tags: ["tag:cursor-cloud"],
+    }],
+  });
 
   const upRes = await h.run(vmUp({ env: "common", requestId: "vm-e2e-req-1" }));
   expect(upRes).toMatchObject({
@@ -308,14 +327,6 @@ test("vm up launches with @flash default, stamps Tailscale SSH lease, hot-extend
     ttlSeconds: 1800,
   });
   if ("dryRun" in upRes) throw new Error("Expected live launch");
-
-  // Simulate peer now appearing in Tailscale tagged status across machines
-  h.peers.push({
-    ip: "100.88.1.9",
-    hostName: "cursor-cloud-vm01",
-    online: true,
-    tags: ["tag:cursor-cloud"],
-  });
 
   // Stateless vm list discovers the live VM and remaining TTL
   h.setNowEpoch(1_800_000_300);
@@ -344,9 +355,10 @@ test("vm up launches with @flash default, stamps Tailscale SSH lease, hot-extend
   expect(execRes.stdout).toContain("/workspace");
 
   // Zero-ID vm push and vm pull use rsync when both sides have rsync
-  const pushRes = await h.run(vmSync({ direction: "push", source: "./dist", destination: "/tmp/dist" }));
+  const pushRes = await h.run(vmSync({ direction: "push", source: "report:2026.txt", destination: "/tmp/report.txt" }));
   expect(pushRes).toMatchObject({ direction: "push", driver: "rsync", host: "100.88.1.9", tokensBurned: 0 });
-  expect(h.rsyncCalls[0]).toMatchObject({ source: "./dist", destination: "ubuntu@100.88.1.9:/tmp/dist" });
+  // Colon-bearing local filename is prefixed with './' so rsync/scp never treat it as host:path!
+  expect(h.rsyncCalls[0]).toMatchObject({ source: "./report:2026.txt", destination: "ubuntu@100.88.1.9:/tmp/report.txt" });
 
   const pullRes = await h.run(vmSync({ direction: "pull", source: "/tmp/out.json", destination: "./out.json" }));
   expect(pullRes).toMatchObject({ direction: "pull", driver: "rsync", host: "100.88.1.9" });
@@ -382,6 +394,12 @@ test("vm up launches with @flash default, stamps Tailscale SSH lease, hot-extend
   });
   expect(downRes.downloadedArtifacts).toHaveLength(1);
   expect(readFileSync(downRes.downloadedArtifacts[0]!.output, "utf8")).toContain('"version":1');
+
+  // After vm down removed .expires, historical lease.json does NOT resurrect leased=true!
+  const afterDownList = await h.run(listVms());
+  expect(afterDownList.leasedCount).toBe(0);
+  expect(afterDownList.items[0]?.leased).toBe(false);
+  expect(afterDownList.items[0]?.remainingSeconds).toBe(0);
 });
 
 test("vm up degrades gracefully to control-plane-only when Tailscale/SSH is unavailable, and vm pull falls back to S3 artifacts", async () => {
@@ -403,6 +421,11 @@ test("vm up degrades gracefully to control-plane-only when Tailscale/SSH is unav
     destination: targetFile,
   }));
   expect(pulled).toMatchObject({ direction: "pull", driver: "artifacts", agentId: launched.agentId });
+
+  // Explicit vm up on a busy non-SSH agent rejects with CONFLICT (agent_busy) instead of faking an extension
+  let busyErr: unknown;
+  try { await h.run(vmUp({ agentId: launched.agentId, ttlSeconds: 3600 })); } catch (e) { busyErr = e; }
+  expect(busyErr).toMatchObject({ code: "CONFLICT", providerCode: "agent_busy" });
 });
 
 test("zero-ID vm resolution fails closed on 0 VMs or >=2 ambiguous VMs, and wakes archived/frozen VMs via follow-up", async () => {
@@ -412,14 +435,19 @@ test("zero-ID vm resolution fails closed on 0 VMs or >=2 ambiguous VMs, and wake
     version: 2,
     vm: { tailscaleTag: "tag:cursor-cloud" },
   }));
-  const h = makeMockVmHarness({ home, remoteHasRsync: false, initialAgentStatus: "ARCHIVED" });
+  const h = makeMockVmHarness({
+    home,
+    remoteHasRsync: false,
+    initialAgentStatus: "ARCHIVED",
+    unreachableHosts: ["100.88.1.10"],
+  });
 
   // 0 online VMs -> NOT_FOUND
   let zeroError: unknown;
   try { await h.run(vmExec({ argv: ["true"] })); } catch (err) { zeroError = err; }
   expect(zeroError).toMatchObject({ code: "NOT_FOUND", nextStep: "run-vm-up" });
 
-  // 2 online VMs -> AMBIGUOUS_VM
+  // 2 online VMs where 1 refuses SSH STILL fails closed with AMBIGUOUS_VM!
   for (const ip of ["100.88.1.10", "100.88.1.11"]) {
     h.peers.push({ ip, hostName: `vm-${ip}`, online: true, tags: ["tag:cursor-cloud"] });
     h.ensureHostFiles(ip).set(VM_LEASE_EXPIRES_PATH, "1800001800");
@@ -441,33 +469,31 @@ test("zero-ID vm resolution fails closed on 0 VMs or >=2 ambiguous VMs, and wake
   expect(h.scpCalls).toHaveLength(1);
 
   // Waking an ARCHIVED + frozen VM unarchives and sends follow-up
+  h.peers.push({ ip: "100.88.1.9", hostName: "vm-woken", online: true, tags: ["tag:cursor-cloud"] });
   h.setActiveRunStatus("FINISHED");
   const woken = await h.run(vmUp({ agentId: "bc-existing-vm", ttlSeconds: 900 }));
   expect(woken).toMatchObject({ mode: "woken", agentId: "bc-existing-vm", transport: "ssh", syncDriver: "scp" });
   expect(h.apiCalls.some((c) => c.path === "/v1/agents/bc-existing-vm/unarchive")).toBe(true);
 });
 
-test("v0.4.0 --pr combines with --ref, deleteAgent enforces --confirm, and listReceipts filters by limit/state/operation", async () => {
-  const prWithRef = launchBody({
-    prompt: "Review PR head",
+test("SSE CURSOR_USE_VM_READY untrusted host outside Tailscale peers is never SSHed or saved, deleteAgent enforces --confirm, and listReceipts filters", async () => {
+  expect(normalizeLocalSyncOperand("evil.example:payload")).toBe("./evil.example:payload");
+  expect(() => launchBody({
+    prompt: "Disallowed --pr + --ref",
     pr: "https://github.com/yoyooyooo/cursor-use/pull/5",
     ref: "feat/vm-command-suite",
-    pushToRef: true,
-  });
-  expect(prWithRef).toMatchObject({
-    workOnCurrentBranch: true,
-    repos: [{
-      url: "https://github.com/yoyooyooo/cursor-use",
-      prUrl: "https://github.com/yoyooyooo/cursor-use/pull/5",
-      startingRef: "feat/vm-command-suite",
-    }],
-  });
-  expect(() => launchBody({
-    prompt: "Bad mainline push",
-    pr: "https://github.com/yoyooyooo/cursor-use/pull/5",
-    ref: "main",
-    pushToRef: true,
   })).toThrow();
+
+  // Spoofed SSE host not in tailscalePeers() must never receive an SSH call or be saved in receipt
+  const spoofHarness = makeMockVmHarness({
+    sseReadyHostOverride: "198.51.100.77",
+    peers: [],
+  });
+  const spoofLaunch = await spoofHarness.run(vmUp({ scratch: true, requestId: "spoof-host-test" }));
+  expect(spoofLaunch).toMatchObject({ mode: "launched", transport: "control-plane-only", syncDriver: "artifacts" });
+  expect(spoofHarness.sshCalls).toHaveLength(0);
+  const savedSpoofReceipt = await Effect.runPromise(spoofHarness.store.get("spoof-host-test"));
+  expect(savedSpoofReceipt.vm?.host).toBeUndefined();
 
   const h = makeMockVmHarness();
   let unconfirmedErr: unknown;
