@@ -12,7 +12,6 @@
   - `vm up` 三合一幂等确保云端 VM 在线并锁定租约（防 15 分钟 Firecracker 冻结）：新建默认优先选用 `@flash`，对已锁定可达 VM 走 SSH 在 0.2s 内零 Token 热顺延，对休眠或已归档 VM 自动解档并 `follow-up` 唤醒重锁；自动探测本地 Tailscale SSH / `rsync` 可达性，无 Tailscale 环境平滑降级为 `control-plane-only`。
   - `vm list` 支持基于 `vm.tailscaleTag`（`tailscale status --json`）的无状态跨机器在线发现与并发 SSH 租约探测，跨宿主机实时展示剩余秒数与 `agentId` / `requestId`。
   - `vm exec`、`vm push`、`vm pull`、`vm ssh`、`vm down` 在唯一在线 VM 场景下支持省略 ID 自动选中（多台在线时严格返回 `AMBIGUOUS_VM` 拒绝盲猜），并在执行命令或交互 SSH 期间自动每 120s 滑动续期（`max(current, now + 600)`）。
-- 允许 `--pr <pr-url>` 与 `--ref <starting-ref>` 组合，同时保持 `--push-to-ref` 主干分支保护。
 - 新增 `agents delete --agent-id <id> --confirm`、跨 Run 实时流 `agents stream --agent-id <id>` 与 `agents usage --agent-id <id> [--run-id <id>]`。
 - `receipts list` 新增 `--limit`、`--state`、`--operation` 过滤；`runs stream` 与 `agents stream` 支持 `--cursor` 作为 `--after-event` 别名。
 

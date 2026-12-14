@@ -81,6 +81,24 @@ test("streamAgent streams cross-run agent SSE events, stops on ARCHIVED, and res
   );
   expect(emitted.map((e) => e.event)).toEqual(["status", "assistant", "status"]);
   expect(summary).toMatchObject({ agentId, status: "ARCHIVED", lastEventId: "ev-3", events: 3, historyComplete: false });
+
+  // Premature EOF without done/ARCHIVED reconnects and fails with STREAM_INTERRUPTED when exhausted
+  let calls = 0;
+  const eofApi: typeof CursorApi.Service = {
+    request: unexpectedRequest,
+    events: () => {
+      calls++;
+      return Stream.fromIterable([event("status", { agentId, status: "ACTIVE" }, "ev-a")]);
+    },
+  };
+  const interrupted = await Effect.runPromise(
+    Effect.result(streamAgent(agentId, { reconnects: 1 }, () => Effect.void).pipe(Effect.provideService(CursorApi, eofApi))),
+  );
+  expect(interrupted._tag).toBe("Failure");
+  if (interrupted._tag === "Failure") {
+    expect(interrupted.failure.code).toBe("STREAM_INTERRUPTED");
+  }
+  expect(calls).toBe(2);
 });
 
 test("reconnect uses the last emitted event ID without dropping result/done", async () => {

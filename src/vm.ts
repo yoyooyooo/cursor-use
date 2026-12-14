@@ -113,6 +113,14 @@ export function validateLocalSyncPath(path: string): string {
   return path;
 }
 
+export function normalizeLocalSyncOperand(path: string): string {
+  const valid = validateLocalSyncPath(path);
+  if (valid.startsWith("/") || valid.startsWith("./") || valid.startsWith("../") || valid === "." || valid === "..") {
+    return valid;
+  }
+  return `./${valid}`;
+}
+
 export function validateRemoteSyncPath(path: string): string {
   assertInput(
     path.length > 0
@@ -143,10 +151,19 @@ async function runSubprocess(
     stderr: "pipe",
   });
   let timedOut = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let hardReject: ((err: Fault) => void) | undefined;
+  const hardDeadlinePromise = new Promise<never>((_, reject) => {
+    hardReject = reject;
+  });
   const timer = options.timeoutMs
     ? setTimeout(() => {
         timedOut = true;
         try { child.kill(); } catch { /* ignore */ }
+        killTimer = setTimeout(() => {
+          try { child.kill(9); } catch { /* ignore */ }
+          hardReject?.(new Fault({ code: "WAIT_TIMEOUT", message: "Local command execution timed out." }));
+        }, 1_500);
       }, options.timeoutMs)
     : undefined;
 
@@ -176,10 +193,13 @@ async function runSubprocess(
   };
 
   try {
-    const [exitCode, stdout, stderr] = await Promise.all([
-      child.exited,
-      readAndMirror(child.stdout, options.streamRaw ? process.stdout : undefined),
-      readAndMirror(child.stderr, options.streamRaw ? process.stderr : undefined),
+    const [exitCode, stdout, stderr] = await Promise.race([
+      Promise.all([
+        child.exited,
+        readAndMirror(child.stdout, options.streamRaw ? process.stdout : undefined),
+        readAndMirror(child.stderr, options.streamRaw ? process.stderr : undefined),
+      ]),
+      ...(options.timeoutMs ? [hardDeadlinePromise] : []),
     ]);
     if (timedOut) {
       throw new Fault({ code: "WAIT_TIMEOUT", message: "Local command execution timed out." });
@@ -187,8 +207,9 @@ async function runSubprocess(
     return { exitCode, stdout, stderr };
   } finally {
     if (timer) clearTimeout(timer);
+    if (killTimer) clearTimeout(killTimer);
     if (child.exitCode === null) {
-      try { child.kill(); } catch { /* ignore */ }
+      try { child.kill(9); } catch { /* ignore */ }
     }
   }
 }
@@ -346,11 +367,13 @@ export function buildVmLeasePrompt(options: {
     "fi",
     "NOW=$(date +%s)",
     `EXP=$((NOW + ${options.ttlSeconds}))`,
-    `printf '%s\\n' "$EXP" > ${VM_LEASE_EXPIRES_PATH}.tmp && mv ${VM_LEASE_EXPIRES_PATH}.tmp ${VM_LEASE_EXPIRES_PATH}`,
+    `printf '%s\\n' "$EXP" > ${VM_LEASE_EXPIRES_PATH}.tmp`,
+    `mv ${VM_LEASE_EXPIRES_PATH}.tmp ${VM_LEASE_EXPIRES_PATH}`,
     "HOST_NAME=$(uname -n 2>/dev/null || hostname || echo vm)",
     "CUR_USER=$(id -un 2>/dev/null || echo ubuntu)",
     `READY_JSON=$(printf '{"version":1,"agentId":%s,"requestId":%s,"environmentName":%s,"target":%s,"host":"%s","hostname":"%s","user":"%s","startedAtEpoch":%s,"expiresAtEpoch":%s,"ttlSeconds":${options.ttlSeconds}}' ${shellQuote(JSON.stringify(meta.agentId))} ${shellQuote(JSON.stringify(meta.requestId))} ${shellQuote(JSON.stringify(meta.environmentName))} ${shellQuote(JSON.stringify(meta.target))} "$TS_IP" "$HOST_NAME" "$CUR_USER" "$NOW" "$EXP")`,
-    `printf '%s\\n' "$READY_JSON" > ${VM_LEASE_JSON_PATH}.tmp && mv ${VM_LEASE_JSON_PATH}.tmp ${VM_LEASE_JSON_PATH}`,
+    `printf '%s\\n' "$READY_JSON" > ${VM_LEASE_JSON_PATH}.tmp`,
+    `mv ${VM_LEASE_JSON_PATH}.tmp ${VM_LEASE_JSON_PATH}`,
     `cp -f ${VM_LEASE_JSON_PATH} ${VM_ARTIFACT_LEASE_PATH} 2>/dev/null || true`,
     "printf 'CURSOR_USE_VM_READY %s\\n' \"$READY_JSON\"",
   ].join("\n");
@@ -491,7 +514,7 @@ function probePeerOverSsh(host: string, sshUser: string, connectTimeoutSeconds: 
         };
       }
     } catch { /* ignore malformed lease json */ }
-    const effectiveExpires = expNum ?? lease?.expiresAtEpoch;
+    const effectiveExpires = expNum;
     return {
       reachable: true as const,
       nowEpoch,
@@ -534,13 +557,15 @@ function stampVmLeaseOverSsh(options: {
       "mkdir -p /opt/cursor/artifacts",
       "NOW=$(date +%s)",
       `EXP=$((NOW + ${options.ttlSeconds}))`,
-      `printf '%s\\n' "$EXP" > ${VM_LEASE_EXPIRES_PATH}.tmp && mv ${VM_LEASE_EXPIRES_PATH}.tmp ${VM_LEASE_EXPIRES_PATH}`,
+      `printf '%s\\n' "$EXP" > ${VM_LEASE_EXPIRES_PATH}.tmp`,
+      `mv ${VM_LEASE_EXPIRES_PATH}.tmp ${VM_LEASE_EXPIRES_PATH}`,
       "HOST_NAME=$(uname -n 2>/dev/null || hostname || echo vm)",
       "HAS_RSYNC=0; command -v rsync >/dev/null 2>&1 && HAS_RSYNC=1",
       `BASE=$(printf '%s' '${payloadB64}' | base64 -d)`,
       "CLEAN_HOST=$(printf '%s' \"$HOST_NAME\" | tr -cd 'A-Za-z0-9._-')",
       "STAMP=\"${BASE%\\}},\\\"hostname\\\":\\\"$CLEAN_HOST\\\",\\\"startedAtEpoch\\\":$NOW,\\\"expiresAtEpoch\\\":$EXP}\"",
-      `printf '%s\\n' "$STAMP" > ${VM_LEASE_JSON_PATH}.tmp && mv ${VM_LEASE_JSON_PATH}.tmp ${VM_LEASE_JSON_PATH}`,
+      `printf '%s\\n' "$STAMP" > ${VM_LEASE_JSON_PATH}.tmp`,
+      `mv ${VM_LEASE_JSON_PATH}.tmp ${VM_LEASE_JSON_PATH}`,
       `cp -f ${VM_LEASE_JSON_PATH} ${VM_ARTIFACT_LEASE_PATH} 2>/dev/null || true`,
       "printf 'NOW=%s\\nEXP=%s\\nHOST=%s\\nRSYNC=%s\\n' \"$NOW\" \"$EXP\" \"$HOST_NAME\" \"$HAS_RSYNC\"",
     ].join("\n");
@@ -578,21 +603,26 @@ function bumpSlidingLeaseOverSsh(host: string, sshUser: string, minRemainingSeco
   return Effect.gen(function* () {
     const transport = yield* VmTransport;
     const script = [
+      "set -eu",
+      `[ -f ${VM_LEASE_EXPIRES_PATH} ] || exit 2`,
       "NOW=$(date +%s)",
-      `CAND=$((NOW + ${minRemainingSeconds}))`,
       `CUR=$(cat ${VM_LEASE_EXPIRES_PATH} 2>/dev/null || echo 0)`,
-      "case \"$CUR\" in ''|*[!0-9]*) CUR=0 ;; esac",
+      "case \"$CUR\" in ''|*[!0-9]*) exit 2 ;; esac",
+      "[ \"$CUR\" -gt \"$NOW\" ] || exit 2",
+      `CAND=$((NOW + ${minRemainingSeconds}))`,
       "if [ \"$CAND\" -gt \"$CUR\" ]; then",
-      `  printf '%s\\n' "$CAND" > ${VM_LEASE_EXPIRES_PATH}.tmp && mv ${VM_LEASE_EXPIRES_PATH}.tmp ${VM_LEASE_EXPIRES_PATH}`,
+      `  printf '%s\\n' "$CAND" > ${VM_LEASE_EXPIRES_PATH}.tmp`,
+      `  mv ${VM_LEASE_EXPIRES_PATH}.tmp ${VM_LEASE_EXPIRES_PATH}`,
       "fi",
     ].join("\n");
-    yield* Effect.ignore(transport.sshExec({
+    const res = yield* Effect.result(transport.sshExec({
       host,
       user: sshUser,
       remoteCommand: `sh -c ${shellQuote(script)}`,
       connectTimeoutSeconds,
       timeoutSeconds: Math.max(connectTimeoutSeconds + 4, 8),
     }));
+    return res._tag === "Success" && res.success.exitCode === 0;
   });
 }
 
@@ -603,12 +633,20 @@ function withSlidingLeaseRenewal<A, E, R>(
   body: Effect.Effect<A, E, R>,
   intervalMs = 120_000,
   minRemainingSeconds = 600,
-): Effect.Effect<A, E, R | VmTransport> {
+): Effect.Effect<A, E | Fault, R | VmTransport> {
   return Effect.scoped(Effect.gen(function* () {
-    yield* bumpSlidingLeaseOverSsh(host, sshUser, minRemainingSeconds, connectTimeoutSeconds);
+    const initialOk = yield* bumpSlidingLeaseOverSsh(host, sshUser, minRemainingSeconds, connectTimeoutSeconds);
+    if (!initialOk) {
+      return yield* Effect.fail(new Fault({
+        code: "VM_LEASE_INACTIVE",
+        message: "Target Cloud VM does not have an active lease file; run `cursor-use vm up` before protected execution.",
+        nextStep: "run-vm-up",
+        details: { host },
+      }));
+    }
     const renewLoop = Effect.forever(
       Effect.sleep(intervalMs).pipe(
-        Effect.andThen(bumpSlidingLeaseOverSsh(host, sshUser, minRemainingSeconds, connectTimeoutSeconds)),
+        Effect.andThen(Effect.ignore(bumpSlidingLeaseOverSsh(host, sshUser, minRemainingSeconds, connectTimeoutSeconds))),
       ),
     );
     const fiber = yield* Effect.forkScoped(renewLoop);
@@ -719,7 +757,9 @@ export function listVms(options: VmListOptions = {}) {
       }
       const agentId = probe.lease?.agentId ?? cachedByHost?.agentId;
       const cachedByAgent = agentId ? receiptByAgent.get(agentId) : undefined;
-      const cached = cachedByAgent ?? cachedByHost;
+      const cached = probe.lease?.agentId
+        ? cachedByAgent
+        : (cachedByAgent ?? cachedByHost);
       const remainingSeconds = probe.expiresAtEpoch !== undefined
         ? Math.max(0, probe.expiresAtEpoch - probe.nowEpoch)
         : 0;
@@ -732,8 +772,8 @@ export function listVms(options: VmListOptions = {}) {
           sshUser,
           transport: "ssh",
           syncDriver,
-          ...(probe.expiresAtEpoch !== undefined ? { expiresAtEpoch: probe.expiresAtEpoch } : {}),
-          ...(probe.lease?.runId ? { leaseRunId: probe.lease.runId } : {}),
+          expiresAtEpoch: leased && probe.expiresAtEpoch !== undefined ? probe.expiresAtEpoch : 0,
+          leaseRunId: probe.lease?.runId,
         }));
       }
       return {
@@ -788,6 +828,14 @@ type ResolvedVmTarget = {
   readonly remoteHostname?: string | undefined;
 };
 
+function isVerifiedTailscalePeerHost(
+  peers: ReadonlyArray<TailscalePeer>,
+  host: string,
+  tailscaleTag?: string | undefined,
+): boolean {
+  return peers.some((p) => p.online && p.ip === host && (!tailscaleTag || p.tags.includes(tailscaleTag)));
+}
+
 function resolveTargetVm(selector: {
   readonly agentId?: string | undefined;
   readonly requestId?: string | undefined;
@@ -809,6 +857,8 @@ function resolveTargetVm(selector: {
 
     const store = yield* ReceiptStore;
     const receipts = yield* store.list();
+    const transport = yield* VmTransport;
+    const peers = yield* transport.tailscalePeers();
     const discovered = yield* listVms({ tailscaleTag: selector.tailscaleTag, sshUser: selector.sshUser });
 
     if (selector.agentId !== undefined) {
@@ -831,10 +881,12 @@ function resolveTargetVm(selector: {
         } satisfies ResolvedVmTarget;
       }
       const cached = receipts.find((r) => r.agentId === selector.agentId);
-      if (cached?.vm?.host) {
+      if (cached?.vm?.host && isVerifiedTailscalePeerHost(peers, cached.vm.host, selector.tailscaleTag)) {
         const probe = yield* probePeerOverSsh(cached.vm.host, selector.sshUser, selector.connectTimeoutSeconds);
-        if (probe.reachable && (!probe.lease?.agentId || probe.lease.agentId === selector.agentId)) {
-          const transport = yield* VmTransport;
+        if (
+          probe.reachable
+          && (probe.lease?.agentId === selector.agentId || (cached.requestId && probe.lease?.requestId === cached.requestId))
+        ) {
           const localHasRsync = yield* transport.hasLocalBinary("rsync");
           const rem = probe.expiresAtEpoch !== undefined ? Math.max(0, probe.expiresAtEpoch - probe.nowEpoch) : 0;
           return {
@@ -860,7 +912,7 @@ function resolveTargetVm(selector: {
         requestId: cached?.requestId,
         environmentName: cached?.environmentName,
         target: cached?.target,
-        host: cached?.vm?.host,
+        host: undefined,
         sshUser: selector.sshUser,
         sshReachable: false,
         syncDriver: "artifacts",
@@ -907,10 +959,12 @@ function resolveTargetVm(selector: {
           remoteHostname: byAgentLive.remoteHostname,
         } satisfies ResolvedVmTarget;
       }
-      if (localReceipt.vm?.host) {
+      if (localReceipt.vm?.host && isVerifiedTailscalePeerHost(peers, localReceipt.vm.host, selector.tailscaleTag)) {
         const probe = yield* probePeerOverSsh(localReceipt.vm.host, selector.sshUser, selector.connectTimeoutSeconds);
-        if (probe.reachable && (!probe.lease?.agentId || probe.lease.agentId === localReceipt.agentId)) {
-          const transport = yield* VmTransport;
+        if (
+          probe.reachable
+          && (probe.lease?.agentId === localReceipt.agentId || probe.lease?.requestId === localReceipt.requestId)
+        ) {
           const localHasRsync = yield* transport.hasLocalBinary("rsync");
           const rem = probe.expiresAtEpoch !== undefined ? Math.max(0, probe.expiresAtEpoch - probe.nowEpoch) : 0;
           return {
@@ -936,7 +990,7 @@ function resolveTargetVm(selector: {
         requestId: localReceipt.requestId,
         environmentName: localReceipt.environmentName,
         target: localReceipt.target,
-        host: localReceipt.vm?.host,
+        host: undefined,
         sshUser: selector.sshUser,
         sshReachable: false,
         syncDriver: "artifacts",
@@ -945,7 +999,7 @@ function resolveTargetVm(selector: {
       } satisfies ResolvedVmTarget;
     }
 
-    const onlineVms = discovered.items.filter((vm) => vm.online && vm.sshReachable);
+    const onlineVms = discovered.items.filter((vm) => vm.online);
     if (onlineVms.length === 0) {
       return yield* Effect.fail(new Fault({
         code: "NOT_FOUND",
@@ -962,6 +1016,7 @@ function resolveTargetVm(selector: {
           candidates: onlineVms.map((v) => ({
             host: v.host,
             hostName: v.hostName,
+            sshReachable: v.sshReachable,
             agentId: v.agentId,
             requestId: v.requestId,
             leased: v.leased,
@@ -998,6 +1053,7 @@ function waitForVmReady(options: {
   readonly connectTimeoutSeconds: number;
   readonly timeoutSeconds: number;
   readonly preExistingHosts: ReadonlySet<string>;
+  readonly minStartedAtEpoch: number;
 }) {
   return Effect.scoped(Effect.gen(function* () {
     const api = yield* CursorApi;
@@ -1011,7 +1067,13 @@ function waitForVmReady(options: {
       Stream.runForEach((event) => Effect.gen(function* () {
         const marker = extractReadyMarkerFromValue(event.data);
         if (marker) {
-          yield* Deferred.succeed(found, { readyMeta: marker, host: marker.host });
+          if (marker.agentId && marker.agentId !== options.agentId) return;
+          if (marker.requestId && options.requestId && marker.requestId !== options.requestId) return;
+          const peers = yield* transport.tailscalePeers();
+          const verifiedHost = marker.host && isVerifiedTailscalePeerHost(peers, marker.host, options.tailscaleTag)
+            ? marker.host
+            : undefined;
+          yield* Deferred.succeed(found, { readyMeta: marker, host: verifiedHost });
           return;
         }
         if ((event.event === "status" || event.event === "result") && typeof event.data.status === "string") {
@@ -1030,7 +1092,6 @@ function waitForVmReady(options: {
 
     const pollWatcher = Effect.gen(function* () {
       const deadline = (yield* Clock.currentTimeMillis) + options.timeoutSeconds * 1000;
-      let runningPolls = 0;
       while ((yield* Clock.currentTimeMillis) < deadline) {
         const runRes = yield* Effect.result(operations.getRun(options.agentId, options.runId));
         if (runRes._tag === "Success") {
@@ -1043,37 +1104,21 @@ function waitForVmReady(options: {
             }));
             return;
           }
-          if (run.status === "RUNNING" || run.status === "WAITING_FOR_BACKGROUND_WORK") {
-            runningPolls++;
-          }
         }
-        if (options.tailscaleTag) {
-          const peers = yield* transport.tailscalePeers();
-          const taggedOnline = peers.filter((p) => p.online && p.tags.includes(options.tailscaleTag!));
-          for (const peer of taggedOnline) {
-            const probe = yield* probePeerOverSsh(peer.ip, options.sshUser, options.connectTimeoutSeconds);
-            if (!probe.reachable) continue;
-            const matchesAgent = probe.lease?.agentId === options.agentId;
-            const matchesReq = Boolean(options.requestId && probe.lease?.requestId === options.requestId);
-            if (matchesAgent || matchesReq) {
-              yield* Deferred.succeed(found, { readyMeta: probe.lease, host: peer.ip });
-              return;
-            }
-          }
-        } else if (runningPolls >= 3) {
-          // When neither SSE marker nor tailscaleTag is available in offline/mocked harnesses,
-          // allow control-plane-only readiness once the run is confirmed active.
-          const doneAlready = yield* Deferred.isDone(found);
-          if (!doneAlready) {
-            const peers = yield* transport.tailscalePeers();
-            const newPeer = peers.find((p) => p.online && !options.preExistingHosts.has(p.ip));
-            if (newPeer) {
-              const probe = yield* probePeerOverSsh(newPeer.ip, options.sshUser, options.connectTimeoutSeconds);
-              if (probe.reachable && (probe.lease?.agentId === options.agentId || (options.requestId && probe.lease?.requestId === options.requestId))) {
-                yield* Deferred.succeed(found, { readyMeta: probe.lease, host: newPeer.ip });
-                return;
-              }
-            }
+        const peers = yield* transport.tailscalePeers();
+        const candidates = options.tailscaleTag
+          ? peers.filter((p) => p.online && p.tags.includes(options.tailscaleTag!))
+          : peers.filter((p) => p.online && !options.preExistingHosts.has(p.ip));
+        for (const peer of candidates) {
+          const probe = yield* probePeerOverSsh(peer.ip, options.sshUser, options.connectTimeoutSeconds);
+          if (!probe.reachable || probe.expiresAtEpoch === undefined || probe.expiresAtEpoch <= probe.nowEpoch) continue;
+          const matchesAgent = probe.lease?.agentId === options.agentId;
+          const matchesReq = Boolean(options.requestId && probe.lease?.requestId === options.requestId);
+          const freshForThisRun = probe.lease?.runId === options.runId
+            || (probe.lease?.startedAtEpoch !== undefined && probe.lease.startedAtEpoch >= options.minStartedAtEpoch);
+          if ((matchesAgent || matchesReq) && freshForThisRun) {
+            yield* Deferred.succeed(found, { readyMeta: probe.lease, host: peer.ip });
+            return;
           }
         }
         yield* Effect.sleep(2_000);
@@ -1085,7 +1130,11 @@ function waitForVmReady(options: {
     const outcome = yield* Deferred.await(found).pipe(
       Effect.timeoutOrElse({
         duration: options.timeoutSeconds * 1000,
-        orElse: () => Effect.succeed({ readyMeta: undefined, host: undefined }),
+        orElse: () => Effect.fail(new Fault({
+          code: "WAIT_TIMEOUT",
+          message: "Timed out waiting for the Cloud VM lease handshake (CURSOR_USE_VM_READY). The remote run was not cancelled.",
+          details: { agentId: options.agentId, runId: options.runId },
+        })),
       }),
       Effect.ensuring(Fiber.interrupt(sseFiber)),
       Effect.ensuring(Fiber.interrupt(pollFiber)),
@@ -1213,6 +1262,7 @@ export function vmUp(options: VmUpLaunchOptions) {
       });
       const prePeers = yield* transport.tailscalePeers();
       const preExistingHosts = new Set(prePeers.filter((p) => p.online).map((p) => p.ip));
+      const minStartedAtEpoch = Math.floor(Date.now() / 1000) - 5;
       const targetSummary = options.env ?? options.pr ?? options.repo ?? (options.repos ? "multiple-repositories" : "scratch");
       const prompt = buildVmLeasePrompt({
         ttlSeconds,
@@ -1251,48 +1301,56 @@ export function vmUp(options: VmUpLaunchOptions) {
         }));
       }
 
-      // If this request-id was replayed and is already SSH-reachable, hot-extend immediately at 0 tokens!
-      if ("replayed" in launched && launched.replayed && receipt.vm?.host) {
-        const stampedReplay = yield* stampVmLeaseOverSsh({
-          host: receipt.vm.host,
-          sshUser,
-          connectTimeoutSeconds,
-          ttlSeconds,
-          agentId,
-          runId,
-          requestId: receipt.requestId,
-          environmentName: options.env ?? receipt.environmentName,
-          target: receipt.target,
-        });
-        if (stampedReplay.reachable) {
-          const vmRecord: ReceiptVm = {
+      // If this request-id was replayed, verify both an active run AND a live SSH lease before hot-extending!
+      if ("replayed" in launched && launched.replayed && receipt.vm?.host && isVerifiedTailscalePeerHost(prePeers, receipt.vm.host, tailscaleTag)) {
+        const replayRun = yield* Effect.result(operations.getRun(agentId, runId));
+        const replayProbe = yield* probePeerOverSsh(receipt.vm.host, sshUser, connectTimeoutSeconds);
+        const liveReplayLease = replayProbe.reachable
+          && replayProbe.expiresAtEpoch !== undefined
+          && replayProbe.expiresAtEpoch > replayProbe.nowEpoch
+          && (replayProbe.lease?.agentId === agentId || replayProbe.lease?.requestId === receipt.requestId);
+        if (replayRun._tag === "Success" && operations.activeRunStatuses.has(replayRun.success.status) && liveReplayLease) {
+          const stampedReplay = yield* stampVmLeaseOverSsh({
             host: receipt.vm.host,
-            hostname: stampedReplay.remoteHostname,
             sshUser,
-            transport: "ssh",
-            syncDriver: stampedReplay.syncDriver,
-            expiresAtEpoch: stampedReplay.expiresAtEpoch,
-            leaseRunId: runId,
-          };
-          yield* Effect.ignore(store.recordVmByAgent(agentId, vmRecord));
-          return {
-            mode: "extended" as const,
-            replayed: true,
-            tokensBurned: 0,
+            connectTimeoutSeconds,
+            ttlSeconds,
             agentId,
             runId,
             requestId: receipt.requestId,
-            resolvedModel: receipt.resolvedModel,
-            transport: "ssh" as const,
-            syncDriver: stampedReplay.syncDriver,
-            host: receipt.vm.host,
-            hostname: stampedReplay.remoteHostname,
-            sshUser,
-            ttlSeconds,
-            expiresAtEpoch: stampedReplay.expiresAtEpoch,
-            expiresAt: new Date(stampedReplay.expiresAtEpoch * 1000).toISOString(),
-            remainingSeconds: Math.max(0, stampedReplay.expiresAtEpoch - stampedReplay.nowEpoch),
-          };
+            environmentName: options.env ?? receipt.environmentName,
+            target: receipt.target,
+          });
+          if (stampedReplay.reachable) {
+            const vmRecord: ReceiptVm = {
+              host: receipt.vm.host,
+              hostname: stampedReplay.remoteHostname,
+              sshUser,
+              transport: "ssh",
+              syncDriver: stampedReplay.syncDriver,
+              expiresAtEpoch: stampedReplay.expiresAtEpoch,
+              leaseRunId: runId,
+            };
+            yield* Effect.ignore(store.recordVmByAgent(agentId, vmRecord));
+            return {
+              mode: "extended" as const,
+              replayed: true,
+              tokensBurned: 0,
+              agentId,
+              runId,
+              requestId: receipt.requestId,
+              resolvedModel: receipt.resolvedModel,
+              transport: "ssh" as const,
+              syncDriver: stampedReplay.syncDriver,
+              host: receipt.vm.host,
+              hostname: stampedReplay.remoteHostname,
+              sshUser,
+              ttlSeconds,
+              expiresAtEpoch: stampedReplay.expiresAtEpoch,
+              expiresAt: new Date(stampedReplay.expiresAtEpoch * 1000).toISOString(),
+              remainingSeconds: Math.max(0, stampedReplay.expiresAtEpoch - stampedReplay.nowEpoch),
+            };
+          }
         }
       }
 
@@ -1305,12 +1363,16 @@ export function vmUp(options: VmUpLaunchOptions) {
         connectTimeoutSeconds,
         timeoutSeconds,
         preExistingHosts,
+        minStartedAtEpoch,
       });
 
-      const candidateHost = ready.host ?? ready.readyMeta?.host;
-      if (candidateHost) {
+      const latestPeers = yield* transport.tailscalePeers();
+      const verifiedHost = ready.host && isVerifiedTailscalePeerHost(latestPeers, ready.host, tailscaleTag)
+        ? ready.host
+        : undefined;
+      if (verifiedHost) {
         const stamped = yield* stampVmLeaseOverSsh({
-          host: candidateHost,
+          host: verifiedHost,
           sshUser,
           connectTimeoutSeconds,
           ttlSeconds,
@@ -1322,7 +1384,7 @@ export function vmUp(options: VmUpLaunchOptions) {
         });
         if (stamped.reachable) {
           const vmRecord: ReceiptVm = {
-            host: candidateHost,
+            host: verifiedHost,
             hostname: stamped.remoteHostname,
             sshUser,
             transport: "ssh",
@@ -1340,7 +1402,7 @@ export function vmUp(options: VmUpLaunchOptions) {
             resolvedModel: receipt.resolvedModel,
             transport: "ssh" as const,
             syncDriver: stamped.syncDriver,
-            host: candidateHost,
+            host: verifiedHost,
             hostname: stamped.remoteHostname,
             sshUser,
             ttlSeconds,
@@ -1353,7 +1415,6 @@ export function vmUp(options: VmUpLaunchOptions) {
 
       const fallbackExpires = ready.readyMeta?.expiresAtEpoch ?? (Math.floor(Date.now() / 1000) + ttlSeconds);
       yield* Effect.ignore(store.recordVmByAgent(agentId, {
-        ...(candidateHost ? { host: candidateHost } : {}),
         ...(ready.readyMeta?.hostname ? { hostname: ready.readyMeta.hostname } : {}),
         sshUser,
         transport: "control-plane-only",
@@ -1370,7 +1431,6 @@ export function vmUp(options: VmUpLaunchOptions) {
         resolvedModel: receipt.resolvedModel,
         transport: "control-plane-only" as const,
         syncDriver: "artifacts" as const,
-        ...(candidateHost ? { host: candidateHost } : {}),
         ...(ready.readyMeta?.hostname ? { hostname: ready.readyMeta.hostname } : {}),
         sshUser,
         ttlSeconds,
@@ -1449,25 +1509,17 @@ export function vmUp(options: VmUpLaunchOptions) {
     if (agent.latestRunId) {
       const currentRun = yield* Effect.result(operations.getRun(agent.id, agent.latestRunId));
       if (currentRun._tag === "Success" && operations.activeRunStatuses.has(currentRun.success.status)) {
-        const fallbackExpires = Math.floor(Date.now() / 1000) + ttlSeconds;
-        return {
-          mode: "extended" as const,
-          tokensBurned: 0,
-          agentId: target.agentId,
-          runId: currentRun.success.id,
-          ...(target.requestId ? { requestId: target.requestId } : {}),
-          transport: "control-plane-only" as const,
-          syncDriver: "artifacts" as const,
-          sshUser,
-          ttlSeconds,
-          expiresAtEpoch: fallbackExpires,
-          expiresAt: new Date(fallbackExpires * 1000).toISOString(),
-          remainingSeconds: ttlSeconds,
-        };
+        return yield* Effect.fail(new Fault({
+          code: "CONFLICT",
+          providerCode: "agent_busy",
+          message: "Agent has an active run without a live SSH lease file; cannot hot-extend without SSH or queue a follow-up while busy.",
+          details: { agentId: target.agentId, runId: currentRun.success.id, status: currentRun.success.status },
+        }));
       }
     }
     const prePeers = yield* transport.tailscalePeers();
     const preExistingHosts = new Set(prePeers.filter((p) => p.online && p.ip !== target.host).map((p) => p.ip));
+    const minStartedAtEpoch = Math.floor(Date.now() / 1000) - 5;
     const wakePrompt = buildVmLeasePrompt({
       ttlSeconds,
       requestId: target.requestId,
@@ -1500,11 +1552,15 @@ export function vmUp(options: VmUpLaunchOptions) {
       connectTimeoutSeconds,
       timeoutSeconds,
       preExistingHosts,
+      minStartedAtEpoch,
     });
-    const candidateHost = ready.host ?? ready.readyMeta?.host ?? target.host;
-    if (candidateHost) {
+    const latestPeers = yield* transport.tailscalePeers();
+    const verifiedWakeHost = [ready.host, target.host].find(
+      (h): h is string => Boolean(h && isVerifiedTailscalePeerHost(latestPeers, h, tailscaleTag)),
+    );
+    if (verifiedWakeHost) {
       const stamped = yield* stampVmLeaseOverSsh({
-        host: candidateHost,
+        host: verifiedWakeHost,
         sshUser,
         connectTimeoutSeconds,
         ttlSeconds,
@@ -1516,7 +1572,7 @@ export function vmUp(options: VmUpLaunchOptions) {
       });
       if (stamped.reachable) {
         yield* Effect.ignore(store.recordVmByAgent(target.agentId, {
-          host: candidateHost,
+          host: verifiedWakeHost,
           hostname: stamped.remoteHostname,
           sshUser,
           transport: "ssh",
@@ -1531,7 +1587,7 @@ export function vmUp(options: VmUpLaunchOptions) {
           requestId: target.requestId ?? followed.receipt.requestId,
           transport: "ssh" as const,
           syncDriver: stamped.syncDriver,
-          host: candidateHost,
+          host: verifiedWakeHost,
           hostname: stamped.remoteHostname,
           sshUser,
           ttlSeconds,
@@ -1567,8 +1623,17 @@ function ensureSshTargetReady(selector: {
 }) {
   return Effect.gen(function* () {
     const resolved = yield* resolveTargetVm(selector);
-    if (resolved.sshReachable && resolved.host) return resolved;
+    if (resolved.sshReachable && resolved.host && resolved.leased) {
+      return { target: resolved, woken: false };
+    }
     if (resolved.agentId && process.env.CURSOR_API_KEY) {
+      const agentRes = yield* Effect.result(operations.getAgent(resolved.agentId));
+      if (agentRes._tag === "Success" && agentRes.success.latestRunId) {
+        const runRes = yield* Effect.result(operations.getRun(resolved.agentId, agentRes.success.latestRunId));
+        if (runRes._tag === "Success" && operations.activeRunStatuses.has(runRes.success.status)) {
+          return { target: resolved, woken: false };
+        }
+      }
       const woken = yield* vmUp({
         agentId: resolved.agentId,
         sshUser: selector.sshUser,
@@ -1576,19 +1641,22 @@ function ensureSshTargetReady(selector: {
       });
       if ("transport" in woken && woken.transport === "ssh" && "host" in woken && typeof woken.host === "string") {
         return {
-          ...resolved,
-          runId: woken.runId,
-          host: woken.host,
-          sshReachable: true,
-          syncDriver: woken.syncDriver,
-          leased: true,
-          expiresAtEpoch: woken.expiresAtEpoch,
-          remainingSeconds: woken.remainingSeconds,
-          remoteHostname: "hostname" in woken && typeof woken.hostname === "string" ? woken.hostname : undefined,
-        } satisfies ResolvedVmTarget;
+          target: {
+            ...resolved,
+            runId: woken.runId,
+            host: woken.host,
+            sshReachable: true,
+            syncDriver: woken.syncDriver,
+            leased: true,
+            expiresAtEpoch: woken.expiresAtEpoch,
+            remainingSeconds: woken.remainingSeconds,
+            remoteHostname: "hostname" in woken && typeof woken.hostname === "string" ? woken.hostname : undefined,
+          } satisfies ResolvedVmTarget,
+          woken: woken.mode === "woken",
+        };
       }
     }
-    return resolved;
+    return { target: resolved, woken: false };
   });
 }
 
@@ -1622,10 +1690,10 @@ export function vmExec(options: VmExecOptions) {
         assertInput(options.cwd.length > 0 && !/[\0\r\n]/.test(options.cwd), "Invalid --cwd path.");
       }
       const baseExpr = hasCmd ? options.command! : options.argv!.map(shellQuote).join(" ");
-      return options.cwd ? `cd ${shellQuote(options.cwd)} && ${baseExpr}` : baseExpr;
+      return options.cwd ? `cd -- ${shellQuote(options.cwd)} && ${baseExpr}` : baseExpr;
     });
 
-    const target = yield* ensureSshTargetReady({
+    const { target, woken } = yield* ensureSshTargetReady({
       agentId: options.agentId,
       requestId: options.requestId,
       sshUser,
@@ -1660,14 +1728,14 @@ export function vmExec(options: VmExecOptions) {
 
     let released = false;
     if (options.release) {
-      yield* Effect.ignore(transport.sshExec({
+      const rmRes = yield* Effect.result(transport.sshExec({
         host,
         user: sshUser,
         remoteCommand: `rm -f ${VM_LEASE_EXPIRES_PATH}`,
         connectTimeoutSeconds,
         timeoutSeconds: 10,
       }));
-      released = true;
+      released = rmRes._tag === "Success" && rmRes.success.exitCode === 0;
     }
 
     const payload = {
@@ -1680,7 +1748,8 @@ export function vmExec(options: VmExecOptions) {
       stdout: execResult.stdout,
       stderr: execResult.stderr,
       durationMs,
-      tokensBurned: 0,
+      woken,
+      ...(!woken ? { tokensBurned: 0 } : {}),
       released,
     };
 
@@ -1714,45 +1783,55 @@ export function vmSync(options: VmSyncOptions) {
       resolveVmDefaults(config, { sshUser: options.sshUser, tailscaleTag: options.tailscaleTag }),
     );
     const localPath = yield* operations.validate(() =>
-      validateLocalSyncPath(options.direction === "push" ? options.source : options.destination),
+      normalizeLocalSyncOperand(options.direction === "push" ? options.source : options.destination),
     );
     const remotePath = yield* operations.validate(() =>
       validateRemoteSyncPath(options.direction === "push" ? options.destination : options.source),
     );
 
-    const target = yield* ensureSshTargetReady({
+    const startMs = yield* Clock.currentTimeMillis;
+    const initialTarget = yield* resolveTargetVm({
       agentId: options.agentId,
       requestId: options.requestId,
       sshUser,
       tailscaleTag,
       connectTimeoutSeconds,
     });
+
+    if (options.direction === "pull" && (!initialTarget.sshReachable || !initialTarget.host) && initialTarget.agentId) {
+      const normalizedArtifact = remotePath.startsWith("/opt/cursor/artifacts/")
+        ? `artifacts/${remotePath.slice("/opt/cursor/artifacts/".length)}`
+        : remotePath.startsWith("artifacts/")
+          ? remotePath
+          : undefined;
+      if (normalizedArtifact && process.env.CURSOR_API_KEY) {
+        const downloaded = yield* downloadArtifact(initialTarget.agentId, normalizedArtifact, resolve(localPath), options.artifactOptions ?? {});
+        return {
+          direction: "pull" as const,
+          driver: "artifacts" as const,
+          agentId: initialTarget.agentId,
+          ...(initialTarget.requestId ? { requestId: initialTarget.requestId } : {}),
+          source: remotePath,
+          destination: downloaded.output,
+          bytes: downloaded.bytes,
+          sha256: downloaded.sha256,
+          durationMs: Math.max(0, (yield* Clock.currentTimeMillis) - startMs),
+        };
+      }
+    }
+
+    const { target, woken } = initialTarget.sshReachable && initialTarget.host && initialTarget.leased
+      ? { target: initialTarget, woken: false }
+      : yield* ensureSshTargetReady({
+          agentId: options.agentId,
+          requestId: options.requestId,
+          sshUser,
+          tailscaleTag,
+          connectTimeoutSeconds,
+        });
     const transport = yield* VmTransport;
-    const startMs = yield* Clock.currentTimeMillis;
 
     if (!target.sshReachable || !target.host) {
-      // Control-plane fallback for pulling S3 artifacts when SSH is unavailable!
-      if (options.direction === "pull" && target.agentId) {
-        const normalizedArtifact = remotePath.startsWith("/opt/cursor/artifacts/")
-          ? `artifacts/${remotePath.slice("/opt/cursor/artifacts/".length)}`
-          : remotePath.startsWith("artifacts/")
-            ? remotePath
-            : undefined;
-        if (normalizedArtifact) {
-          const downloaded = yield* downloadArtifact(target.agentId, normalizedArtifact, resolve(localPath), options.artifactOptions ?? {});
-          return {
-            direction: "pull" as const,
-            driver: "artifacts" as const,
-            agentId: target.agentId,
-            ...(target.requestId ? { requestId: target.requestId } : {}),
-            source: remotePath,
-            destination: downloaded.output,
-            bytes: downloaded.bytes,
-            sha256: downloaded.sha256,
-            durationMs: Math.max(0, (yield* Clock.currentTimeMillis) - startMs),
-          };
-        }
-      }
       return yield* Effect.fail(new Fault({
         code: "VM_SSH_REQUIRED",
         message: options.direction === "push"
@@ -1809,7 +1888,8 @@ export function vmSync(options: VmSyncOptions) {
       source: options.source,
       destination: options.destination,
       durationMs: Math.max(0, (yield* Clock.currentTimeMillis) - startMs),
-      tokensBurned: 0,
+      woken,
+      ...(!woken ? { tokensBurned: 0 } : {}),
     };
   });
 }
@@ -1828,13 +1908,25 @@ export function vmSsh(options: VmSshOptions) {
     const { sshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
       resolveVmDefaults(config, { sshUser: options.sshUser, tailscaleTag: options.tailscaleTag }),
     );
-    const target = yield* ensureSshTargetReady({
-      agentId: options.agentId,
-      requestId: options.requestId,
-      sshUser,
-      tailscaleTag,
-      connectTimeoutSeconds,
-    });
+    const transport = yield* VmTransport;
+    const willRunInteractive = !options.printOnly && transport.isInteractiveTty();
+    const { target } = willRunInteractive
+      ? yield* ensureSshTargetReady({
+          agentId: options.agentId,
+          requestId: options.requestId,
+          sshUser,
+          tailscaleTag,
+          connectTimeoutSeconds,
+        })
+      : {
+          target: yield* resolveTargetVm({
+            agentId: options.agentId,
+            requestId: options.requestId,
+            sshUser,
+            tailscaleTag,
+            connectTimeoutSeconds,
+          }),
+        };
     if (!target.sshReachable || !target.host) {
       return yield* Effect.fail(new Fault({
         code: "VM_SSH_UNREACHABLE",
@@ -1842,7 +1934,6 @@ export function vmSsh(options: VmSshOptions) {
         details: { agentId: target.agentId, requestId: target.requestId, host: target.host },
       }));
     }
-    const transport = yield* VmTransport;
     const connectionInfo = {
       ...(target.agentId ? { agentId: target.agentId } : {}),
       ...(target.runId ? { runId: target.runId } : {}),
@@ -1859,7 +1950,7 @@ export function vmSsh(options: VmSshOptions) {
         expiresAt: new Date(target.expiresAtEpoch * 1000).toISOString(),
       } : {}),
     };
-    if (options.printOnly || !transport.isInteractiveTty()) {
+    if (!willRunInteractive) {
       return { ...connectionInfo, interactiveSessionRan: false };
     }
     const exitCode = yield* withSlidingLeaseRenewal(
@@ -1904,10 +1995,24 @@ export function vmDown(options: VmDownOptions) {
       tailscaleTag,
       connectTimeoutSeconds,
     });
+    const hasApiKey = Boolean(process.env.CURSOR_API_KEY);
+    if (artifactsRoot !== undefined && (!target.agentId || !hasApiKey)) {
+      return yield* Effect.fail(new Fault({
+        code: "INVALID_INPUT",
+        message: "--pull-artifacts on `vm down` requires a known agentId and CURSOR_API_KEY.",
+      }));
+    }
+    if (options.archive && (!target.agentId || !hasApiKey)) {
+      return yield* Effect.fail(new Fault({
+        code: "INVALID_INPUT",
+        message: "--archive on `vm down` requires a known agentId and CURSOR_API_KEY.",
+      }));
+    }
+
     const transport = yield* VmTransport;
     const store = yield* ReceiptStore;
 
-    let releaseMethod: "ssh-lease-file" | "api-cancel" | "already-idle" = "already-idle";
+    let releaseMethod: "ssh-lease-file" | "api-cancel" | "already-idle" | undefined;
     if (target.sshReachable && target.host) {
       const rmRes = yield* Effect.result(transport.sshExec({
         host: target.host,
@@ -1924,97 +2029,90 @@ export function vmDown(options: VmDownOptions) {
     let terminalStatus: string | undefined;
     let usageSummary: unknown;
     let observedRunId = target.runId;
-    const hasApiKey = Boolean(process.env.CURSOR_API_KEY);
+    const downloadedArtifacts: Array<{ artifactPath: string } & DownloadReceipt> = [];
 
     if (target.agentId && hasApiKey) {
-      const agentRes = yield* Effect.result(operations.getAgent(target.agentId));
-      if (agentRes._tag === "Success") {
-        observedRunId = agentRes.success.latestRunId ?? observedRunId;
-        if (observedRunId) {
+      const agent = yield* operations.getAgent(target.agentId);
+      observedRunId = observedRunId ?? agent.latestRunId;
+      if (observedRunId) {
+        const initialRun = yield* operations.getRun(target.agentId, observedRunId);
+        if (operations.terminalRunStatuses.has(initialRun.status)) {
+          terminalStatus = initialRun.status;
+          releaseMethod = releaseMethod ?? "already-idle";
+        } else {
+          if (releaseMethod !== "ssh-lease-file") {
+            yield* operations.cancelRun(target.agentId, observedRunId);
+            releaseMethod = "api-cancel";
+          }
           const deadline = (yield* Clock.currentTimeMillis) + waitTimeoutSeconds * 1000;
           while ((yield* Clock.currentTimeMillis) < deadline) {
-            const runRes = yield* Effect.result(operations.getRun(target.agentId, observedRunId));
-            if (runRes._tag === "Failure") break;
-            const st = runRes.success.status;
-            if (operations.terminalRunStatuses.has(st)) {
-              terminalStatus = st;
+            const run = yield* operations.getRun(target.agentId, observedRunId);
+            if (operations.terminalRunStatuses.has(run.status)) {
+              terminalStatus = run.status;
               break;
-            }
-            if (releaseMethod !== "ssh-lease-file") {
-              yield* Effect.ignore(operations.cancelRun(target.agentId, observedRunId));
-              releaseMethod = "api-cancel";
             }
             yield* Effect.sleep(2_000);
           }
-          if (!terminalStatus && observedRunId) {
-            // Fallback: if SSH deletion didn't terminate the run within waitTimeoutSeconds, cancel via API cleanly.
+          if (!terminalStatus) {
             yield* Effect.ignore(operations.cancelRun(target.agentId, observedRunId));
-            releaseMethod = releaseMethod === "ssh-lease-file" ? "ssh-lease-file" : "api-cancel";
-            const finalCheck = yield* Effect.result(operations.getRun(target.agentId, observedRunId));
-            if (finalCheck._tag === "Success" && operations.terminalRunStatuses.has(finalCheck.success.status)) {
-              terminalStatus = finalCheck.success.status;
+            releaseMethod = "api-cancel";
+            const cancelDeadline = (yield* Clock.currentTimeMillis) + 12_000;
+            while ((yield* Clock.currentTimeMillis) < cancelDeadline) {
+              const run = yield* operations.getRun(target.agentId, observedRunId);
+              if (operations.terminalRunStatuses.has(run.status)) {
+                terminalStatus = run.status;
+                break;
+              }
+              yield* Effect.sleep(2_000);
             }
           }
-          const summaryRes = yield* Effect.result(operations.agentResult(target.agentId, observedRunId));
-          if (summaryRes._tag === "Success") {
-            usageSummary = summaryRes.success.usage;
-            terminalStatus = terminalStatus ?? summaryRes.success.run.status;
-            if (artifactsRoot !== undefined) {
-              const downloadedArtifacts: Array<{ artifactPath: string } & DownloadReceipt> = [];
-              for (const item of summaryRes.success.artifacts.items) {
-                const outputPath = yield* operations.validate(() => resolveSafeArtifactOutput(artifactsRoot, item.path));
-                const dl = yield* downloadArtifact(target.agentId, item.path, outputPath, options.artifactOptions ?? {});
-                downloadedArtifacts.push({
-                  artifactPath: dl.artifactPath,
-                  output: dl.output,
-                  bytes: dl.bytes,
-                  sha256: dl.sha256,
-                });
-              }
-              let archived = false;
-              if (options.archive) {
-                yield* operations.archiveAgent(target.agentId);
-                archived = true;
-              }
-              yield* Effect.ignore(store.recordVmByAgent(target.agentId, { expiresAtEpoch: 0 }));
-              return {
-                released: true,
-                releaseMethod,
-                agentId: target.agentId,
-                ...(observedRunId ? { runId: observedRunId } : {}),
-                ...(target.requestId ? { requestId: target.requestId } : {}),
-                ...(target.host ? { host: target.host } : {}),
-                ...(terminalStatus ? { terminalStatus } : {}),
-                ...(usageSummary !== undefined ? { usage: usageSummary } : {}),
-                downloadedArtifacts,
-                archived,
-              };
+          if (!terminalStatus) {
+            return yield* Effect.fail(new Fault({
+              code: "WAIT_TIMEOUT",
+              message: "Requested VM release/cancellation, but the cloud run did not reach a terminal status before deadline.",
+              details: { agentId: target.agentId, runId: observedRunId, releaseMethod },
+            }));
+          }
+        }
+        const summaryRes = artifactsRoot !== undefined
+          ? { _tag: "Success" as const, success: yield* operations.agentResult(target.agentId, observedRunId) }
+          : yield* Effect.result(operations.agentResult(target.agentId, observedRunId));
+        if (summaryRes._tag === "Success") {
+          usageSummary = summaryRes.success.usage;
+          terminalStatus = terminalStatus ?? summaryRes.success.run.status;
+          if (artifactsRoot !== undefined) {
+            for (const item of summaryRes.success.artifacts.items) {
+              const outputPath = yield* operations.validate(() => resolveSafeArtifactOutput(artifactsRoot, item.path));
+              const dl = yield* downloadArtifact(target.agentId, item.path, outputPath, options.artifactOptions ?? {});
+              downloadedArtifacts.push({
+                artifactPath: dl.artifactPath,
+                output: dl.output,
+                bytes: dl.bytes,
+                sha256: dl.sha256,
+              });
             }
           }
         }
+      } else {
+        releaseMethod = releaseMethod ?? "already-idle";
       }
     }
 
-    if (artifactsRoot !== undefined && (!target.agentId || !hasApiKey)) {
+    if (!releaseMethod) {
       return yield* Effect.fail(new Fault({
-        code: "INVALID_INPUT",
-        message: "--pull-artifacts on `vm down` requires a known agentId and CURSOR_API_KEY.",
+        code: "VM_RELEASE_UNCONFIRMED",
+        message: "Unable to release VM lease over SSH and CURSOR_API_KEY is not available to cancel via API.",
+        details: { agentId: target.agentId, requestId: target.requestId, host: target.host },
       }));
     }
 
     let archived = false;
     if (options.archive) {
-      if (!target.agentId) {
-        return yield* Effect.fail(new Fault({
-          code: "INVALID_INPUT",
-          message: "--archive on `vm down` requires a known agentId.",
-        }));
-      }
-      yield* operations.archiveAgent(target.agentId);
+      yield* operations.archiveAgent(target.agentId!);
       archived = true;
     }
     if (target.agentId) {
-      yield* Effect.ignore(store.recordVmByAgent(target.agentId, { expiresAtEpoch: 0 }));
+      yield* Effect.ignore(store.recordVmByAgent(target.agentId, { expiresAtEpoch: 0, leaseRunId: undefined }));
     }
     return {
       released: true,
@@ -2025,7 +2123,7 @@ export function vmDown(options: VmDownOptions) {
       ...(target.host ? { host: target.host } : {}),
       ...(terminalStatus ? { terminalStatus } : {}),
       ...(usageSummary !== undefined ? { usage: usageSummary } : {}),
-      downloadedArtifacts: [],
+      downloadedArtifacts,
       archived,
     };
   });

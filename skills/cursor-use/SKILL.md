@@ -26,7 +26,7 @@ Pick exactly one: `--env`, `--repo`, `--repos-file`, `--pr`, or `--scratch`.
 
 - `--scratch`: launches a no-repo agent on Cursor's `universal_image`. Note: user-level global Secrets (`repos: []`) still reach `--scratch` VMs; bind sensitive intranet secrets to named environments instead.
 - `--env`: launches from an authoritative saved environment snapshot (`envs list` / `envs show --name <env>`). `--env` does not combine with `--repo`, `--ref`, or `--pr`. Prompt clone URLs do not replace the environment snapshot's git; after launch, `agent.repos` is authoritative.
-- `--pr`: targets an existing GitHub pull request HTTPS URL (`https://github.com/<owner>/<repo>/pull/<n>`), optionally combined with `--ref <branch-or-sha>`. Combine with `--push-to-ref` only when authorized to push commits directly onto the PR branch (`--push-to-ref` refuses protected mainline branches such as `main` and `master`).
+- `--pr`: targets an existing GitHub pull request HTTPS URL (`https://github.com/<owner>/<repo>/pull/<n>`). Cursor resolves the PR head and base directly from `--pr`, so `--ref` is not combined with `--pr`. Combine with `--push-to-ref` only when authorized to push commits directly onto the PR branch (`--push-to-ref` refuses protected mainline branches such as `main` and `master`).
 - `--repos-file`: 1-20 GitHub HTTPS URLs, optional `startingRef` or `prUrl`, primary repo first, no duplicates.
 - `projects list` returns `UNSUPPORTED`. Repositories and env groups are not Projects.
 - Same piece of work: reuse the Agent (`agents follow-up` or `agents steer`).
