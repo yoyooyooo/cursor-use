@@ -23,7 +23,7 @@ export type RunTaskInput = {
   readonly allowEmptyResult?: boolean | undefined;
 };
 
-function prepareArtifactsRoot(rawDir: string): string {
+export function prepareArtifactsRoot(rawDir: string): string {
   assertInput(rawDir.trim().length > 0, "--pull-artifacts requires a non-empty directory path.");
   const target = resolve(rawDir);
   try {
@@ -40,7 +40,7 @@ function prepareArtifactsRoot(rawDir: string): string {
   return target;
 }
 
-function resolveSafeArtifactOutput(rootDir: string, artifactPath: string): string {
+export function resolveSafeArtifactOutput(rootDir: string, artifactPath: string): string {
   assertInput(
     artifactPath.startsWith("artifacts/") && artifactPath.length > "artifacts/".length && !artifactPath.endsWith("/"),
     `Unexpected provider artifact path "${artifactPath}".`,

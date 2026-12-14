@@ -1,6 +1,6 @@
 import { Fault, redact } from "./errors.ts";
 
-export type Method = "GET" | "POST" | "PATCH";
+export type Method = "GET" | "POST" | "PATCH" | "DELETE";
 export type ClientOptions = {
   apiKey?: string | undefined;
   fetch?: (url: string, init: RequestInit) => Promise<Response>;

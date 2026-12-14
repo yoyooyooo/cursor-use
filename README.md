@@ -31,9 +31,10 @@ Cursor Cloud Agents already run in the cloud. A terminal still needs a way to:
 ## What you get
 
 - One-shot batch `run` (launch, wait, pull artifacts, and archive-on-finish) plus granular launch, follow-up, steer, archive, wait, cancel, and result inspection
+- Lease-locked warm Cloud VMs (`cursor-use vm up/list/exec/push/pull/ssh/down`): prevent the 15-minute Firecracker idle freeze, auto-discover online tagged VMs across machines via Tailscale, run commands and `rsync`/`scp` transfers at **0 LLM tokens** with sliding-lease renewal, and fall back gracefully to control-plane/S3 artifacts when Tailscale is absent
 - Local SQLite receipts, including recovery when the submit result is unknown
-- Authoritative `envs list/show/rebuild`, PR targeting (`--pr`, mainline-guarded `--push-to-ref`), and OMP-style `modelRoles` (`@worker`, `@reviewer`, `@flash`, `:high`)
-- SSE event streaming with a limited number of reconnects
+- Authoritative `envs list/show/rebuild`, PR targeting (`--pr` with optional `--ref`, mainline-guarded `--push-to-ref`), and OMP-style `modelRoles` (`@worker`, `@reviewer`, `@flash`, `:high`)
+- Per-run (`runs stream`) and cross-run (`agents stream`) SSE event streaming with bounded reconnects and `--after-event` / `--cursor` resume
 - Usage, cost `stats`, artifact listing, and artifact downloads that check size and SHA-256
 - A skill file that tells another agent how to call this CLI
 
@@ -56,7 +57,7 @@ cursor-use --version
 cursor-use capabilities --json
 ```
 
-Use `0.3.0` or later. `0.2.1` still contains workspace `catalog:` dependency references and will not install.
+Use `0.4.0` or later (`0.2.1` contains workspace `catalog:` dependency references and will not install).
 
 From source:
 

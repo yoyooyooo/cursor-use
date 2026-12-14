@@ -39,6 +39,27 @@ test("user config v2 parses OMP-style modelRoles, @role pointers, and defaultThi
   expect(config.modelRoles?.default).toBe("@worker");
 });
 
+test("user config parses vm discovery defaults and rejects invalid Tailscale tags or POSIX usernames", () => {
+  const config = parseUserConfig(JSON.stringify({
+    version: 2,
+    vm: {
+      tailscaleTag: "tag:cursor-cloud",
+      defaultTtlSeconds: 1800,
+      sshUser: "ubuntu",
+      connectTimeoutSeconds: 4,
+    },
+  }));
+  expect(config.vm).toEqual({
+    tailscaleTag: "tag:cursor-cloud",
+    defaultTtlSeconds: 1800,
+    sshUser: "ubuntu",
+    connectTimeoutSeconds: 4,
+  });
+  expect(() => parseUserConfig(JSON.stringify({ version: 2, vm: { tailscaleTag: "cursor-cloud" } }))).toThrow();
+  expect(() => parseUserConfig(JSON.stringify({ version: 2, vm: { sshUser: "-oProxyCommand=evil" } }))).toThrow();
+  expect(() => parseUserConfig(JSON.stringify({ version: 2, vm: { defaultTtlSeconds: 10 } }))).toThrow();
+});
+
 test("modelRoles rejects dangling @role pointers and circular references at parse time", () => {
   expect(() => parseUserConfig(JSON.stringify({
     version: 2,

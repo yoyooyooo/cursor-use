@@ -1,6 +1,6 @@
 # CLI 契约
 
-适用于 cursor-use `0.3.x`。实现与参数由 [src/cli.ts](../../src/cli.ts) 和 `--help` 提供，业务行为由[产品范围](../product/scope.md)与[领域模型](../ssot/domain-model.md)约束。此处只描述已经实现的命令；早期真实验收见[0.2 证据](../evidence/2026-09-19-cloud-v02.md)。
+适用于 cursor-use `0.4.x`。实现与参数由 [src/cli.ts](../../src/cli.ts) 和 `--help` 提供，业务行为由[产品范围](../product/scope.md)与[领域模型](../ssot/domain-model.md)约束。此处只描述已经实现的命令；早期真实验收见[0.2 证据](../evidence/2026-09-19-cloud-v02.md)。
 
 ## 调用与输出
 
@@ -18,6 +18,12 @@
 | doctor | 无 | 只读核验 API Key 身份、运行时与能力 |
 | models / repos | 无 | 读取账号模型或可访问 GitHub 仓库 |
 | run | 目标、prompt、--request-id，可选 --pull-artifacts、--archive-on-finish | 一体式幂等发车/续等、非空结果门禁、拉取全部产物并可选完活软归档 |
+| vm up | 目标或 --agent-id/--request-id，可选 --ttl、--ssh-user、--tailscale-tag | 创建、唤醒或零 Token 热顺延租约锁定的云端 VM，自动探测 Tailscale SSH 与 rsync 可达性 |
+| vm list | 可选 --tailscale-tag、--ssh-user、--all | 基于 Tailscale Tag 与 SSH 探测跨机器发现在线云端 VM 与剩余租约秒数 |
+| vm exec | 可选 --agent-id/--request-id、--cwd、--release，`-- <cmd...>` 或 `--command` | 走 Tailscale SSH 零 Token 远程执行命令，附带 120s 滑动租约续期协程 |
+| vm push / vm pull | `<src> <dst>`，可选 --agent-id/--request-id、--delete | 走 rsync（自动降级 scp / S3 artifacts）定向同步文件或目录 |
+| vm ssh | 可选 --agent-id/--request-id、--print | 交互式接入 Tailscale SSH（带滑动续租）或输出连接元数据 JSON |
+| vm down | 可选 --agent-id/--request-id、--pull-artifacts、--archive | 删除租约锁令 Run 自然结束、回写算力遥测、可选拉取 S3 产物并归档 |
 | agents list | --limit, --cursor, --all, --max-pages, --exclude-archived, --pr-url | 有界分页和提供方过滤 |
 | agents show | --agent-id | 读取 Agent，包含服务端返回的环境和查看入口 |
 | agents result | --agent-id, 可选 --run-id | 汇总 Agent、Run、usage 和 Agent 级产物；`emptyResult` 在 result 文本为 null 或空白时为 true；任一查询失败都不伪造完整结果 |
@@ -25,13 +31,16 @@
 | agents follow-up | --agent-id、prompt、--request-id，可选 --wait | 在原 Agent 创建付费 Run。忙碌时从不排队；`--wait` 等到空闲后再 POST 一次 |
 | agents steer | --agent-id、prompt、--request-id | 向活跃或待命 Agent 注入 `delivery=steer` 指令并落本地回执 |
 | agents archive / unarchive | --agent-id | 幂等软归档或恢复 Agent |
+| agents delete | --agent-id, --confirm | 永久删除 Agent、会话记录及产物（必须显式传 `--confirm`） |
+| agents stream | --agent-id, --after-event/--cursor, --timeout, --reconnects | 订阅跨所有 Run 的 Agent 级 SSE 实时事件流 |
+| agents usage | --agent-id, 可选 --run-id | 读取 Agent 或指定 Run 的官方 v1 用量与费用明细 |
 | agents reconcile | --request-id | 回查创建结果，不再次派发 |
 | runs list | --agent-id, --limit, --cursor, --all, --max-pages | 有界 Run 分页 |
 | runs show | --agent-id, --run-id | 读取指定 Run |
 | runs wait | --agent-id, --run-id, --timeout, --interval | 轮询指定 Run，超时不取消云端任务 |
 | runs cancel | --agent-id, --run-id | 请求取消，不自动创建替代 Run |
-| runs stream | --agent-id, --run-id, --after-event, --timeout, --reconnects | 消费 SSE，输出 JSONL，断线有限重连 |
-| receipts list / show | show 使用 --request-id | 查询本地回执，不需要 Key |
+| runs stream | --agent-id, --run-id, --after-event/--cursor, --timeout, --reconnects | 消费 SSE，输出 JSONL，断线有限重连 |
+| receipts list / show | list 可选 --limit/--state/--operation；show 使用 --request-id | 查询本地回执，不需要 Key |
 | receipts bind-run | --request-id, --run-id, --confirm | 人工确认未知提交的 Run 归属；只修改本地回执 |
 | envs list | --limit, --cursor, --all, --max-pages, --query, --owner, --named, --repo | 从官方权威 `/v1/environments` 分页读取保存环境 |
 | envs show | --name 或 --id | 读取权威环境配置、snapshot `repos` 与当前 `activeBuild` 状态 |

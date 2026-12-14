@@ -5,11 +5,13 @@ import { cli } from "./cli.ts";
 import { CursorApiLive } from "./cursor-api.ts";
 import { ReceiptStoreLive } from "./receipts.ts";
 import { ArtifactDownloaderLive } from "./artifact-download.ts";
+import { VmTransportLive } from "./vm.ts";
 
 cli.pipe(
   Effect.provide(BunServices.layer),
   Effect.provide(CursorApiLive),
   Effect.provide(ReceiptStoreLive),
   Effect.provide(ArtifactDownloaderLive),
+  Effect.provide(VmTransportLive),
   BunRuntime.runMain({ disableErrorReporting: true }),
 );

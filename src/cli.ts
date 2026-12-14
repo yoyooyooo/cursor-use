@@ -1,15 +1,16 @@
 import { Cause, Console, Effect, Exit, FileSystem, Option, Schema } from "effect";
-import { CliConfig, Command, Flag, GlobalFlag } from "effect/unstable/cli";
+import { Argument, CliConfig, Command, Flag, GlobalFlag } from "effect/unstable/cli";
 import { name, version } from "../package.json";
 import { Fault } from "./errors.ts";
 import { respond, writeJson } from "./output.ts";
 import { ReceiptStore } from "./receipts.ts";
 import * as operations from "./operations.ts";
 import { previewRunTask, runTask } from "./run-task.ts";
-import { streamRun } from "./run-stream.ts";
+import { resolveAfterEvent, streamAgent, streamRun } from "./run-stream.ts";
 import { downloadArtifact } from "./artifact-download.ts";
 import { ModelParam } from "./schemas.ts";
 import { loadUserConfig } from "./config.ts";
+import * as vmOps from "./vm.ts";
 
 const optionalString = (name: string) => Flag.string(name).pipe(Flag.optional);
 const id = Flag.string("agent-id");
@@ -172,6 +173,27 @@ const agents = Command.make("agents").pipe(Command.withSubcommands([
   }))).pipe(Command.withDescription("Steer an active or idle Cloud Agent turn in-flight (delivery=steer) with a recovery receipt.")),
   Command.make("archive", { agentId: id }, (args) => respond(operations.archiveAgent(args.agentId))).pipe(Command.withDescription("Idempotently soft-archive an Agent after work is complete.")),
   Command.make("unarchive", { agentId: id }, (args) => respond(operations.unarchiveAgent(args.agentId))).pipe(Command.withDescription("Idempotently unarchive an Agent so it can accept new runs.")),
+  Command.make("delete", { agentId: id, confirm: Flag.boolean("confirm") }, (args) => respond(operations.deleteAgent(args.agentId, args.confirm))).pipe(Command.withDescription("Permanently delete an Agent, its transcript, and artifacts (requires --confirm).")),
+  Command.make("stream", {
+    agentId: id,
+    afterEvent: optionalString("after-event"),
+    cursor: optionalString("cursor"),
+    timeout: streamTimeout,
+    reconnects: streamReconnects,
+  }, (args) => respond(Effect.gen(function* () {
+    const config = yield* loadUserConfig();
+    const afterEvent = yield* operations.validate(() => resolveAfterEvent(optional(args.afterEvent), optional(args.cursor)));
+    return yield* streamAgent(
+      args.agentId,
+      {
+        afterEvent,
+        timeoutSeconds: optional(args.timeout) ?? config.stream?.timeoutSeconds ?? 600,
+        reconnects: optional(args.reconnects) ?? config.stream?.reconnects ?? 3,
+      },
+      (event) => writeJson({ ok: true, type: "event", agentId: args.agentId, ...event }),
+    );
+  }))).pipe(Command.withDescription("Stream real-time SSE events across all runs of an Agent.")),
+  Command.make("usage", { agentId: id, runId: optionalString("run-id") }, (args) => respond(operations.usage(args.agentId, optional(args.runId)))).pipe(Command.withDescription("Read official v1 token usage and cost breakdown for an Agent or Run.")),
   Command.make("reconcile", { requestId: Flag.string("request-id") }, (args) => respond(operations.reconcile(args.requestId))),
 ]));
 
@@ -187,14 +209,30 @@ const runs = Command.make("runs").pipe(Command.withSubcommands([
     return yield* operations.waitRun(args.agentId, args.runId, optional(args.timeout) ?? config.wait?.timeoutSeconds ?? 600, optional(args.interval) ?? config.wait?.intervalSeconds ?? 5);
   }))),
   Command.make("cancel", { agentId: id, runId }, (args) => respond(operations.cancelRun(args.agentId, args.runId))),
-  Command.make("stream", { agentId: id, runId, afterEvent: optionalString("after-event"), timeout: streamTimeout, reconnects: streamReconnects }, args => respond(Effect.gen(function* () {
+  Command.make("stream", {
+    agentId: id,
+    runId,
+    afterEvent: optionalString("after-event"),
+    cursor: optionalString("cursor"),
+    timeout: streamTimeout,
+    reconnects: streamReconnects,
+  }, args => respond(Effect.gen(function* () {
     const config = yield* loadUserConfig();
-    return yield* streamRun(args.agentId, args.runId, { afterEvent: optional(args.afterEvent), timeoutSeconds: optional(args.timeout) ?? config.stream?.timeoutSeconds ?? 600, reconnects: optional(args.reconnects) ?? config.stream?.reconnects ?? 3 }, event => writeJson({ ok: true, type: "event", agentId: args.agentId, runId: args.runId, ...event }));
+    const afterEvent = yield* operations.validate(() => resolveAfterEvent(optional(args.afterEvent), optional(args.cursor)));
+    return yield* streamRun(args.agentId, args.runId, { afterEvent, timeoutSeconds: optional(args.timeout) ?? config.stream?.timeoutSeconds ?? 600, reconnects: optional(args.reconnects) ?? config.stream?.reconnects ?? 3 }, event => writeJson({ ok: true, type: "event", agentId: args.agentId, runId: args.runId, ...event }));
   }))),
 ]));
 
 const receipts = Command.make("receipts").pipe(Command.withSubcommands([
-  Command.make("list", {}, () => respond(Effect.gen(function* () { return yield* (yield* ReceiptStore).list(); }))),
+  Command.make("list", {
+    limit: Flag.integer("limit").pipe(Flag.optional),
+    state: optionalString("state"),
+    operation: optionalString("operation"),
+  }, (args) => respond(operations.listReceipts({
+    limit: optional(args.limit),
+    state: optional(args.state),
+    operation: optional(args.operation),
+  }))),
   Command.make("show", { requestId: Flag.string("request-id") }, (args) => respond(Effect.gen(function* () { return yield* (yield* ReceiptStore).get(args.requestId); }))),
   Command.make("bind-run", { requestId: Flag.string("request-id"), runId, confirm: Flag.boolean("confirm") }, args => respond(operations.bindRun(args.requestId, args.runId, args.confirm))),
 ]));
@@ -253,6 +291,150 @@ const statsCommand = Command.make("stats", {
   Command.withDescription("Summarize local receipt token/cost telemetry and optional remote account usage."),
 );
 
+const vmSelectorFlags = {
+  agentId: optionalString("agent-id").pipe(Flag.withDescription("Target Cloud Agent ID (bc-...). Omit to auto-select the sole online tagged VM.")),
+  requestId: optionalString("request-id").pipe(Flag.withDescription("Resolve target VM by request receipt ID across local state or live Tailnet tags.")),
+  sshUser: optionalString("ssh-user").pipe(Flag.withDescription("SSH POSIX user (defaults to config vm.sshUser or ubuntu).")),
+  tailscaleTag: optionalString("tailscale-tag").pipe(Flag.withDescription("Tailscale peer tag for zero-ID cross-machine discovery (e.g. tag:cursor-cloud).")),
+};
+
+const vmCommand = Command.make("vm").pipe(
+  Command.withDescription("Manage lease-locked warm Cloud VMs and zero-token Tailscale SSH execution/sync."),
+  Command.withSubcommands([
+    Command.make("up", {
+      env: optionalString("env"),
+      repo: optionalString("repo"),
+      ref: optionalString("ref"),
+      pr: optionalString("pr"),
+      scratch: Flag.boolean("scratch"),
+      repos: optionalString("repos-file"),
+      model: optionalString("model"),
+      modelParams: optionalString("model-params-file"),
+      name: optionalString("name"),
+      autoPr: Flag.boolean("auto-pr"),
+      pushToRef: Flag.boolean("push-to-ref"),
+      skipReviewerRequest: Flag.boolean("skip-reviewer-request"),
+      ...vmSelectorFlags,
+      ttl: Flag.integer("ttl").pipe(Flag.optional, Flag.withDescription("Warm lease TTL in seconds (60-86400; default 1800).")),
+      timeout: waitTimeout,
+      dryRun: Flag.boolean("dry-run"),
+    }, (args) => respond(Effect.gen(function* () {
+      const modelParams = yield* readJson(args.modelParams, Schema.Array(ModelParam));
+      const repos = yield* readJson(args.repos, Schema.Array(Schema.Struct({
+        url: Schema.String,
+        startingRef: Schema.optional(Schema.String),
+        prUrl: Schema.optional(Schema.String),
+      })));
+      return yield* vmOps.vmUp({
+        env: optional(args.env),
+        repo: optional(args.repo),
+        ref: optional(args.ref),
+        pr: optional(args.pr),
+        scratch: args.scratch,
+        repos,
+        model: optional(args.model),
+        modelParams,
+        name: optional(args.name),
+        autoPr: args.autoPr,
+        pushToRef: args.pushToRef,
+        skipReviewerRequest: args.skipReviewerRequest,
+        agentId: optional(args.agentId),
+        requestId: optional(args.requestId),
+        ttlSeconds: optional(args.ttl),
+        sshUser: optional(args.sshUser),
+        tailscaleTag: optional(args.tailscaleTag),
+        timeoutSeconds: optional(args.timeout),
+        dryRun: args.dryRun,
+      });
+    }))).pipe(Command.withDescription("Launch, wake, or 0-token hot-extend a lease-locked Cloud VM against the 15m Firecracker freeze.")),
+    Command.make("list", {
+      tailscaleTag: vmSelectorFlags.tailscaleTag,
+      sshUser: vmSelectorFlags.sshUser,
+      all: Flag.boolean("all").pipe(Flag.withDescription("Include offline tagged peers as well as online VMs.")),
+    }, (args) => respond(vmOps.listVms({
+      tailscaleTag: optional(args.tailscaleTag),
+      sshUser: optional(args.sshUser),
+      all: args.all,
+    }))).pipe(Command.withDescription("Discover online Cloud VMs across machines via Tailscale tags and inspect live remaining lease TTLs.")),
+    Command.make("exec", {
+      ...vmSelectorFlags,
+      command: optionalString("command").pipe(Flag.withDescription("Shell command string to run via bash -lc on the VM.")),
+      cwd: optionalString("cwd").pipe(Flag.withDescription("Remote working directory before running the command.")),
+      timeout: waitTimeout,
+      raw: Flag.boolean("raw").pipe(Flag.withDescription("Mirror remote stdout/stderr live while executing.")),
+      allowNonZero: Flag.boolean("allow-non-zero").pipe(Flag.withDescription("Return ok:true even when remote exitCode is non-zero.")),
+      release: Flag.boolean("release").pipe(Flag.withDescription("Release the VM lease immediately after this command exits.")),
+      argv: Argument.string("argv").pipe(Argument.variadic()),
+    }, (args) => respond(vmOps.vmExec({
+      agentId: optional(args.agentId),
+      requestId: optional(args.requestId),
+      command: optional(args.command),
+      argv: args.argv,
+      cwd: optional(args.cwd),
+      sshUser: optional(args.sshUser),
+      tailscaleTag: optional(args.tailscaleTag),
+      timeoutSeconds: optional(args.timeout),
+      raw: args.raw,
+      allowNonZero: args.allowNonZero,
+      release: args.release,
+    }))).pipe(Command.withDescription("Run a command over Tailscale SSH at 0 LLM tokens with automatic sliding-lease renewal.")),
+    Command.make("push", {
+      ...vmSelectorFlags,
+      delete: Flag.boolean("delete").pipe(Flag.withDescription("Delete extraneous files on destination when using rsync.")),
+      source: Argument.string("local"),
+      destination: Argument.string("remote"),
+    }, (args) => respond(vmOps.vmSync({
+      direction: "push",
+      source: args.source,
+      destination: args.destination,
+      agentId: optional(args.agentId),
+      requestId: optional(args.requestId),
+      sshUser: optional(args.sshUser),
+      tailscaleTag: optional(args.tailscaleTag),
+      deleteExtraneous: args.delete,
+    }))).pipe(Command.withDescription("Sync local file or directory to Cloud VM (rsync with automatic scp fallback).")),
+    Command.make("pull", {
+      ...vmSelectorFlags,
+      delete: Flag.boolean("delete").pipe(Flag.withDescription("Delete extraneous files on destination when using rsync.")),
+      source: Argument.string("remote"),
+      destination: Argument.string("local"),
+    }, (args) => respond(vmOps.vmSync({
+      direction: "pull",
+      source: args.source,
+      destination: args.destination,
+      agentId: optional(args.agentId),
+      requestId: optional(args.requestId),
+      sshUser: optional(args.sshUser),
+      tailscaleTag: optional(args.tailscaleTag),
+      deleteExtraneous: args.delete,
+    }))).pipe(Command.withDescription("Sync remote file or directory from Cloud VM (rsync -> scp -> S3 artifacts fallback).")),
+    Command.make("ssh", {
+      ...vmSelectorFlags,
+      print: Flag.boolean("print").pipe(Flag.withDescription("Return SSH connection metadata JSON without opening an interactive PTY.")),
+    }, (args) => respond(vmOps.vmSsh({
+      agentId: optional(args.agentId),
+      requestId: optional(args.requestId),
+      sshUser: optional(args.sshUser),
+      tailscaleTag: optional(args.tailscaleTag),
+      printOnly: args.print,
+    }))).pipe(Command.withDescription("Attach an interactive Tailscale SSH shell (with sliding-lease renewal) or print connection metadata.")),
+    Command.make("down", {
+      ...vmSelectorFlags,
+      pullArtifacts: optionalString("pull-artifacts").pipe(Flag.withDescription("Download /opt/cursor/artifacts/* via v1 S3 API before closing.")),
+      archive: Flag.boolean("archive").pipe(Flag.withDescription("Soft-archive the Cloud Agent after the lease run finishes.")),
+      waitTimeout: Flag.integer("wait-timeout").pipe(Flag.optional, Flag.withDescription("Seconds to wait for terminal run status (default 35).")),
+    }, (args) => respond(vmOps.vmDown({
+      agentId: optional(args.agentId),
+      requestId: optional(args.requestId),
+      pullArtifactsDir: optional(args.pullArtifacts),
+      archive: args.archive,
+      sshUser: optional(args.sshUser),
+      tailscaleTag: optional(args.tailscaleTag),
+      waitTimeoutSeconds: optional(args.waitTimeout),
+    }))).pipe(Command.withDescription("Release the VM lease cleanly, record run usage telemetry, optionally pull S3 artifacts, and archive.")),
+  ]),
+);
+
 const command = Command.make(name).pipe(
   Command.withDescription("Control Cursor Cloud Agents with recoverable requests and JSON results."),
   Command.withSharedFlags({ json: Flag.boolean("json").pipe(Flag.withDescription("JSON is the default for business commands.")) }),
@@ -262,6 +444,7 @@ const command = Command.make(name).pipe(
     Command.make("models", {}, () => respond(operations.models())),
     Command.make("repos", {}, () => respond(operations.repositories())),
     oneShotRun,
+    vmCommand,
     agents, runs, receipts, environments, artifacts,
     Command.make("usage", { agentId: id, runId: optionalString("run-id") }, (args) => respond(operations.usage(args.agentId, optional(args.runId)))),
     statsCommand,

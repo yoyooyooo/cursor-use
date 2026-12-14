@@ -195,6 +195,20 @@ for (const entrypoint of ["src/main.ts", "dist/main.js"]) {
       const localStats = await invoke(entrypoint, ["stats", "--days", "7"]);
       expect(localStats.exitCode).toBe(0);
       expect(JSON.parse(localStats.stdout)).toMatchObject({ ok: true, data: { remoteSampled: false, local: { windowDays: 7, receiptCount: 0 } } });
+      const vmHelp = await invoke(entrypoint, ["vm", "--help"]);
+      expect(vmHelp.exitCode).toBe(0);
+      expect(vmHelp.stdout).toContain("up");
+      expect(vmHelp.stdout).toContain("exec");
+      expect(vmHelp.stdout).toContain("down");
+      const vmDry = await invoke(entrypoint, ["vm", "up", "--env", "common", "--ttl", "2400", "--dry-run", "--json"]);
+      expect(vmDry.exitCode).toBe(0);
+      expect(JSON.parse(vmDry.stdout)).toMatchObject({
+        ok: true,
+        data: { dryRun: true, vm: { mode: "launch", ttlSeconds: 2400 } },
+      });
+      const receiptsFiltered = await invoke(entrypoint, ["receipts", "list", "--limit", "5", "--state", "submitted"]);
+      expect(receiptsFiltered.exitCode).toBe(0);
+      expect(JSON.parse(receiptsFiltered.stdout)).toEqual({ ok: true, data: [] });
     });
   });
 }

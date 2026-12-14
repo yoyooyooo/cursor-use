@@ -23,4 +23,7 @@ test("the skill matches shipped busy follow-up, env git and empty-result behavio
   expect(text).toContain("Prompt clone URLs do not replace");
   expect(text).toContain("agent.repos");
   expect(text).toContain("modelRoles");
+  expect(text).toContain("cursor-use vm");
+  expect(text).toContain("vm exec");
+  expect(text).toContain("vm down");
 });
