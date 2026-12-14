@@ -30,15 +30,16 @@ Cursor Cloud Agents 已经在云端跑。终端这边还缺一套办法：
 
 ## 主要能力
 
-- 创建、续派、等待、取消、查结果
+- 一体式 `run`（发车、等待、拉取产物、完活归档）及细粒度创建、续派、`steer` 纠偏、归档、等待、取消、查结果
 - 本地 SQLite 回执，提交结果不明时也能恢复
+- 官方权威 `envs list/show/rebuild`、PR 靶向（`--pr` 与主干保护 `--push-to-ref`）及 OMP 同构 `modelRoles`（`@worker`、`@reviewer`、`@flash`、`:high`）
 - SSE 事件流，断线后有限次重连
-- 用量、产物列表，以及按大小和 SHA-256 校验的下载
+- 用量、`stats` 算力统计、产物列表，以及按大小和 SHA-256 校验的下载
 - 一份 skill，告诉外部 Agent 怎么调用这套 CLI
 
 ## 工作原理
 
-1. 给 CLI 一段 prompt，并只选一个目标：`--env`、`--repo`、`--repos-file` 或 `--scratch`。
+1. 给 CLI 一段 prompt，并只选一个目标：`--env`、`--repo`、`--repos-file`、`--pr` 或 `--scratch`。
 2. 付费提交时，CLI 先写本地回执，再请求 `https://api.cursor.com`。
 3. 这个 request ID 可以查询、回查或复用。响应丢了，不会当成新任务再发。
 4. 后续命令用已保存的 `agentId` 和 `runId`。本地等待或订阅流，都不会取消云端 Run。
@@ -55,7 +56,7 @@ cursor-use --version
 cursor-use capabilities --json
 ```
 
-请安装 `0.2.3` 或更高版本。`0.2.1` 的依赖仍是 workspace `catalog:`，装不上。
+请安装 `0.3.0` 或更高版本。`0.2.1` 的依赖仍是 workspace `catalog:`，装不上。
 
 从源码安装：
 
@@ -101,7 +102,7 @@ cursor-use agents follow-up --agent-id <bc-id> --prompt "Add the missing edge ca
 
 `FINISHED` 只表示这轮跑完了，不等于验收通过。还要看 `emptyResult`、结果文本、git 快照、产物，以及你自己的标准。忙碌时续派不会排队；优先 `--wait`。若回执已被拒绝，等空闲后换新的 `--request-id`。
 
-`--env` 不能和 `--repo`/`--ref` 组合。prompt 里的 clone URL 替换不了 snapshot 仓库。先看 `envs show --name <env> --observed --json`，以及 launch / `agents show` 返回的 `repos`。
+`--env` 不能和 `--repo`、`--ref` 或 `--pr` 组合。prompt 里的 clone URL 替换不了 snapshot 仓库。先看 `envs show --name <env> --json`，以及 launch / `agents show` 返回的 `repos`。
 
 ## 配置
 
@@ -125,12 +126,9 @@ cursor-use agents follow-up --agent-id <bc-id> --prompt "Add the missing edge ca
 ## 限制
 
 - 不支持原生 Projects 管理
-- 没有完整的保存环境目录
 - 不开放 `envVars` beta
 - 不支持桌面 CDP、`cursor-agent`，也不做终端到桌面控制
 - 不自动合并
-- 环境观察有上限，列表可能不完整
-- 命名环境的 snapshot 仓库不在公开 v1 catalog 里；last-seen `repos[]` 来自匹配的 Agent
 - 提供方 git 元数据是 Agent 级快照，不能当某一轮的提交证明
 
 ## 文档

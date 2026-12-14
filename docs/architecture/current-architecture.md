@@ -32,8 +32,10 @@ cursor-use/
     http-boundary.ts
     cursor-events.ts
     run-stream.ts
+    run-task.ts
     artifact-download.ts
     launch-input.ts
+    model-roles.ts
     config.ts
     schemas.ts
     operations.ts

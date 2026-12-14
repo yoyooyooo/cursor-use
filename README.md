@@ -30,15 +30,16 @@ Cursor Cloud Agents already run in the cloud. A terminal still needs a way to:
 
 ## What you get
 
-- Launch, follow-up, wait, cancel, and result inspection
+- One-shot batch `run` (launch, wait, pull artifacts, and archive-on-finish) plus granular launch, follow-up, steer, archive, wait, cancel, and result inspection
 - Local SQLite receipts, including recovery when the submit result is unknown
+- Authoritative `envs list/show/rebuild`, PR targeting (`--pr`, mainline-guarded `--push-to-ref`), and OMP-style `modelRoles` (`@worker`, `@reviewer`, `@flash`, `:high`)
 - SSE event streaming with a limited number of reconnects
-- Usage, artifact listing, and artifact downloads that check size and SHA-256
+- Usage, cost `stats`, artifact listing, and artifact downloads that check size and SHA-256
 - A skill file that tells another agent how to call this CLI
 
 ## How it works
 
-1. Give the CLI a prompt and exactly one target: `--env`, `--repo`, `--repos-file`, or `--scratch`.
+1. Give the CLI a prompt and exactly one target: `--env`, `--repo`, `--repos-file`, `--pr`, or `--scratch`.
 2. On a paid submit, the CLI writes a local receipt, then calls `https://api.cursor.com`.
 3. You can show, reconcile, or replay that request ID. A lost response is not sent again as a new task.
 4. Later commands use the saved `agentId` and `runId`. Local wait or stream does not cancel the cloud run.
@@ -55,7 +56,7 @@ cursor-use --version
 cursor-use capabilities --json
 ```
 
-Use `0.2.3` or later. `0.2.1` still contains workspace `catalog:` dependency references and will not install.
+Use `0.3.0` or later. `0.2.1` still contains workspace `catalog:` dependency references and will not install.
 
 From source:
 
@@ -101,7 +102,7 @@ cursor-use agents follow-up --agent-id <bc-id> --prompt "Add the missing edge ca
 
 `FINISHED` means the run ended. It is not task acceptance. Check `emptyResult`, the result text, git snapshot, artifacts, and your own criteria. Follow-up while a run is busy is never queued; prefer `--wait`, or wait and use a new `--request-id` after a rejected receipt.
 
-Named `--env` does not combine with `--repo` or `--ref`. Prompt clone URLs do not replace snapshot git. Inspect `envs show --name <env> --observed --json` and the launch/`agents show` `repos` field.
+Named `--env` does not combine with `--repo`, `--ref`, or `--pr`. Prompt clone URLs do not replace snapshot git. Inspect `envs show --name <env> --json` and the launch/`agents show` `repos` field.
 
 ## Configuration
 
@@ -125,12 +126,9 @@ To let another coding agent operate this CLI, install or link [skills/cursor-use
 ## Limits
 
 - No native Projects management
-- No complete saved-environment directory
 - No `envVars` beta
 - No desktop CDP, `cursor-agent`, or terminal-to-desktop control
 - No automatic merge
-- Environment observation is bounded and can be incomplete
-- Named environment snapshot repos are not in the public v1 catalog; last-seen `repos[]` come from matching agents
 - Provider git metadata is an Agent-level snapshot, not proof of a specific run's commits
 
 ## Documentation

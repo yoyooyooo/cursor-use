@@ -2,10 +2,19 @@ import { createHash, randomUUID } from "node:crypto";
 import { Clock, Effect, Schema } from "effect";
 import { CursorApi, type Method } from "./cursor-api.ts";
 import { assertInput, Fault, FOLLOW_UP_BUSY_NEXT_STEP, updateFault, validateAgentId, validateRunId } from "./errors.ts";
-import { ReceiptStore, type Receipt } from "./receipts.ts";
+import { ReceiptStore, type Receipt, type ReceiptUsage } from "./receipts.ts";
 import * as S from "./schemas.ts";
-import { launchBody, validatePrompt, validateRepository, type LaunchInput } from "./launch-input.ts";
-export { launchBody, previewLaunch, type LaunchInput } from "./launch-input.ts";
+import { resolveModelAgainstCatalog } from "./model-roles.ts";
+import {
+  resolveLaunchPlan,
+  validatePrompt,
+  validateRepository,
+  type LaunchInput,
+} from "./launch-input.ts";
+export { launchBody, previewLaunch, resolveLaunchPlan, type LaunchInput } from "./launch-input.ts";
+
+export const activeRunStatuses = new Set(["CREATING", "RUNNING", "WAITING_FOR_BACKGROUND_WORK"]);
+export const terminalRunStatuses = new Set(["FINISHED", "ERROR", "CANCELLED", "EXPIRED"]);
 
 export function validate<A>(thunk: () => A): Effect.Effect<A, Fault> {
   return Effect.try({ try: thunk, catch: (error) => error instanceof Fault ? error : new Fault({ code: "INVALID_INPUT", message: "Invalid command input." }) });
@@ -15,12 +24,18 @@ function request<A>(method: Method, path: string, schema: Schema.Codec<A>, body?
   return Effect.gen(function* () {
     const api = yield* CursorApi;
     const raw = yield* api.request(method, path, body);
-    return yield* S.decode(schema, raw, path).pipe(Effect.mapError((error) => updateFault(error, { uncertain: method === "POST" })));
+    return yield* S.decode(schema, raw, path).pipe(Effect.mapError((error) => updateFault(error, { uncertain: method !== "GET" })));
   });
 }
 
 const agentPath = (id: string) => `/v1/agents/${encodeURIComponent(id)}`;
 const runPath = (agentId: string, runId: string) => `${agentPath(agentId)}/runs/${encodeURIComponent(runId)}`;
+const envPath = (id: string) => `/v1/environments/${encodeURIComponent(id)}`;
+
+function validateEnvironmentId(id: string): string {
+  assertInput(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id), "Expected a valid environment ID.");
+  return id;
+}
 
 export const whoami = () => request("GET", "/v1/me", S.Me);
 export const models = () => request("GET", "/v1/models", S.Models).pipe(Effect.map(data => ({ ...data, source: "authoritative", observedAt: new Date().toISOString(), complete: true })));
@@ -28,12 +43,41 @@ export const repositories = () => request("GET", "/v1/repositories", S.Repositor
 
 export const capabilities = {
   provider: "Cursor Cloud Agents v1",
-  implemented: ["doctor", "models", "repos", "agents list/show/result/launch/follow-up/reconcile", "runs list/show/wait/stream/cancel", "receipts list/show/bind-run", "envs add/list/show", "usage", "artifacts list/url/download", "bounded pagination", "model parameters", "multiple repositories", "launch dry-run", "follow-up wait"],
-  environmentCatalog: { available: "partial", sources: ["configured", "observed"], complete: false, snapshotRepos: "not in public v1 catalog; last-seen on matching agents via envs show --observed" },
-  nativeProjects: { available: false, reason: "No verified public API for native Projects." },
-  deferred: ["native Project operations", "full environment configuration directory", "envVars (beta may silently ignore values and conflicts with client agentId)"],
+  implemented: [
+    "doctor",
+    "models",
+    "repos",
+    "run (one-shot launch + wait + pull-artifacts + archive-on-finish)",
+    "agents list/show/result/launch/follow-up/steer/archive/unarchive/reconcile",
+    "runs list/show/wait/stream/cancel",
+    "receipts list/show/bind-run",
+    "envs list/show/rebuild",
+    "usage",
+    "stats (local receipt + remote usage telemetry)",
+    "artifacts list/url/download",
+    "bounded pagination",
+    "modelRoles (@role aliases, :level/:fast variant matching, fallback chains)",
+    "PR targeting (--pr, mainline-guarded --push-to-ref)",
+    "multiple repositories",
+    "launch dry-run",
+    "follow-up wait",
+  ],
+  environmentCatalog: { available: "authoritative", sources: ["authoritative"], complete: true, buildsApi: true },
+  nativeProjects: { available: false, reason: "Native Project workflows stay out of cursor-use scope; use single/multi-repo agents or named environments." },
+  deferred: ["native Project operations", "envVars (beta may silently ignore values and conflicts with client agentId)"],
   outOfScope: ["desktop and terminal interoperability", "permanent deletion", "worker and pool administration", "inline MCP and custom subagents"],
-  mutations: ["agents launch", "agents follow-up", "runs cancel", "receipts bind-run (local)", "envs add (local)", "artifacts download (local file)"],
+  mutations: [
+    "run",
+    "agents launch",
+    "agents follow-up",
+    "agents steer",
+    "agents archive",
+    "agents unarchive",
+    "runs cancel",
+    "envs rebuild",
+    "receipts bind-run (local)",
+    "artifacts download (local file)",
+  ],
 };
 
 export function getAgent(id: string) {
@@ -63,7 +107,11 @@ function pagination(limit: number, cursor?: string) {
 
 export type PageOptions = { all?: boolean | undefined; maxPages?: number | undefined; includeArchived?: boolean | undefined; prUrl?: string | undefined };
 
-function collectPages<A extends { id: string }>(load: (cursor?: string) => Effect.Effect<{ readonly items: ReadonlyArray<A>; readonly nextCursor?: string | undefined }, Fault, CursorApi>, cursor: string | undefined, options: PageOptions) {
+function collectPages<A extends { id: string }>(
+  load: (cursor?: string) => Effect.Effect<{ readonly items: ReadonlyArray<A>; readonly nextCursor?: string | null | undefined }, Fault, CursorApi>,
+  cursor: string | undefined,
+  options: { all?: boolean | undefined; maxPages?: number | undefined },
+) {
   return Effect.gen(function* () {
     const maxPages = options.maxPages ?? 10;
     yield* validate(() => assertInput(Number.isInteger(maxPages) && maxPages >= 1 && maxPages <= 100, "max-pages must be between 1 and 100."));
@@ -76,7 +124,7 @@ function collectPages<A extends { id: string }>(load: (cursor?: string) => Effec
       const page = yield* load(next).pipe(Effect.mapError(error => updateFault(error, { details: { provider: error.details, partial: { items: [...items.values()], pages, nextCursor: next, complete: false } } })));
       pages++;
       for (const item of page.items) if (!items.has(item.id)) items.set(item.id, item);
-      next = page.nextCursor;
+      next = page.nextCursor ?? undefined;
       if (next && seen.has(next)) return yield* Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: "Cursor repeated a pagination cursor.", details: { pages, nextCursor: next } }));
       if (next) seen.add(next);
     } while (options.all && next && pages < maxPages);
@@ -103,7 +151,18 @@ export function listRuns(agentId: string, limit = 20, cursor?: string, options: 
   });
 }
 
-function newReceipt(input: { requestId?: string | undefined; operation: Receipt["operation"]; account: string; agentId: string; body: unknown; target?: string | undefined; environmentName?: string | undefined; baselineRunId?: string | undefined; expectedRepos?: Receipt["expectedRepos"]; scratch?: boolean | undefined }): Receipt {
+function newReceipt(input: {
+  requestId?: string | undefined;
+  operation: Receipt["operation"];
+  account: string;
+  agentId: string;
+  fingerprintPayload: unknown;
+  target?: string | undefined;
+  environmentName?: string | undefined;
+  baselineRunId?: string | undefined;
+  expectedRepos?: Receipt["expectedRepos"];
+  scratch?: boolean | undefined;
+}): Receipt {
   const requestId = input.requestId ?? randomUUID();
   assertInput(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(requestId), "Request ID must be 1-128 simple identifier characters.");
   const now = new Date().toISOString();
@@ -111,7 +170,11 @@ function newReceipt(input: { requestId?: string | undefined; operation: Receipt[
     requestId,
     operation: input.operation,
     account: input.account,
-    fingerprint: createHash("sha256").update(JSON.stringify({ operation: input.operation, body: input.body, ...(input.operation === "follow-up" ? { agentId: input.agentId } : {}) })).digest("hex"),
+    fingerprint: createHash("sha256").update(JSON.stringify({
+      operation: input.operation,
+      body: input.fingerprintPayload,
+      ...(input.operation !== "launch" ? { agentId: input.agentId } : {}),
+    })).digest("hex"),
     agentId: input.agentId,
     state: "prepared",
     createdAt: now,
@@ -129,14 +192,19 @@ function targetMatches(agent: typeof S.Agent.Type, receipt: Receipt) {
   if (receipt.environmentName && (agent.env?.type !== "cloud" || agent.env.name !== receipt.environmentName)) return false;
   const scratch = receipt.scratch || receipt.target === "scratch";
   if (!receipt.environmentName && !scratch && !receipt.expectedRepos) return false;
-  if (scratch && (agent.repos?.length !== 0 || agent.env?.name)) return false;
+  if (scratch && ((agent.repos?.length ?? 0) !== 0 || Boolean(agent.env?.name))) return false;
   if (receipt.expectedRepos) {
     const normalize = (value: string) => {
       try { const url = new URL(validateRepository(value)); return `${url.host}${url.pathname}`.toLowerCase().replace(/\/$/, "").replace(/\.git$/, ""); }
       catch { return ""; }
     };
     if (agent.repos?.length !== receipt.expectedRepos.length) return false;
-    if (!receipt.expectedRepos.every((expected, i) => Boolean(normalize(expected.url)) && normalize(expected.url) === normalize(agent.repos![i]!.url) && (!expected.startingRef || expected.startingRef === agent.repos![i]!.startingRef))) return false;
+    if (!receipt.expectedRepos.every((expected, i) => {
+      const actual = agent.repos![i]!;
+      if (!normalize(expected.url) || normalize(expected.url) !== normalize(actual.url)) return false;
+      if (expected.startingRef && expected.startingRef !== actual.startingRef) return false;
+      return true;
+    })) return false;
   }
   return true;
 }
@@ -146,7 +214,7 @@ function reconcileReceipt(receipt: Receipt) {
     const store = yield* ReceiptStore;
     if (receipt.state === "submitted") return { receipt, replayed: true };
     if (receipt.state === "rejected") return yield* Effect.fail(new Fault({ code: "REQUEST_REJECTED", message: receipt.error ?? "The original request was rejected. Use a new request ID only after correcting its cause.", details: { receipt } }));
-    if (receipt.operation !== "launch") return yield* Effect.fail(new Fault({ code: "OUTCOME_UNKNOWN", message: "Follow-up may already have been accepted. Inspect runs using baselineRunId; do not resend automatically.", uncertain: true, details: { receipt } }));
+    if (receipt.operation !== "launch") return yield* Effect.fail(new Fault({ code: "OUTCOME_UNKNOWN", message: `${receipt.operation === "steer" ? "Steer" : "Follow-up"} may already have been accepted. Inspect runs using baselineRunId; do not resend automatically.`, uncertain: true, details: { receipt } }));
     const result = yield* Effect.result(getAgent(receipt.agentId));
     if (result._tag === "Failure") return yield* Effect.fail(new Fault({ code: "OUTCOME_UNKNOWN", message: "Unable to prove whether the launch exists. No new request was sent.", uncertain: true, details: { receipt, lookupCode: result.failure.code } }));
     const agent = result.success;
@@ -167,7 +235,11 @@ export function reconcile(requestId: string) {
   });
 }
 
-function saveOutcome<A extends { run: typeof S.Run.Type }>(receipt: Receipt, operation: Effect.Effect<A, Fault, CursorApi>) {
+function saveOutcome<A extends { run: typeof S.Run.Type }>(
+  receipt: Receipt,
+  operation: Effect.Effect<A, Fault, CursorApi>,
+  extraPatch?: Partial<Pick<Receipt, "resolvedModel">>,
+) {
   return Effect.gen(function* () {
     const store = yield* ReceiptStore;
     const result = yield* Effect.result(operation);
@@ -186,7 +258,12 @@ function saveOutcome<A extends { run: typeof S.Run.Type }>(receipt: Receipt, ope
       }));
     }
     const value = result.success;
-    const saved = yield* Effect.result(store.update(receipt.requestId, { state: "submitted", runId: value.run.id, runAttribution: "confirmed" }));
+    const saved = yield* Effect.result(store.update(receipt.requestId, {
+      state: "submitted",
+      runId: value.run.id,
+      runAttribution: "confirmed",
+      ...extraPatch,
+    }));
     if (saved._tag === "Failure") return yield* Effect.fail(new Fault({ code: "RECEIPT_UPDATE_FAILED", message: "Cursor accepted the operation, but the receipt update failed. Preserve these IDs and do not resend.", uncertain: true, details: { requestId: receipt.requestId, agentId: value.run.agentId, runId: value.run.id } }));
     return { ...value, receipt: saved.success };
   });
@@ -194,30 +271,54 @@ function saveOutcome<A extends { run: typeof S.Run.Type }>(receipt: Receipt, ope
 
 export function launch(input: LaunchInput) {
   return Effect.gen(function* () {
-    const body = yield* validate(() => launchBody(input));
+    const { body, modelPlan } = yield* validate(() => resolveLaunchPlan(input));
+    const fingerprintPayload = modelPlan
+      ? { ...body, modelSelection: { requested: modelPlan.requested, candidates: modelPlan.candidates } }
+      : body;
     const me = yield* whoami();
-    const candidate = yield* validate(() => newReceipt({ requestId: input.requestId, operation: "launch", account: String(me.userId), agentId: `bc-${randomUUID()}`, body, target: input.env ?? input.repo ?? (input.repos ? "multiple-repositories" : "scratch"), environmentName: input.env, scratch: input.scratch, expectedRepos: body.repos as Receipt["expectedRepos"] }));
+    const candidate = yield* validate(() => newReceipt({
+      requestId: input.requestId,
+      operation: "launch",
+      account: String(me.userId),
+      agentId: `bc-${randomUUID()}`,
+      fingerprintPayload,
+      target: input.env ?? input.pr ?? input.repo ?? (input.repos ? "multiple-repositories" : "scratch"),
+      environmentName: input.env,
+      scratch: input.scratch,
+      expectedRepos: body.repos as Receipt["expectedRepos"],
+    }));
     const existing = yield* existingReceipt(candidate);
     if (existing && existing.state !== "prepared") return yield* reconcileReceipt(existing);
-    if (input.model) {
+
+    let finalBody: Record<string, unknown> = body;
+    let resolvedModelId: string | undefined;
+    if (modelPlan) {
       const catalog = yield* models();
-      const model = catalog.items.find((item) => item.id === input.model);
-      if (!model) return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "The requested model ID is not in this account's model catalog." }));
-      for (const param of input.modelParams ?? []) {
-        const definition = model.parameters?.find(p => p.id === param.id);
-        const supported = definition ? definition.values.some(v => v.value === param.value) : model.variants?.some(v => v.params.some(p => p.id === param.id && p.value === param.value));
-        if (!supported) return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: `Unsupported model parameter: ${param.id}.` }));
-      }
-      if (input.modelParams?.length && model.variants?.length && !model.variants.some(v => input.modelParams!.every(p => v.params.some(vp => vp.id === p.id && vp.value === p.value)))) return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "The requested model parameter combination is not a listed variant." }));
+      const resolved = yield* validate(() => resolveModelAgainstCatalog(modelPlan, catalog.items, input.defaultThinkingLevel));
+      resolvedModelId = resolved.id;
+      finalBody = {
+        ...body,
+        model: {
+          id: resolved.id,
+          ...(resolved.params && resolved.params.length > 0
+            ? { params: resolved.params.map((p) => ({ id: p.id, value: p.value })) }
+            : {}),
+        },
+      };
     }
+
     const store = yield* ReceiptStore;
     const receipt = yield* store.prepare(candidate);
     if (!(yield* store.claim(receipt.requestId))) return yield* reconcileReceipt(yield* store.get(receipt.requestId));
-    return yield* saveOutcome(receipt, request("POST", "/v1/agents", S.CreatedAgent, { ...body, agentId: receipt.agentId }).pipe(
-      Effect.flatMap((created) => targetMatches(created.agent, receipt) && created.run.agentId === receipt.agentId
-        ? Effect.succeed(created)
-        : Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: "Cursor did not confirm the requested agent ID and target. Preserve returned IDs; do not retry.", uncertain: true, details: created }))),
-    ));
+    return yield* saveOutcome(
+      receipt,
+      request("POST", "/v1/agents", S.CreatedAgent, { ...finalBody, agentId: receipt.agentId }).pipe(
+        Effect.flatMap((created) => targetMatches(created.agent, receipt) && created.run.agentId === receipt.agentId
+          ? Effect.succeed(created)
+          : Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: "Cursor did not confirm the requested agent ID and target. Preserve returned IDs; do not retry.", uncertain: true, details: created }))),
+      ),
+      resolvedModelId ? { resolvedModel: resolvedModelId } : undefined,
+    );
   });
 }
 
@@ -229,6 +330,12 @@ export type FollowUpInput = {
   wait?: boolean | undefined;
   timeoutSeconds?: number | undefined;
   intervalSeconds?: number | undefined;
+};
+
+export type SteerInput = {
+  agentId: string;
+  prompt: string;
+  requestId?: string | undefined;
 };
 
 type FollowUpReadiness = { agent: typeof S.Agent.Type; run?: typeof S.Run.Type; busy: boolean };
@@ -265,7 +372,10 @@ function inspectFollowUpReadiness(agent: typeof S.Agent.Type) {
   return Effect.gen(function* () {
     if (!agent.latestRunId) return { agent, busy: false } satisfies FollowUpReadiness;
     const run = yield* getRun(agent.id, agent.latestRunId);
-    return { agent, run, busy: run.status === "CREATING" || run.status === "RUNNING" } satisfies FollowUpReadiness;
+    if (!activeRunStatuses.has(run.status) && !terminalRunStatuses.has(run.status)) {
+      return yield* Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: `Unknown run status: ${run.status}`, details: { run } }));
+    }
+    return { agent, run, busy: activeRunStatuses.has(run.status) } satisfies FollowUpReadiness;
   });
 }
 
@@ -293,9 +403,6 @@ function waitUntilFollowUpIdle(agentId: string, timeoutSeconds: number, interval
   return boundedPoll(timeoutSeconds, intervalSeconds, () => Effect.gen(function* () {
     const readiness = yield* inspectFollowUpReadiness(yield* getAgent(agentId));
     if (!readiness.busy) return { done: true as const, value: readiness };
-    if (readiness.run && readiness.run.status !== "CREATING" && readiness.run.status !== "RUNNING") {
-      return yield* Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: `Unknown run status: ${readiness.run.status}`, details: { run: readiness.run } }));
-    }
     return { done: false as const };
   }), () => new Fault({ code: "WAIT_TIMEOUT", message: "Stopped waiting locally. The follow-up was not sent.", details: { agentId } }));
 }
@@ -310,7 +417,7 @@ export function followUp(input: FollowUpInput) {
     });
     const body = { prompt: { text: input.prompt }, ...(input.mode ? { mode: input.mode } : {}) };
     const me = yield* whoami();
-    const candidate = yield* validate(() => newReceipt({ requestId: input.requestId, operation: "follow-up", account: String(me.userId), agentId: input.agentId, body }));
+    const candidate = yield* validate(() => newReceipt({ requestId: input.requestId, operation: "follow-up", account: String(me.userId), agentId: input.agentId, fingerprintPayload: body }));
     const existing = yield* existingReceipt(candidate);
     if (existing && existing.state !== "prepared") return yield* reconcileReceipt(existing);
     const readiness = input.wait && input.timeoutSeconds !== undefined && input.intervalSeconds !== undefined
@@ -329,6 +436,81 @@ export function followUp(input: FollowUpInput) {
         return yield* Effect.fail(followUpBusyFault(latest, { newRequestIdRequired: true, cause: error }));
       })),
     ));
+  });
+}
+
+export function steer(input: SteerInput) {
+  return Effect.gen(function* () {
+    yield* validate(() => {
+      validateAgentId(input.agentId);
+      validatePrompt(input.prompt);
+    });
+    const body = { prompt: { text: input.prompt }, delivery: "steer" as const };
+    const me = yield* whoami();
+    const candidate = yield* validate(() => newReceipt({
+      requestId: input.requestId,
+      operation: "steer",
+      account: String(me.userId),
+      agentId: input.agentId,
+      fingerprintPayload: body,
+    }));
+    const existing = yield* existingReceipt(candidate);
+    if (existing && existing.state !== "prepared") return yield* reconcileReceipt(existing);
+    const store = yield* ReceiptStore;
+    const receipt = yield* store.prepare(candidate);
+    if (!(yield* store.claim(receipt.requestId))) return yield* reconcileReceipt(yield* store.get(receipt.requestId));
+    const result = yield* Effect.result(request("POST", `${agentPath(input.agentId)}/runs`, S.SteeredRun, body));
+    if (result._tag === "Failure") {
+      const error = result.failure;
+      const uncertain = error.uncertain ?? true;
+      const saved = yield* Effect.result(store.update(receipt.requestId, { state: uncertain ? "unknown" : "rejected", error: error.message }));
+      return yield* Effect.fail(updateFault(error, {
+        code: uncertain ? "OUTCOME_UNKNOWN" : error.code,
+        uncertain,
+        details: { receipt: saved._tag === "Success" ? saved.success : receipt, providerDetails: error.details },
+      }));
+    }
+    const steered = result.success;
+    const saved = yield* Effect.result(store.update(receipt.requestId, {
+      state: "submitted",
+      delivery: steered.delivery,
+      ...(steered.runId ? { runId: steered.runId, runAttribution: "confirmed" as const } : {}),
+    }));
+    if (saved._tag === "Failure") {
+      return yield* Effect.fail(new Fault({
+        code: "RECEIPT_UPDATE_FAILED",
+        message: "Cursor accepted the steer, but the receipt update failed. Do not resend.",
+        uncertain: true,
+        details: { requestId: receipt.requestId, agentId: input.agentId, ...steered },
+      }));
+    }
+    return { agentId: input.agentId, ...steered, receipt: saved.success };
+  });
+}
+
+export function archiveAgent(agentId: string) {
+  return Effect.gen(function* () {
+    yield* validate(() => validateAgentId(agentId));
+    const response = yield* request("POST", `${agentPath(agentId)}/archive`, S.AgentLifecycle);
+    if (response.id !== agentId) {
+      return yield* Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: "Archive response did not confirm the requested agent.", uncertain: true }));
+    }
+    const store = yield* ReceiptStore;
+    yield* Effect.ignore(store.recordTelemetryByAgent(agentId, undefined, { archived: true }));
+    return { id: agentId, archived: true };
+  });
+}
+
+export function unarchiveAgent(agentId: string) {
+  return Effect.gen(function* () {
+    yield* validate(() => validateAgentId(agentId));
+    const response = yield* request("POST", `${agentPath(agentId)}/unarchive`, S.AgentLifecycle);
+    if (response.id !== agentId) {
+      return yield* Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: "Unarchive response did not confirm the requested agent.", uncertain: true }));
+    }
+    const store = yield* ReceiptStore;
+    yield* Effect.ignore(store.recordTelemetryByAgent(agentId, undefined, { archived: false }));
+    return { id: agentId, archived: false };
   });
 }
 
@@ -360,16 +542,14 @@ export function bindRun(requestId: string, runId: string, confirmed: boolean) {
   });
 }
 
-const terminal = new Set(["FINISHED", "ERROR", "CANCELLED", "EXPIRED"]);
-
 export function waitRun(agentId: string, runId: string, timeoutSeconds = 600, intervalSeconds = 5) {
   return boundedPoll(timeoutSeconds, intervalSeconds, () => Effect.gen(function* () {
     const run = yield* getRun(agentId, runId);
-    if (terminal.has(run.status)) {
+    if (terminalRunStatuses.has(run.status)) {
       if (run.status !== "FINISHED") return yield* Effect.fail(new Fault({ code: "RUN_UNSUCCESSFUL", message: `Run ended with ${run.status}.`, details: { run } }));
       return { done: true as const, value: { run, ...describeRunResult(run.result), taskAccepted: false, note: "FINISHED is an execution result, not independent task acceptance." } };
     }
-    if (run.status !== "CREATING" && run.status !== "RUNNING") return yield* Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: `Unknown run status: ${run.status}`, details: { run } }));
+    if (!activeRunStatuses.has(run.status)) return yield* Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: `Unknown run status: ${run.status}`, details: { run } }));
     return { done: false as const };
   }), () => new Fault({ code: "WAIT_TIMEOUT", message: "Stopped waiting locally. The cloud run was not cancelled.", details: { agentId, runId } }));
 }
@@ -390,80 +570,203 @@ export function usage(agentId: string, runId?: string) {
   });
 }
 
-export function artifacts(agentId: string, path?: string) {
+export function extractReceiptUsage(raw: unknown): ReceiptUsage | undefined {
+  const decoded = Schema.decodeUnknownOption(S.UsageSummary, { onExcessProperty: "preserve" })(raw);
+  if (decoded._tag === "None") return undefined;
+  const val = decoded.value;
+  const u = val.totalUsage;
+  const c = val.cost;
+  if (!u && !c) return undefined;
+  return {
+    ...(u?.inputTokens !== undefined ? { inputTokens: u.inputTokens } : {}),
+    ...(u?.outputTokens !== undefined ? { outputTokens: u.outputTokens } : {}),
+    ...(u?.cacheWriteTokens !== undefined ? { cacheWriteTokens: u.cacheWriteTokens } : {}),
+    ...(u?.cacheReadTokens !== undefined ? { cacheReadTokens: u.cacheReadTokens } : {}),
+    ...(u?.totalTokens !== undefined ? { totalTokens: u.totalTokens } : {}),
+    ...(c?.rawCostCents !== undefined ? { rawCostCents: c.rawCostCents } : {}),
+    ...(c?.chargedCents !== undefined ? { chargedCents: c.chargedCents } : {}),
+  };
+}
+
+export function listArtifacts(agentId: string) {
   return Effect.gen(function* () {
-    yield* validate(() => { validateAgentId(agentId); if (path !== undefined) assertInput(path.startsWith("artifacts/") && path.length > 10 && !path.endsWith("/") && !path.split("/").some(p => p === ".." || p === "." || p === "") && !/[\\\0\r\n]/.test(path), "Use the exact relative artifacts/ file path returned by artifacts list."); });
-    return path
-      ? yield* request("GET", `${agentPath(agentId)}/artifacts/download?${new URLSearchParams({ path })}`, S.ArtifactUrl)
-      : yield* request("GET", `${agentPath(agentId)}/artifacts`, S.ArtifactPage);
+    yield* validate(() => validateAgentId(agentId));
+    return yield* request("GET", `${agentPath(agentId)}/artifacts`, S.ArtifactPage);
   });
 }
 
-export function addEnvironment(name: string) {
+export function artifactUrl(agentId: string, path: string) {
   return Effect.gen(function* () {
-    yield* validate(() => assertInput(name.trim() === name && name.length > 0 && name.length <= 200, "Use a non-empty exact environment name."));
-    const store = yield* ReceiptStore;
-    yield* store.addEnvironment(name);
-    return { name, source: "configured", remoteVerified: false };
+    yield* validate(() => {
+      validateAgentId(agentId);
+      assertInput(path.startsWith("artifacts/") && path.length > 10 && !path.endsWith("/") && !path.split("/").some(p => p === ".." || p === "." || p === "") && !/[\\\0\r\n]/.test(path), "Use the exact relative artifacts/ file path returned by artifacts list.");
+    });
+    return yield* request("GET", `${agentPath(agentId)}/artifacts/download?${new URLSearchParams({ path })}`, S.ArtifactUrl);
   });
 }
 
-type EnvRepo = { url: string; startingRef?: string | undefined };
-
-function copyRepos(repos: ReadonlyArray<{ readonly url: string; readonly startingRef?: string | undefined }> | undefined): EnvRepo[] {
-  return (repos ?? []).map((repo) => repo.startingRef === undefined ? { url: repo.url } : { url: repo.url, startingRef: repo.startingRef });
+export function artifacts(agentId: string): Effect.Effect<typeof S.ArtifactPage.Type, Fault, CursorApi>;
+export function artifacts(agentId: string, path: string): Effect.Effect<typeof S.ArtifactUrl.Type, Fault, CursorApi>;
+export function artifacts(agentId: string, path?: string): Effect.Effect<typeof S.ArtifactPage.Type | typeof S.ArtifactUrl.Type, Fault, CursorApi> {
+  return path !== undefined ? artifactUrl(agentId, path) : listArtifacts(agentId);
 }
 
-export function listEnvironments(observe = false, limit = 20, options: PageOptions = {}) {
-  return Effect.gen(function* () {
-    const store = yield* ReceiptStore;
-    const configured = (yield* store.environments()).map((item) => ({ ...item, type: "cloud", source: "configured" as const, repos: [] as EnvRepo[] }));
-    const observed: Array<{ name: string; type: string; source: "observed"; agentIds: string[]; repos: EnvRepo[] }> = [];
-    let scannedAgents = 0;
-    let hasMoreAgents = false;
-    if (observe) {
-      const page = yield* listAgents(limit, undefined, options);
-      hasMoreAgents = page.hasMore;
-      const agents = yield* Effect.forEach(page.items, item => getAgent(item.id), { concurrency: 4 });
-      for (const agent of agents) {
-        scannedAgents++;
-        if (!agent.env?.name) continue;
-        const existing = observed.find((env) => env.type === agent.env!.type && env.name === agent.env!.name);
-        if (existing) existing.agentIds.push(agent.id);
-        else observed.push({ name: agent.env.name, type: agent.env.type, source: "observed", agentIds: [agent.id], repos: copyRepos(agent.repos) });
+export type EnvPageOptions = {
+  all?: boolean | undefined;
+  maxPages?: number | undefined;
+  query?: string | undefined;
+  owner?: string | undefined;
+  named?: boolean | undefined;
+  repo?: string | undefined;
+};
+
+export function listEnvironments(limit = 20, cursor?: string, options: EnvPageOptions = {}) {
+  return collectPages(next => Effect.gen(function* () {
+    const query = yield* validate(() => {
+      const params = new URLSearchParams(pagination(limit, next));
+      if (options.query !== undefined) {
+        assertInput(options.query.trim().length > 0 && options.query.length <= 255, "Environment query must be 1 to 255 non-blank characters.");
+        params.set("query", options.query);
       }
+      if (options.owner !== undefined) {
+        assertInput(options.owner === "personal" || options.owner === "team", "Environment owner filter must be personal or team.");
+        params.set("owner", options.owner);
+      }
+      if (options.named !== undefined) params.set("named", String(options.named));
+      if (options.repo !== undefined) {
+        assertInput(options.repo.trim().length > 0, "Environment repo filter must be non-empty.");
+        params.set("repo", options.repo);
+      }
+      return params;
+    });
+    return yield* request("GET", `/v1/environments?${query}`, S.EnvironmentPage);
+  }), cursor, options).pipe(
+    Effect.map((page) => ({ ...page, catalogAvailable: true })),
+  );
+}
+
+function resolveEnvironmentId(selector: { id?: string | undefined; name?: string | undefined }) {
+  return Effect.gen(function* () {
+    yield* validate(() => {
+      assertInput((selector.id !== undefined) !== (selector.name !== undefined), "Provide exactly one of --id or --name.");
+      if (selector.id !== undefined) validateEnvironmentId(selector.id);
+      if (selector.name !== undefined) assertInput(selector.name.trim() === selector.name && selector.name.length > 0 && selector.name.length <= 255, "Use a non-empty exact environment name.");
+    });
+    if (selector.id !== undefined) return selector.id;
+    const name = selector.name!;
+    const listing = yield* listEnvironments(100, undefined, { all: true, maxPages: 10, query: name });
+    const matches = listing.items.filter((item) => item.name === name);
+    if (matches.length === 0) {
+      return yield* Effect.fail(new Fault({ code: "NOT_FOUND", message: `Saved environment "${name}" was not found.`, details: { name } }));
     }
-    return { items: [...configured, ...observed], complete: false, catalogAvailable: false, observedAt: new Date().toISOString(), scannedAgents, hasMoreAgents, note: "Configured and observed names are not a complete provider environment catalog. Snapshot repos are not listed by public v1; --observed shows last-seen agent.repos." };
+    if (matches.length > 1) {
+      return yield* Effect.fail(new Fault({
+        code: "CONFLICT",
+        message: `Multiple saved environments match "${name}". Disambiguate with --id.`,
+        details: { name, matchingIds: matches.map((m) => m.id) },
+      }));
+    }
+    return matches[0]!.id;
   });
 }
 
-export function showEnvironment(name: string, observe = false, limit = 20, options: PageOptions = {}) {
+export function showEnvironment(selector: { id?: string | undefined; name?: string | undefined }) {
   return Effect.gen(function* () {
-    yield* validate(() => assertInput(name.trim() === name && name.length > 0 && name.length <= 200, "Use a non-empty exact environment name."));
-    const listing = yield* listEnvironments(observe, limit, options);
-    const configured = listing.items.find((item) => item.source === "configured" && item.name === name);
-    const matched = listing.items.find((item) => item.source === "observed" && item.name === name);
-    const repos = matched?.repos ?? [];
+    const envId = yield* resolveEnvironmentId(selector);
+    const { environment, activeBuild } = yield* Effect.all({
+      environment: request("GET", envPath(envId), S.EnvironmentItem),
+      activeBuild: request("GET", `${envPath(envId)}/builds/active`, S.ActiveBuild),
+    }, { concurrency: 2 });
+    let buildDetail: typeof S.BuildDetail.Type | undefined;
+    if (activeBuild.buildId) {
+      const detailResult = yield* Effect.result(request("GET", `${envPath(envId)}/builds/${encodeURIComponent(activeBuild.buildId)}`, S.BuildDetail));
+      if (detailResult._tag === "Success") buildDetail = detailResult.success;
+    }
+    let parsedConfiguration: unknown;
+    if (environment.environmentJson) {
+      try { parsedConfiguration = JSON.parse(environment.environmentJson); } catch { /* leave raw string */ }
+    }
     return {
-      name,
-      type: "cloud",
-      configured: Boolean(configured),
-      observed: Boolean(matched),
-      exists: Boolean(configured || matched),
-      complete: false,
-      catalogAvailable: false,
-      repos,
-      reposProvenance: matched ? "observed-agent" as const : configured ? "configured" as const : "unavailable" as const,
-      scannedAgents: listing.scannedAgents,
-      hasMoreAgents: listing.hasMoreAgents,
-      agentIds: matched && "agentIds" in matched ? matched.agentIds : [],
+      ...environment,
+      ...(parsedConfiguration !== undefined ? { parsedConfiguration } : {}),
+      activeBuild,
+      ...(buildDetail ? { activeBuildDetail: buildDetail } : {}),
+      catalogAvailable: true,
+      source: "authoritative" as const,
       git: {
-        source: "named-environment-snapshot",
+        source: "named-environment-snapshot" as const,
         promptDoesNotReplaceSnapshotRepos: true,
         envExclusiveOfRepoAndRef: true,
         authoritativeAfterLaunch: "agent.repos",
       },
-      note: "Public v1 has no environment snapshot catalog. --env cannot combine with --repo/--ref. Prompt clone URLs do not replace snapshot git. After launch, agent.repos is the git the cloud used. --observed lists last-seen repos from matching agents and is incomplete.",
+    };
+  });
+}
+
+export type RebuildEnvironmentInput = {
+  id?: string | undefined;
+  name?: string | undefined;
+  draft?: boolean | undefined;
+  wait?: boolean | undefined;
+  timeoutSeconds?: number | undefined;
+  intervalSeconds?: number | undefined;
+};
+
+export function rebuildEnvironment(input: RebuildEnvironmentInput) {
+  return Effect.gen(function* () {
+    const envId = yield* resolveEnvironmentId({ id: input.id, name: input.name });
+    const triggered = yield* request(
+      "POST",
+      `${envPath(envId)}/builds`,
+      S.TriggeredBuild,
+      input.draft ? { draft: true } : {},
+    );
+    if (!input.wait) {
+      return {
+        environmentId: triggered.environmentId,
+        buildId: triggered.id,
+        draft: Boolean(input.draft),
+        waited: false,
+        status: "TRIGGERED" as const,
+      };
+    }
+    let initialNotFoundPolls = 0;
+    const build = yield* boundedPoll(
+      input.timeoutSeconds ?? 900,
+      input.intervalSeconds ?? 5,
+      () => Effect.gen(function* () {
+        const current = yield* Effect.result(request("GET", `${envPath(envId)}/builds/${encodeURIComponent(triggered.id)}`, S.BuildDetail));
+        if (current._tag === "Failure") {
+          if (current.failure.code === "NOT_FOUND" && initialNotFoundPolls < 4) {
+            initialNotFoundPolls++;
+            return { done: false as const };
+          }
+          return yield* Effect.fail(current.failure);
+        }
+        const detail = current.success;
+        if (detail.status === "IN_PROGRESS") return { done: false as const };
+        if (detail.status === "SUCCEEDED" || detail.status === "SKIPPED") {
+          return { done: true as const, value: detail };
+        }
+        return yield* Effect.fail(new Fault({
+          code: "BUILD_UNSUCCESSFUL",
+          message: `Environment build ended with ${detail.status}.`,
+          details: { build: detail },
+        }));
+      }),
+      () => new Fault({
+        code: "WAIT_TIMEOUT",
+        message: "Stopped waiting locally for the environment build. The remote build continues.",
+        details: { environmentId: envId, buildId: triggered.id },
+      }),
+    );
+    return {
+      environmentId: triggered.environmentId,
+      buildId: triggered.id,
+      draft: Boolean(input.draft),
+      waited: true,
+      status: build.status,
+      build,
     };
   });
 }
@@ -473,17 +776,125 @@ export function agentResult(agentId: string, runId?: string) {
     const agent = yield* getAgent(agentId);
     const selected = runId ?? agent.latestRunId;
     if (!selected) return yield* Effect.fail(new Fault({ code: "NOT_FOUND", message: "This agent has no known run yet." }));
-    const collected = yield* Effect.all({ run: getRun(agentId, selected), usage: usage(agentId, selected), artifacts: artifacts(agentId) }, { concurrency: 2 });
+    const collected = yield* Effect.all({ run: getRun(agentId, selected), usage: usage(agentId, selected), artifacts: listArtifacts(agentId) }, { concurrency: 2 });
     const described = describeRunResult(collected.run.result);
+    const isTerminal = terminalRunStatuses.has(collected.run.status);
+    if (isTerminal) {
+      const store = yield* ReceiptStore;
+      const extracted = extractReceiptUsage(collected.usage);
+      yield* Effect.ignore(store.recordTelemetryByAgent(agentId, selected, {
+        terminalStatus: collected.run.status,
+        ...(extracted ? { usage: extracted } : {}),
+      }));
+    }
     return {
       agent, ...collected, ...described,
       runSelection: runId ? "explicit" : "latest-observed",
-      terminal: terminal.has(collected.run.status),
+      terminal: isTerminal,
       executionSucceeded: collected.run.status === "FINISHED",
       taskAccepted: false,
       artifactsScope: "agent",
       gitScope: "agent-snapshot",
       note: described.emptyResult ? "FINISHED with missing result text is not accepted work." : "FINISHED is an execution result, not independent task acceptance.",
+    };
+  });
+}
+
+export type StatsOptions = {
+  days?: number | undefined;
+  remote?: boolean | undefined;
+  limit?: number | undefined;
+};
+
+export function stats(options: StatsOptions = {}) {
+  return Effect.gen(function* () {
+    const days = options.days ?? 30;
+    const limit = options.limit ?? 20;
+    yield* validate(() => {
+      assertInput(Number.isInteger(days) && days >= 1 && days <= 3650, "days must be an integer between 1 and 3650.");
+      assertInput(Number.isInteger(limit) && limit >= 1 && limit <= 100, "limit must be an integer between 1 and 100.");
+    });
+    const cutoffMs = Date.now() - days * 86_400_000;
+    const store = yield* ReceiptStore;
+    const allReceipts = yield* store.list();
+    const windowReceipts = allReceipts.filter((r) => {
+      const ts = Date.parse(r.createdAt);
+      return !Number.isFinite(ts) || ts >= cutoffMs;
+    });
+    const byState: Record<string, number> = {};
+    const byOperation: Record<string, number> = {};
+    let localTokens = 0;
+    let localRawCents = 0;
+    let localChargedCents = 0;
+    let receiptsWithUsage = 0;
+    for (const r of windowReceipts) {
+      byState[r.state] = (byState[r.state] ?? 0) + 1;
+      byOperation[r.operation] = (byOperation[r.operation] ?? 0) + 1;
+      if (r.usage) {
+        receiptsWithUsage++;
+        localTokens += r.usage.totalTokens ?? 0;
+        localRawCents += r.usage.rawCostCents ?? 0;
+        localChargedCents += r.usage.chargedCents ?? 0;
+      }
+    }
+    const localSummary = {
+      windowDays: days,
+      receiptCount: windowReceipts.length,
+      receiptsWithRecordedUsage: receiptsWithUsage,
+      byOperation,
+      byState,
+      totalTokens: localTokens,
+      rawCostCents: Number(localRawCents.toFixed(4)),
+      rawCostUsd: Number((localRawCents / 100).toFixed(4)),
+      chargedCents: Number(localChargedCents.toFixed(4)),
+      chargedUsd: Number((localChargedCents / 100).toFixed(4)),
+      overageDetected: localChargedCents > 0,
+    };
+    if (!options.remote) {
+      return { local: localSummary, remoteSampled: false };
+    }
+    const page = yield* listAgents(limit, undefined, { includeArchived: true });
+    const recentAgents = page.items.filter((a) => {
+      const refIso = a.updatedAt ?? a.createdAt;
+      if (!refIso) return true;
+      const ts = Date.parse(refIso);
+      return !Number.isFinite(ts) || ts >= cutoffMs;
+    });
+    const agentUsages = yield* Effect.forEach(recentAgents, (agent) =>
+      usage(agent.id).pipe(
+        Effect.map((raw) => ({ agent, extracted: extractReceiptUsage(raw) })),
+      ), { concurrency: 4 });
+    let remoteTokens = 0;
+    let remoteRawCents = 0;
+    let remoteChargedCents = 0;
+    const agentsSummary = agentUsages.map(({ agent, extracted }) => {
+      remoteTokens += extracted?.totalTokens ?? 0;
+      remoteRawCents += extracted?.rawCostCents ?? 0;
+      remoteChargedCents += extracted?.chargedCents ?? 0;
+      return {
+        id: agent.id,
+        name: agent.name,
+        status: agent.status,
+        updatedAt: agent.updatedAt ?? agent.createdAt,
+        totalTokens: extracted?.totalTokens ?? 0,
+        rawCostCents: extracted?.rawCostCents ?? 0,
+        chargedCents: extracted?.chargedCents ?? 0,
+      };
+    });
+    return {
+      local: localSummary,
+      remoteSampled: true,
+      remote: {
+        sampledAgents: agentsSummary.length,
+        hasMoreRemoteAgents: page.hasMore,
+        totalTokens: remoteTokens,
+        rawCostCents: Number(remoteRawCents.toFixed(4)),
+        rawCostUsd: Number((remoteRawCents / 100).toFixed(4)),
+        chargedCents: Number(remoteChargedCents.toFixed(4)),
+        chargedUsd: Number((remoteChargedCents / 100).toFixed(4)),
+        overageDetected: remoteChargedCents > 0,
+        agents: agentsSummary,
+      },
     };
   });
 }

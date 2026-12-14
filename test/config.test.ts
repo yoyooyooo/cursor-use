@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Effect } from "effect";
 import { loadUserConfig, parseUserConfig, userConfigPath } from "../src/config.ts";
 
-test("user config parses the selected model variant and wait limits", () => {
+test("user config parses v1 selected model variant and wait limits", () => {
   const config = parseUserConfig(JSON.stringify({
     version: 1,
     model: { id: "grok-4.6", params: [{ id: "effort", value: "xhigh" }, { id: "fast", value: "false" }] },
@@ -16,6 +16,42 @@ test("user config parses the selected model variant and wait limits", () => {
     model: { id: "grok-4.6", params: [{ id: "effort", value: "xhigh" }, { id: "fast", value: "false" }] },
     wait: { timeoutSeconds: 900, intervalSeconds: 5 },
   });
+});
+
+test("user config v2 parses OMP-style modelRoles, @role pointers, and defaultThinkingLevel", () => {
+  const config = parseUserConfig(JSON.stringify({
+    version: 2,
+    defaultThinkingLevel: "high",
+    modelRoles: {
+      worker: ["grok-4.7:high"],
+      planner: ["grok-4.7:high"],
+      reviewer: ["grok-4.7:high"],
+      flash: ["deepseek-v41-flash-1017:max"],
+      default: "@worker",
+      plan: "@planner",
+      review: "@reviewer",
+      smol: "@flash",
+    },
+    wait: { timeoutSeconds: 900, intervalSeconds: 5 },
+  }));
+  expect(config.version).toBe(2);
+  expect(config.defaultThinkingLevel).toBe("high");
+  expect(config.modelRoles?.default).toBe("@worker");
+});
+
+test("modelRoles rejects dangling @role pointers and circular references at parse time", () => {
+  expect(() => parseUserConfig(JSON.stringify({
+    version: 2,
+    modelRoles: { default: "@missing" },
+  }))).toThrow();
+  expect(() => parseUserConfig(JSON.stringify({
+    version: 2,
+    modelRoles: { a: "@b", b: "@a" },
+  }))).toThrow();
+  expect(() => parseUserConfig(JSON.stringify({
+    version: 2,
+    modelRoles: { "@badkey": "grok-4.7" },
+  }))).toThrow();
 });
 
 test("missing user config is an empty versioned configuration", async () => {

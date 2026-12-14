@@ -1,6 +1,6 @@
 # CLI 契约
 
-适用于 cursor-use `0.2.x`。实现与参数由 [src/cli.ts](../../src/cli.ts) 和 `--help` 提供，业务行为由[产品范围](../product/scope.md)与[领域模型](../ssot/domain-model.md)约束。此处只描述已经实现的命令；真实验收见[0.2 证据](../evidence/2026-09-19-cloud-v02.md)。
+适用于 cursor-use `0.3.x`。实现与参数由 [src/cli.ts](../../src/cli.ts) 和 `--help` 提供，业务行为由[产品范围](../product/scope.md)与[领域模型](../ssot/domain-model.md)约束。此处只描述已经实现的命令；早期真实验收见[0.2 证据](../evidence/2026-09-19-cloud-v02.md)。
 
 ## 调用与输出
 
@@ -17,11 +17,14 @@
 | capabilities | 无 | 离线报告本版本的实现与缺口 |
 | doctor | 无 | 只读核验 API Key 身份、运行时与能力 |
 | models / repos | 无 | 读取账号模型或可访问 GitHub 仓库 |
+| run | 目标、prompt、--request-id，可选 --pull-artifacts、--archive-on-finish | 一体式幂等发车/续等、非空结果门禁、拉取全部产物并可选完活软归档 |
 | agents list | --limit, --cursor, --all, --max-pages, --exclude-archived, --pr-url | 有界分页和提供方过滤 |
 | agents show | --agent-id | 读取 Agent，包含服务端返回的环境和查看入口 |
 | agents result | --agent-id, 可选 --run-id | 汇总 Agent、Run、usage 和 Agent 级产物；`emptyResult` 在 result 文本为 null 或空白时为 true；任一查询失败都不伪造完整结果 |
 | agents launch | 目标、prompt、--request-id | 保存回执后创建付费 Agent 和首个 Run |
 | agents follow-up | --agent-id、prompt、--request-id，可选 --wait | 在原 Agent 创建付费 Run。忙碌时从不排队；`--wait` 等到空闲后再 POST 一次 |
+| agents steer | --agent-id、prompt、--request-id | 向活跃或待命 Agent 注入 `delivery=steer` 指令并落本地回执 |
+| agents archive / unarchive | --agent-id | 幂等软归档或恢复 Agent |
 | agents reconcile | --request-id | 回查创建结果，不再次派发 |
 | runs list | --agent-id, --limit, --cursor, --all, --max-pages | 有界 Run 分页 |
 | runs show | --agent-id, --run-id | 读取指定 Run |
@@ -30,10 +33,11 @@
 | runs stream | --agent-id, --run-id, --after-event, --timeout, --reconnects | 消费 SSE，输出 JSONL，断线有限重连 |
 | receipts list / show | show 使用 --request-id | 查询本地回执，不需要 Key |
 | receipts bind-run | --request-id, --run-id, --confirm | 人工确认未知提交的 Run 归属；只修改本地回执 |
-| envs add | --name | 本地登记准确名称，不修改云端 |
-| envs list | --observed, --limit, --all, --max-pages | 本地名称及可选有界历史观察；观察项可带 last-seen `repos[]`，始终非全量环境目录 |
-| envs show | --name，可选 --observed | 单个命名环境。公开 v1 没有 snapshot catalog；`--observed` 列出匹配 Agent 上看到的 `repos[]` |
+| envs list | --limit, --cursor, --all, --max-pages, --query, --owner, --named, --repo | 从官方权威 `/v1/environments` 分页读取保存环境 |
+| envs show | --name 或 --id | 读取权威环境配置、snapshot `repos` 与当前 `activeBuild` 状态 |
+| envs rebuild | --name 或 --id，可选 --draft、--wait | 触发环境快照重建并可选轮询至构建完成 |
 | usage | --agent-id, 可选 --run-id | 查询服务端提供的用量及费用信息 |
+| stats | --days, 可选 --remote, --limit | 聚合本地回执或远端近期 Agent 的 Token 与费用遥测（含 `overageDetected`） |
 | artifacts list / url | --agent-id，url 另需 --path | 列出 Agent 产物或获取临时下载 URL |
 | artifacts download | --agent-id, --path, --output, --sha256, --max-bytes, --timeout | 下载到新文件，计算并可核对 SHA-256，不覆盖已有文件 |
 | projects list | 无 | 明确返回 UNSUPPORTED，不返回伪造空列表 |
@@ -48,7 +52,7 @@ Prompt 必须从 `--prompt` 与 `--prompt-file` 二选一，非空且不超过 5
 
 ### 用户级配置
 
-CLI 可读取 `~/.cursor-use/config.json`。文件不存在时保持现有默认行为。文件必须是 64 KiB 以内的普通 JSON 文件，顶层字段必须符合 `version: 1`；损坏、超限或多余字段会在派发前返回 `INVALID_CONFIG`，不会静默忽略。
+CLI 可读取 `~/.cursor-use/config.json`。文件不存在时保持现有默认行为。文件必须是 64 KiB 以内的普通 JSON 文件，顶层支持 `version: 1` 或 `version: 2`（含 OMP 同构 `modelRoles`、`@role` 指针、有序回退数组与 `defaultThinkingLevel`）；损坏、超限、循环引用或多余字段会在派发前返回 `INVALID_CONFIG`，不会静默忽略。
 
 当前支持模型默认值和等待默认值：
 

@@ -1,6 +1,6 @@
 import { Fault, redact } from "./errors.ts";
 
-export type Method = "GET" | "POST";
+export type Method = "GET" | "POST" | "PATCH";
 export type ClientOptions = {
   apiKey?: string | undefined;
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
@@ -56,12 +56,12 @@ export function httpFailure(response: Response, method: Method, path: string, te
   return new Fault({
     code: response.status === 401 || response.status === 403 ? "AUTH_REJECTED" : response.status === 404 ? "NOT_FOUND" : response.status === 409 ? "CONFLICT" : response.status === 410 ? "STREAM_EXPIRED" : response.status === 429 ? "RATE_LIMITED" : "PROVIDER_ERROR",
     message: redact(`${response.status} ${method} ${path}: ${message}`, key), status: response.status,
-    uncertain: method === "POST" && (response.status >= 500 || response.status === 408 || providerCode === "agent_id_conflict"),
+    uncertain: method !== "GET" && (response.status >= 500 || response.status === 408 || providerCode === "agent_id_conflict"),
     providerCode, retryAfterSeconds, providerRequestId: response.headers.get("x-request-id") ?? undefined,
     details: { providerCode, retryAfterSeconds, requestId: response.headers.get("x-request-id") ?? undefined },
   });
 }
 
 export function networkFailure(error: unknown, method: Method, key?: string) {
-  return error instanceof Fault ? error : new Fault({ code: method === "POST" ? "OUTCOME_UNKNOWN" : "NETWORK_ERROR", message: redact(error instanceof Error ? error.message : "Cursor request failed.", key), uncertain: method === "POST" });
+  return error instanceof Fault ? error : new Fault({ code: method !== "GET" ? "OUTCOME_UNKNOWN" : "NETWORK_ERROR", message: redact(error instanceof Error ? error.message : "Cursor request failed.", key), uncertain: method !== "GET" });
 }
