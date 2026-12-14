@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { Effect, Schema } from "effect";
 import { Fault, assertInput } from "./errors.ts";
+import { THINKING_LEVELS, validateModelRolesConfig } from "./model-roles.ts";
 
 const ConfigModelParam = Schema.Struct({ id: Schema.String, value: Schema.String });
 const ConfigModel = Schema.Struct({
@@ -17,9 +18,12 @@ const ConfigStream = Schema.Struct({
   timeoutSeconds: Schema.optional(Schema.Number),
   reconnects: Schema.optional(Schema.Number),
 });
+const ModelRoleEntry = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
 export const UserConfigSchema = Schema.Struct({
-  version: Schema.Literals([1]),
+  version: Schema.Literals([1, 2]),
+  defaultThinkingLevel: Schema.optional(Schema.Literals(THINKING_LEVELS)),
   model: Schema.optional(ConfigModel),
+  modelRoles: Schema.optional(Schema.Record(Schema.String, ModelRoleEntry)),
   wait: Schema.optional(ConfigWait),
   stream: Schema.optional(ConfigStream),
 });
@@ -44,6 +48,9 @@ export function parseUserConfig(text: string, path = "~/.cursor-use/config.json"
         assertInput(param.value.length <= 500, "Config model parameter values must be at most 500 characters.");
       }
     }
+    if (parsed.modelRoles) {
+      validateModelRolesConfig(parsed.modelRoles);
+    }
     validateInteger(parsed.wait?.timeoutSeconds, "Config wait.timeoutSeconds", 1, 3600);
     validateInteger(parsed.wait?.intervalSeconds, "Config wait.intervalSeconds", 1, 3600);
     validateInteger(parsed.stream?.timeoutSeconds, "Config stream.timeoutSeconds", 1, 3600);
@@ -51,7 +58,7 @@ export function parseUserConfig(text: string, path = "~/.cursor-use/config.json"
     return parsed;
   } catch (error) {
     if (error instanceof Fault) throw error;
-    throw new Fault({ code: "INVALID_CONFIG", message: "~/.cursor-use/config.json is not valid JSON or does not match version 1.", details: { path } });
+    throw new Fault({ code: "INVALID_CONFIG", message: "~/.cursor-use/config.json is not valid JSON or does not match version 1 or 2.", details: { path } });
   }
 }
 

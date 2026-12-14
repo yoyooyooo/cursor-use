@@ -5,6 +5,7 @@ import { Fault } from "./errors.ts";
 import { respond, writeJson } from "./output.ts";
 import { ReceiptStore } from "./receipts.ts";
 import * as operations from "./operations.ts";
+import { previewRunTask, runTask } from "./run-task.ts";
 import { streamRun } from "./run-stream.ts";
 import { downloadArtifact } from "./artifact-download.ts";
 import { ModelParam } from "./schemas.ts";
@@ -23,6 +24,25 @@ const waitInterval = Flag.integer("interval").pipe(Flag.optional);
 const streamTimeout = Flag.integer("timeout").pipe(Flag.optional);
 const streamReconnects = Flag.integer("reconnects").pipe(Flag.optional);
 
+const launchTargetFlags = {
+  ...promptFlags,
+  env: optionalString("env"),
+  repo: optionalString("repo"),
+  ref: optionalString("ref"),
+  pr: optionalString("pr").pipe(Flag.withDescription("Target an existing GitHub pull request URL.")),
+  scratch: Flag.boolean("scratch").pipe(Flag.withDescription("Launch a no-repo agent on the universal cloud image.")),
+  model: optionalString("model").pipe(Flag.withDescription("Model ID, @role from config.json modelRoles, or <model|@role>:<level>[:fast|slow].")),
+  name: optionalString("name"),
+  autoPr: Flag.boolean("auto-pr"),
+  pushToRef: Flag.boolean("push-to-ref").pipe(Flag.withDescription("Push commits directly to the PR branch or non-protected startingRef.")),
+  skipReviewerRequest: Flag.boolean("skip-reviewer-request"),
+  mode: optionalString("mode"),
+  requestId: optionalString("request-id"),
+  modelParams: optionalString("model-params-file"),
+  repos: optionalString("repos-file"),
+  dryRun: Flag.boolean("dry-run"),
+};
+
 function readInputFile(path: string, maxBytes: number) {
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -37,7 +57,7 @@ function readInputFile(path: string, maxBytes: number) {
 function readJson<A>(path: Option.Option<string>, schema: Schema.Codec<A>) {
   return Effect.gen(function* () {
     if (Option.isNone(path)) return undefined;
-    const text = yield* readInputFile(path.value, 64 * 1024);
+    const text = yield* readInputFile(Option.getOrThrow(path), 64 * 1024);
     return yield* operations.validate(() => Schema.decodeUnknownSync(schema, { onExcessProperty: "error" })(JSON.parse(text)));
   });
 }
@@ -50,25 +70,84 @@ function readPrompt(args: { prompt: Option.Option<string>; promptFile: Option.Op
   });
 }
 
-const agents = Command.make("agents").pipe(Command.withSubcommands([
-  Command.make("list", { limit, cursor, ...pageFlags, excludeArchived: Flag.boolean("exclude-archived"), prUrl: optionalString("pr-url") }, (args) => respond(operations.listAgents(args.limit, optional(args.cursor), { ...args, includeArchived: args.excludeArchived ? false : undefined, prUrl: optional(args.prUrl) }))),
-  Command.make("show", { agentId: id }, (args) => respond(operations.getAgent(args.agentId))),
-  Command.make("result", { agentId: id, runId: optionalString("run-id") }, args => respond(operations.agentResult(args.agentId, optional(args.runId)))).pipe(Command.withDescription("Summarize Agent, Run, usage and artifacts. emptyResult is true when result text is missing; FINISHED is not task acceptance.")),
-  Command.make("launch", {
-    ...promptFlags,
-    env: optionalString("env"), repo: optionalString("repo"), ref: optionalString("ref"),
-    scratch: Flag.boolean("scratch"), model: optionalString("model"), name: optionalString("name"),
-    autoPr: Flag.boolean("auto-pr"), mode: optionalString("mode"), requestId: optionalString("request-id"),
-    modelParams: optionalString("model-params-file"), repos: optionalString("repos-file"), dryRun: Flag.boolean("dry-run"),
-  }, (args) => respond(Effect.gen(function* () {
+function buildLaunchInput(args: {
+  prompt: Option.Option<string>;
+  promptFile: Option.Option<string>;
+  env: Option.Option<string>;
+  repo: Option.Option<string>;
+  ref: Option.Option<string>;
+  pr: Option.Option<string>;
+  scratch: boolean;
+  model: Option.Option<string>;
+  name: Option.Option<string>;
+  autoPr: boolean;
+  pushToRef: boolean;
+  skipReviewerRequest: boolean;
+  mode: Option.Option<string>;
+  requestId: Option.Option<string>;
+  modelParams: Option.Option<string>;
+  repos: Option.Option<string>;
+}) {
+  return Effect.gen(function* () {
     const prompt = yield* readPrompt(args);
     const config = yield* loadUserConfig();
     const cliModel = optional(args.model);
     const modelParams = yield* readJson(args.modelParams, Schema.Array(ModelParam));
-    const repos = yield* readJson(args.repos, Schema.Array(Schema.Struct({ url: Schema.String, startingRef: Schema.optional(Schema.String) })));
-    const model = cliModel ?? config.model?.id;
-    const effectiveModelParams = modelParams ?? (cliModel === undefined ? config.model?.params : undefined);
-    const input = { prompt, env: optional(args.env), repo: optional(args.repo), ref: optional(args.ref), scratch: args.scratch, model, name: optional(args.name), autoPr: args.autoPr, mode: optional(args.mode), requestId: optional(args.requestId), modelParams: effectiveModelParams, repos };
+    const repos = yield* readJson(args.repos, Schema.Array(Schema.Struct({
+      url: Schema.String,
+      startingRef: Schema.optional(Schema.String),
+      prUrl: Schema.optional(Schema.String),
+    })));
+    const input: operations.LaunchInput = {
+      prompt,
+      env: optional(args.env),
+      repo: optional(args.repo),
+      ref: optional(args.ref),
+      pr: optional(args.pr),
+      scratch: args.scratch,
+      model: cliModel,
+      modelParams,
+      configModel: config.model,
+      modelRoles: config.modelRoles,
+      defaultThinkingLevel: config.defaultThinkingLevel,
+      name: optional(args.name),
+      autoPr: args.autoPr,
+      pushToRef: args.pushToRef,
+      skipReviewerRequest: args.skipReviewerRequest,
+      mode: optional(args.mode),
+      requestId: optional(args.requestId),
+      repos,
+    };
+    return { input, config };
+  });
+}
+
+const oneShotRun = Command.make("run", {
+  ...launchTargetFlags,
+  timeout: waitTimeout,
+  interval: waitInterval,
+  pullArtifacts: optionalString("pull-artifacts").pipe(Flag.withDescription("Download all produced artifacts into this local directory.")),
+  archiveOnFinish: Flag.boolean("archive-on-finish").pipe(Flag.withDescription("Archive the Cloud Agent once the run finishes and artifacts are verified.")),
+  allowEmptyResult: Flag.boolean("allow-empty-result"),
+}, (args) => respond(Effect.gen(function* () {
+  const { input, config } = yield* buildLaunchInput(args);
+  const taskInput = {
+    launch: input,
+    timeoutSeconds: optional(args.timeout) ?? config.wait?.timeoutSeconds ?? 900,
+    intervalSeconds: optional(args.interval) ?? config.wait?.intervalSeconds ?? 5,
+    pullArtifactsDir: optional(args.pullArtifacts),
+    archiveOnFinish: args.archiveOnFinish,
+    allowEmptyResult: args.allowEmptyResult,
+  };
+  return yield* args.dryRun ? operations.validate(() => previewRunTask(taskInput)) : runTask(taskInput);
+}))).pipe(Command.withDescription("One-shot batch lifecycle: idempotent launch, wait, artifact pull, and optional archive-on-finish."));
+
+const agents = Command.make("agents").pipe(Command.withSubcommands([
+  Command.make("list", { limit, cursor, ...pageFlags, excludeArchived: Flag.boolean("exclude-archived"), prUrl: optionalString("pr-url") }, (args) => respond(operations.listAgents(args.limit, optional(args.cursor), { ...args, includeArchived: args.excludeArchived ? false : undefined, prUrl: optional(args.prUrl) }))),
+  Command.make("show", { agentId: id }, (args) => respond(operations.getAgent(args.agentId))),
+  Command.make("result", { agentId: id, runId: optionalString("run-id") }, args => respond(operations.agentResult(args.agentId, optional(args.runId)))).pipe(Command.withDescription("Summarize Agent, Run, usage and artifacts. emptyResult is true when result text is missing; FINISHED is not task acceptance.")),
+  Command.make("launch", launchTargetFlags, (args) => respond(Effect.gen(function* () {
+    const { input } = yield* buildLaunchInput(args);
     return yield* args.dryRun ? operations.validate(() => operations.previewLaunch(input)) : operations.launch(input);
   }))).pipe(Command.withDescription("Start a paid Cloud Agent. Saves a recovery receipt before submission.")),
   Command.make("follow-up", {
@@ -85,6 +164,14 @@ const agents = Command.make("agents").pipe(Command.withSubcommands([
       intervalSeconds: optional(args.interval) ?? config.wait?.intervalSeconds ?? 5,
     });
   }))).pipe(Command.withDescription("Create a paid follow-up run. Busy agents never queue; prefer --wait, or treat 409 agent_busy as wait then a new --request-id.")),
+  Command.make("steer", {
+    agentId: id, ...promptFlags, requestId: optionalString("request-id"),
+  }, (args) => respond(Effect.gen(function* () {
+    const prompt = yield* readPrompt(args);
+    return yield* operations.steer({ agentId: args.agentId, prompt, requestId: optional(args.requestId) });
+  }))).pipe(Command.withDescription("Steer an active or idle Cloud Agent turn in-flight (delivery=steer) with a recovery receipt.")),
+  Command.make("archive", { agentId: id }, (args) => respond(operations.archiveAgent(args.agentId))).pipe(Command.withDescription("Idempotently soft-archive an Agent after work is complete.")),
+  Command.make("unarchive", { agentId: id }, (args) => respond(operations.unarchiveAgent(args.agentId))).pipe(Command.withDescription("Idempotently unarchive an Agent so it can accept new runs.")),
   Command.make("reconcile", { requestId: Flag.string("request-id") }, (args) => respond(operations.reconcile(args.requestId))),
 ]));
 
@@ -113,9 +200,43 @@ const receipts = Command.make("receipts").pipe(Command.withSubcommands([
 ]));
 
 const environments = Command.make("envs").pipe(Command.withSubcommands([
-  Command.make("add", { name: Flag.string("name") }, (args) => respond(operations.addEnvironment(args.name))),
-  Command.make("list", { observed: Flag.boolean("observed"), limit, ...pageFlags }, (args) => respond(operations.listEnvironments(args.observed, args.limit, args))),
-  Command.make("show", { name: Flag.string("name"), observed: Flag.boolean("observed").pipe(Flag.withDescription("Include last-seen snapshot repos from matching agents. Not a complete catalog.")), limit, ...pageFlags }, (args) => respond(operations.showEnvironment(args.name, args.observed, args.limit, args))).pipe(Command.withDescription("Show one named environment. Public v1 has no snapshot catalog; --observed lists last-seen agent.repos.")),
+  Command.make("list", {
+    limit,
+    cursor,
+    ...pageFlags,
+    query: optionalString("query"),
+    owner: optionalString("owner"),
+    named: Flag.boolean("named"),
+    repo: optionalString("repo"),
+  }, (args) => respond(operations.listEnvironments(args.limit, optional(args.cursor), {
+    ...args,
+    query: optional(args.query),
+    owner: optional(args.owner),
+    named: args.named ? true : undefined,
+    repo: optional(args.repo),
+  }))).pipe(Command.withDescription("List saved Cloud Agent environments from the authoritative v1 catalog.")),
+  Command.make("show", {
+    name: optionalString("name"),
+    id: optionalString("id"),
+  }, (args) => respond(operations.showEnvironment({ name: optional(args.name), id: optional(args.id) }))).pipe(Command.withDescription("Show authoritative environment configuration, snapshot repositories, and active Build status by --name or --id.")),
+  Command.make("rebuild", {
+    name: optionalString("name"),
+    id: optionalString("id"),
+    draft: Flag.boolean("draft"),
+    wait: Flag.boolean("wait"),
+    timeout: waitTimeout,
+    interval: waitInterval,
+  }, (args) => respond(Effect.gen(function* () {
+    const config = yield* loadUserConfig();
+    return yield* operations.rebuildEnvironment({
+      name: optional(args.name),
+      id: optional(args.id),
+      draft: args.draft,
+      wait: args.wait,
+      timeoutSeconds: optional(args.timeout) ?? config.wait?.timeoutSeconds ?? 900,
+      intervalSeconds: optional(args.interval) ?? config.wait?.intervalSeconds ?? 5,
+    });
+  }))).pipe(Command.withDescription("Trigger a fresh snapshot Build for a saved environment (--name or --id) and optionally --wait.")),
 ]));
 
 const artifacts = Command.make("artifacts").pipe(Command.withSubcommands([
@@ -123,6 +244,14 @@ const artifacts = Command.make("artifacts").pipe(Command.withSubcommands([
   Command.make("url", { agentId: id, path: Flag.string("path") }, (args) => respond(operations.artifacts(args.agentId, args.path))),
   Command.make("download", { agentId: id, path: Flag.string("path"), output: Flag.string("output"), maxBytes: Flag.integer("max-bytes").pipe(Flag.withDefault(64 * 1024 * 1024)), timeout: Flag.integer("timeout").pipe(Flag.withDefault(120)), sha256: optionalString("sha256") }, args => respond(downloadArtifact(args.agentId, args.path, args.output, { maxBytes: args.maxBytes, timeoutSeconds: args.timeout, expectedSha256: optional(args.sha256) }))),
 ]));
+
+const statsCommand = Command.make("stats", {
+  days: Flag.integer("days").pipe(Flag.withDefault(30)),
+  remote: Flag.boolean("remote").pipe(Flag.withDescription("Also sample recent remote Agents from /v1/agents and aggregate /usage.")),
+  limit: Flag.integer("limit").pipe(Flag.withDefault(20)),
+}, (args) => respond(operations.stats({ days: args.days, remote: args.remote, limit: args.limit }))).pipe(
+  Command.withDescription("Summarize local receipt token/cost telemetry and optional remote account usage."),
+);
 
 const command = Command.make(name).pipe(
   Command.withDescription("Control Cursor Cloud Agents with recoverable requests and JSON results."),
@@ -132,10 +261,12 @@ const command = Command.make(name).pipe(
     Command.make("doctor", {}, () => respond(Effect.gen(function* () { return { identity: yield* operations.whoami(), runtime: { bun: Bun.version, version }, capabilities: operations.capabilities }; }))),
     Command.make("models", {}, () => respond(operations.models())),
     Command.make("repos", {}, () => respond(operations.repositories())),
+    oneShotRun,
     agents, runs, receipts, environments, artifacts,
     Command.make("usage", { agentId: id, runId: optionalString("run-id") }, (args) => respond(operations.usage(args.agentId, optional(args.runId)))),
+    statsCommand,
     Command.make("projects").pipe(Command.withSubcommands([
-      Command.make("list", {}, () => Effect.fail(new Fault({ code: "UNSUPPORTED", message: "Native Projects listing has no verified public API. Repositories and environment groups are not Projects.", details: { url: "https://cursor.com/docs/agent/projects" } }))),
+      Command.make("list", {}, () => Effect.fail(new Fault({ code: "UNSUPPORTED", message: "Native Projects operations are out of cursor-use scope. Repositories and environment groups are not Projects.", details: { url: "https://cursor.com/docs/agent/projects" } }))),
     ])),
   ]),
 );

@@ -5,9 +5,20 @@ import { join } from "node:path";
 import { Context, Effect, Layer, Schedule, Schema } from "effect";
 import { Fault } from "./errors.ts";
 
+export const ReceiptUsageSchema = Schema.Struct({
+  inputTokens: Schema.optional(Schema.Number),
+  outputTokens: Schema.optional(Schema.Number),
+  cacheWriteTokens: Schema.optional(Schema.Number),
+  cacheReadTokens: Schema.optional(Schema.Number),
+  totalTokens: Schema.optional(Schema.Number),
+  rawCostCents: Schema.optional(Schema.Number),
+  chargedCents: Schema.optional(Schema.Number),
+});
+export type ReceiptUsage = typeof ReceiptUsageSchema.Type;
+
 export const ReceiptSchema = Schema.Struct({
   requestId: Schema.String,
-  operation: Schema.Literals(["launch", "follow-up"]),
+  operation: Schema.Literals(["launch", "follow-up", "steer"]),
   account: Schema.String,
   fingerprint: Schema.String,
   agentId: Schema.String,
@@ -19,20 +30,30 @@ export const ReceiptSchema = Schema.Struct({
   updatedAt: Schema.String,
   target: Schema.optional(Schema.String),
   environmentName: Schema.optional(Schema.String),
-  expectedRepos: Schema.optional(Schema.Array(Schema.Struct({ url: Schema.String, startingRef: Schema.optional(Schema.String) }))),
+  expectedRepos: Schema.optional(Schema.Array(Schema.Struct({
+    url: Schema.String,
+    startingRef: Schema.optional(Schema.String),
+    prUrl: Schema.optional(Schema.String),
+  }))),
   scratch: Schema.optional(Schema.Boolean),
+  resolvedModel: Schema.optional(Schema.String),
+  terminalStatus: Schema.optional(Schema.String),
+  archived: Schema.optional(Schema.Boolean),
+  usage: Schema.optional(ReceiptUsageSchema),
+  delivery: Schema.optional(Schema.Literals(["steered", "queued"])),
   error: Schema.optional(Schema.String),
 });
 export type Receipt = typeof ReceiptSchema.Type;
+
+export type ReceiptTelemetryPatch = Partial<Pick<Receipt, "terminalStatus" | "archived" | "usage" | "resolvedModel">>;
 
 export class ReceiptStore extends Context.Service<ReceiptStore, {
   readonly prepare: (receipt: Receipt) => Effect.Effect<Receipt, Fault>;
   readonly get: (requestId: string) => Effect.Effect<Receipt, Fault>;
   readonly claim: (requestId: string) => Effect.Effect<boolean, Fault>;
-  readonly update: (requestId: string, patch: Pick<Receipt, "state"> & Partial<Pick<Receipt, "runId" | "error" | "runAttribution">>) => Effect.Effect<Receipt, Fault>;
+  readonly update: (requestId: string, patch: Pick<Receipt, "state"> & Partial<Pick<Receipt, "runId" | "error" | "runAttribution" | "resolvedModel" | "delivery" | "terminalStatus" | "archived" | "usage">>) => Effect.Effect<Receipt, Fault>;
+  readonly recordTelemetryByAgent: (agentId: string, runId: string | undefined, patch: ReceiptTelemetryPatch) => Effect.Effect<number, Fault>;
   readonly list: () => Effect.Effect<ReadonlyArray<Receipt>, Fault>;
-  readonly addEnvironment: (name: string) => Effect.Effect<void, Fault>;
-  readonly environments: () => Effect.Effect<ReadonlyArray<{ name: string; createdAt: string }>, Fault>;
 }>()("cursor-use/ReceiptStore") {}
 
 export function makeReceiptStore(directory: string): typeof ReceiptStore.Service {
@@ -50,7 +71,7 @@ export function makeReceiptStore(directory: string): typeof ReceiptStore.Service
         try {
           chmodSync(databasePath, 0o600);
           db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
-          db.exec("CREATE TABLE IF NOT EXISTS receipts (request_id TEXT PRIMARY KEY, account TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS environments (name TEXT PRIMARY KEY, created_at TEXT NOT NULL);");
+          db.exec("CREATE TABLE IF NOT EXISTS receipts (request_id TEXT PRIMARY KEY, account TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL);");
           return db;
         } catch (error) { db.close(); throw error; }
       },
@@ -100,9 +121,33 @@ export function makeReceiptStore(directory: string): typeof ReceiptStore.Service
       }
       return save(db, { ...current, ...patch, updatedAt: new Date().toISOString() });
     }).immediate()),
+    recordTelemetryByAgent: (agentId, runId, patch) => using((db) => db.transaction(() => {
+      const rows = db.query<{ data: string }, []>("SELECT data FROM receipts WHERE state = 'submitted' ORDER BY rowid DESC").all();
+      let updatedCount = 0;
+      const now = new Date().toISOString();
+      for (const row of rows) {
+        const current = parse(row);
+        if (current.agentId !== agentId) continue;
+        if (runId !== undefined && current.runId !== undefined && current.runId !== runId) {
+          if (patch.archived !== undefined) {
+            save(db, { ...current, archived: patch.archived, updatedAt: now });
+            updatedCount++;
+          }
+          continue;
+        }
+        save(db, {
+          ...current,
+          ...(patch.terminalStatus !== undefined ? { terminalStatus: patch.terminalStatus } : {}),
+          ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
+          ...(patch.resolvedModel !== undefined ? { resolvedModel: patch.resolvedModel } : {}),
+          ...(patch.usage !== undefined ? { usage: { ...current.usage, ...patch.usage } } : {}),
+          updatedAt: now,
+        });
+        updatedCount++;
+      }
+      return updatedCount;
+    }).immediate()),
     list: () => using((db) => db.query<{ data: string }, []>("SELECT data FROM receipts ORDER BY rowid DESC").all().map(parse)),
-    addEnvironment: (name) => using((db) => { db.query("INSERT INTO environments (name, created_at) VALUES (?, ?) ON CONFLICT DO NOTHING").run(name, new Date().toISOString()); }),
-    environments: () => using((db) => db.query<{ name: string; createdAt: string }, []>("SELECT name, created_at AS createdAt FROM environments ORDER BY name").all()),
   };
 }
 

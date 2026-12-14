@@ -1,14 +1,34 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Fiber, Stream } from "effect";
 import { TestClock } from "effect/testing";
+import { ArtifactDownloader } from "../src/artifact-download.ts";
 import { CursorApi, type Method } from "../src/cursor-api.ts";
-import { Fault } from "../src/errors.ts";
-import { launch, launchBody, previewLaunch, followUp, reconcile, waitRun, listAgents, listEnvironments, addEnvironment, getRun, bindRun, cancelRun, agentResult, showEnvironment } from "../src/operations.ts";
-import { FOLLOW_UP_BUSY_NEXT_STEP } from "../src/errors.ts";
+import { Fault, FOLLOW_UP_BUSY_NEXT_STEP } from "../src/errors.ts";
+import {
+  agentResult,
+  archiveAgent,
+  bindRun,
+  cancelRun,
+  followUp,
+  getRun,
+  launch,
+  launchBody,
+  listAgents,
+  listEnvironments,
+  previewLaunch,
+  rebuildEnvironment,
+  reconcile,
+  showEnvironment,
+  stats,
+  steer,
+  unarchiveAgent,
+  waitRun,
+} from "../src/operations.ts";
 import { makeReceiptStore, ReceiptStore, type Receipt } from "../src/receipts.ts";
+import { runTask } from "../src/run-task.ts";
 
 type Call = { method: Method; path: string; body?: unknown };
 
@@ -16,51 +36,169 @@ function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "cursor-use-test-"));
   const store = makeReceiptStore(directory);
   const calls: Call[] = [];
-  const agents = new Map<string, { id: string; latestRunId: string; env: { type: string; name?: string }; repos: Array<{ url: string; startingRef?: string }> }>();
+  const agents = new Map<string, {
+    id: string;
+    latestRunId: string;
+    status?: string;
+    env: { type: string; name?: string };
+    repos?: Array<{ url: string; startingRef?: string; prUrl?: string }>;
+  }>();
   let account = 42;
   let dropLaunch = false;
   let dropFollowUp = false;
   let followUpBusy = false;
+  let omitScratchRepos = false;
   let runGets = 0;
+  let buildGets = 0;
   let runStatus: string | ((n: number) => string) = "FINISHED";
   let runResult: string | null = "test result";
   let returnedEnvironment: string | undefined;
-  const api: typeof CursorApi.Service = { events: () => Stream.die("Unexpected SSE request"), request: (method, path, body) => Effect.suspend((): Effect.Effect<unknown, Fault> => {
-    calls.push({ method, path, body });
-    if (path === "/v1/me") return Effect.succeed({ userId: account });
-    if (path === "/v1/models") return Effect.succeed({ items: [{ id: "test-model", parameters: [{ id: "reasoning", values: [{ value: "low" }, { value: "high" }] }], variants: [{ params: [{ id: "reasoning", value: "low" }] }, { params: [{ id: "reasoning", value: "high" }] }] }] });
-    if (method === "POST" && path === "/v1/agents") {
-      const payload = body as { agentId: string; env?: { name: string }; repos?: Array<{ url: string; startingRef?: string }> };
-      const envName = returnedEnvironment ?? payload.env?.name;
-      const repos = payload.repos ?? (payload.env?.name ? [{ url: "https://github.com/example/attached" }] : []);
-      const agent = { id: payload.agentId, latestRunId: "run-initial", env: { type: "cloud", ...(envName ? { name: envName } : {}) }, repos };
-      agents.set(agent.id, agent);
-      return dropLaunch ? Effect.fail(new Fault({ code: "OUTCOME_UNKNOWN", message: "response lost", uncertain: true })) : Effect.succeed({ agent, run: { id: "run-initial", agentId: agent.id, status: "CREATING" } });
-    }
-    const agentId = path.split("/")[3]!;
-    if (method === "POST" && path.endsWith("/cancel")) return Effect.succeed({ id: path.split("/")[5] });
-    if (path.includes("/usage")) return Effect.succeed({ runs: [], cost: { chargedCents: 0 } });
-    if (path.endsWith("/artifacts")) return Effect.succeed({ items: [{ path: "artifacts/proof.txt", sizeBytes: 4 }] });
-    if (method === "POST" && path.endsWith("/runs")) {
-      if (followUpBusy) return Effect.fail(new Fault({ code: "CONFLICT", message: "Agent is busy", status: 409, uncertain: false, providerCode: "agent_busy" }));
-      return dropFollowUp ? Effect.fail(new Fault({ code: "OUTCOME_UNKNOWN", message: "response lost", uncertain: true })) : Effect.succeed({ run: { id: "run-followup", agentId, status: "CREATING" } });
-    }
-    if (path.includes("/runs/")) {
-      runGets++;
-      const status = typeof runStatus === "function" ? runStatus(runGets) : runStatus;
-      return Effect.succeed({ id: path.split("/")[5], agentId, status, result: runResult, git: { branches: [] } });
-    }
-    if (path.startsWith("/v1/agents?")) return Effect.succeed({ items: [...agents.values()].map(({ id }) => ({ id })), nextCursor: "another-page" });
-    const agent = agents.get(agentId);
-    return agent ? Effect.succeed(agent) : Effect.fail(new Fault({ code: "NOT_FOUND", message: "missing", status: 404, uncertain: false }));
-  }) };
-  const run = <A, E>(effect: Effect.Effect<A, E, CursorApi | ReceiptStore>) => Effect.runPromise(effect.pipe(Effect.provideService(CursorApi, api), Effect.provideService(ReceiptStore, store)));
+  const api: typeof CursorApi.Service = {
+    events: () => Stream.die("Unexpected SSE request"),
+    request: (method, path, body) => Effect.suspend((): Effect.Effect<unknown, Fault> => {
+      calls.push({ method, path, body });
+      if (path === "/v1/me") return Effect.succeed({ userId: account });
+      if (path === "/v1/models") {
+        return Effect.succeed({
+          items: [
+            {
+              id: "test-model",
+              parameters: [{ id: "reasoning", values: [{ value: "low" }, { value: "high" }] }],
+              variants: [{ params: [{ id: "reasoning", value: "low" }] }, { params: [{ id: "reasoning", value: "high" }] }],
+            },
+            {
+              id: "grok-4.7",
+              variants: [
+                { params: [{ id: "context", value: "256k" }, { id: "reasoning_effort", value: "high" }, { id: "fast", value: "false" }] },
+                { params: [{ id: "context", value: "500k" }, { id: "reasoning_effort", value: "high" }, { id: "fast", value: "true" }], isDefault: true, isMaxMode: true },
+              ],
+            },
+            {
+              id: "deepseek-v41-flash-1017",
+              variants: [
+                { params: [{ id: "reasoning_effort", value: "high" }] },
+                { params: [{ id: "reasoning_effort", value: "max" }], isDefault: true },
+              ],
+            },
+          ],
+        });
+      }
+      if (path.startsWith("/v1/environments")) {
+        if (method === "POST" && path.endsWith("/builds")) {
+          return Effect.succeed({ id: "bld-new-1", environmentId: "env-common-1" });
+        }
+        if (path.endsWith("/builds/active")) {
+          return Effect.succeed({ type: "build", buildId: "bld-active-1" });
+        }
+        if (path.includes("/builds/")) {
+          buildGets++;
+          if (path.endsWith("bld-new-1") && buildGets === 1) {
+            return Effect.fail(new Fault({ code: "NOT_FOUND", message: "briefly missing", status: 404, uncertain: false }));
+          }
+          return Effect.succeed({
+            id: path.split("/").at(-1)!,
+            environmentId: "env-common-1",
+            status: path.endsWith("bld-new-1") && buildGets < 3 ? "IN_PROGRESS" : "SUCCEEDED",
+            snapshotState: "ACTIVE",
+          });
+        }
+        if (path === "/v1/environments/env-common-1") {
+          return Effect.succeed({
+            id: "env-common-1",
+            name: "test-env",
+            owner: "personal",
+            repos: [{ url: "https://github.com/example/attached" }],
+            environmentJson: JSON.stringify({ install: "./install.sh", start: "./start.sh" }),
+          });
+        }
+        return Effect.succeed({
+          items: [
+            { id: "env-unnamed", owner: "personal", repos: [{ url: "https://github.com/example/unnamed" }] },
+            { id: "env-common-1", name: "test-env", owner: "personal", repos: [{ url: "https://github.com/example/attached" }] },
+          ],
+          nextCursor: null,
+        });
+      }
+      if (method === "POST" && path === "/v1/agents") {
+        const payload = body as { agentId: string; env?: { name: string }; repos?: Array<{ url: string; startingRef?: string; prUrl?: string }> };
+        const envName = returnedEnvironment ?? payload.env?.name;
+        const repos = payload.repos ?? (payload.env?.name ? [{ url: "https://github.com/example/attached" }] : omitScratchRepos ? undefined : []);
+        const agent = {
+          id: payload.agentId,
+          latestRunId: "run-initial",
+          status: "ACTIVE",
+          env: { type: "cloud", ...(envName ? { name: envName } : {}) },
+          ...(repos !== undefined ? { repos } : {}),
+        };
+        agents.set(agent.id, agent);
+        return dropLaunch
+          ? Effect.fail(new Fault({ code: "OUTCOME_UNKNOWN", message: "response lost", uncertain: true }))
+          : Effect.succeed({ agent, run: { id: "run-initial", agentId: agent.id, status: "CREATING" } });
+      }
+      const agentId = path.split("/")[3]!;
+      if (method === "POST" && path.endsWith("/archive")) {
+        const existing = agents.get(agentId);
+        if (existing) existing.status = "ARCHIVED";
+        return Effect.succeed({ id: agentId });
+      }
+      if (method === "POST" && path.endsWith("/unarchive")) {
+        const existing = agents.get(agentId);
+        if (existing) existing.status = "IDLE";
+        return Effect.succeed({ id: agentId });
+      }
+      if (method === "POST" && path.endsWith("/cancel")) return Effect.succeed({ id: path.split("/")[5] });
+      if (path.includes("/usage")) {
+        return Effect.succeed({
+          totalUsage: { inputTokens: 1000, outputTokens: 500, cacheReadTokens: 4000, cacheWriteTokens: 0, totalTokens: 5500 },
+          cost: { rawCostCents: 12.5, chargedCents: 0 },
+          runs: [],
+        });
+      }
+      if (path.includes("/artifacts/download")) {
+        return Effect.succeed({ url: "https://cloud-agent-artifacts.s3.us-east-1.amazonaws.com/proof.txt" });
+      }
+      if (path.endsWith("/artifacts")) return Effect.succeed({ items: [{ path: "artifacts/sub/proof.txt", sizeBytes: 5 }] });
+      if (method === "POST" && path.endsWith("/runs")) {
+        const payload = body as { delivery?: string };
+        if (payload?.delivery === "steer") {
+          return Effect.succeed({ delivery: "steered", runId: "run-initial" });
+        }
+        if (followUpBusy) return Effect.fail(new Fault({ code: "CONFLICT", message: "Agent is busy", status: 409, uncertain: false, providerCode: "agent_busy" }));
+        return dropFollowUp
+          ? Effect.fail(new Fault({ code: "OUTCOME_UNKNOWN", message: "response lost", uncertain: true }))
+          : Effect.succeed({ run: { id: "run-followup", agentId, status: "CREATING" } });
+      }
+      if (path.includes("/runs/")) {
+        runGets++;
+        const status = typeof runStatus === "function" ? runStatus(runGets) : runStatus;
+        return Effect.succeed({ id: path.split("/")[5], agentId, status, result: runResult, git: { branches: [] } });
+      }
+      if (path.startsWith("/v1/agents?")) return Effect.succeed({ items: [...agents.values()].map(({ id, status }) => ({ id, status })), nextCursor: undefined });
+      const agent = agents.get(agentId);
+      return agent ? Effect.succeed(agent) : Effect.fail(new Fault({ code: "NOT_FOUND", message: "missing", status: 404, uncertain: false }));
+    }),
+  };
+  const downloader: typeof ArtifactDownloader.Service = {
+    download: (_url, output) => Effect.sync(() => {
+      Bun.write(output, "proof");
+      return { output, bytes: 5, sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" };
+    }),
+  };
+  const run = <A, E>(effect: Effect.Effect<A, E, CursorApi | ReceiptStore | ArtifactDownloader>) =>
+    Effect.runPromise(
+      effect.pipe(
+        Effect.provideService(CursorApi, api),
+        Effect.provideService(ReceiptStore, store),
+        Effect.provideService(ArtifactDownloader, downloader),
+      ),
+    );
   return {
-    directory, store, calls, agents, api, run,
+    directory, store, calls, agents, api, downloader, run,
     setAccount: (value: number) => { account = value; },
     dropLaunch: () => { dropLaunch = true; },
     dropFollowUp: () => { dropFollowUp = true; },
     rejectFollowUpBusy: () => { followUpBusy = true; },
+    setOmitScratchRepos: (value: boolean) => { omitScratchRepos = value; },
     setStatus: (value: string | ((n: number) => string)) => { runStatus = value; },
     setResult: (value: string | null) => { runResult = value; },
     setReturnedEnvironment: (value: string) => { returnedEnvironment = value; },
@@ -80,6 +218,163 @@ test("a completed receipt survives restart and prevents duplicate launches", asy
   expect(f.calls.find((call) => call.method === "POST")?.body).toMatchObject({ agentId: first.receipt.agentId, env: { type: "cloud", name: "test-env" }, autoCreatePR: false, workOnCurrentBranch: false });
   const database = readFileSync(join(f.directory, "state.sqlite"));
   expect(database.includes(Buffer.from(input.prompt))).toBe(false);
+});
+
+test("--scratch launch succeeds even when provider omits agent.repos field", async () => {
+  const f = fixture();
+  f.setOmitScratchRepos(true);
+  const created = await f.run(launch({ scratch: true, prompt: "Run isolated scratch check", requestId: "scratch-omit-repos" }));
+  expect(created.receipt).toMatchObject({ state: "submitted", scratch: true });
+});
+
+test("WAITING_FOR_BACKGROUND_WORK is treated as active in waitRun and followUp", async () => {
+  const f = fixture();
+  const first = await f.run(launch(input));
+  f.setStatus("WAITING_FOR_BACKGROUND_WORK");
+  const busy = await f.run(Effect.result(followUp({ agentId: first.receipt.agentId, prompt: "Too early", requestId: "bg-busy" })));
+  expect(busy._tag).toBe("Failure");
+  if (busy._tag === "Failure") {
+    expect(busy.failure).toMatchObject({ code: "CONFLICT", providerCode: "agent_busy", details: { activeRunStatus: "WAITING_FOR_BACKGROUND_WORK" } });
+  }
+
+  f.setStatus((n) => (n < 3 ? "WAITING_FOR_BACKGROUND_WORK" : "FINISHED"));
+  const waited = await Effect.runPromise(Effect.gen(function* () {
+    const fiber = yield* Effect.forkChild(waitRun(first.receipt.agentId, "run-initial", 10, 1));
+    yield* TestClock.adjust("1 second");
+    yield* TestClock.adjust("1 second");
+    return yield* Fiber.join(fiber);
+  }).pipe(Effect.provideService(CursorApi, f.api), Effect.provide(TestClock.layer())));
+  expect(waited.run.status).toBe("FINISHED");
+});
+
+test("modelRoles resolves @role chains, :level variant matching, and fallback arrays", async () => {
+  const f = fixture();
+  const modelRoles = {
+    worker: ["unavailable-future-model:high", "grok-4.7:high"],
+    flash: ["deepseek-v41-flash-1017:max"],
+    default: "@worker",
+    smol: "@flash",
+  };
+  const workerLaunch = await f.run(launch({
+    scratch: true,
+    prompt: "Check role fallback",
+    requestId: "role-worker",
+    modelRoles,
+    defaultThinkingLevel: "high",
+  }));
+  expect(workerLaunch.receipt.resolvedModel).toBe("grok-4.7");
+  const postBody = f.calls.find((c) => c.method === "POST" && c.path === "/v1/agents")?.body as { model: { id: string; params: Array<{ id: string; value: string }> } };
+  expect(postBody.model).toEqual({
+    id: "grok-4.7",
+    params: [{ id: "context", value: "500k" }, { id: "reasoning_effort", value: "high" }, { id: "fast", value: "true" }],
+  });
+
+  await f.run(launch({
+    scratch: true,
+    prompt: "Check smol pointer",
+    requestId: "role-smol",
+    model: "@smol",
+    modelRoles,
+  }));
+  const smolPost = f.calls.filter((c) => c.method === "POST" && c.path === "/v1/agents")[1]?.body as { model: { id: string; params: Array<{ id: string; value: string }> } };
+  expect(smolPost.model).toEqual({
+    id: "deepseek-v41-flash-1017",
+    params: [{ id: "reasoning_effort", value: "max" }],
+  });
+});
+
+test("--pr and --push-to-ref build PR payloads while guarding mainline branches", async () => {
+  expect(launchBody({
+    prompt: "Fix PR lint",
+    pr: "https://github.com/example/repo/pull/99",
+    pushToRef: true,
+  })).toMatchObject({
+    workOnCurrentBranch: true,
+    repos: [{ url: "https://github.com/example/repo", prUrl: "https://github.com/example/repo/pull/99" }],
+  });
+  expect(() => launchBody({ prompt: "bad", repo: "https://github.com/example/repo", ref: "main", pushToRef: true })).toThrow("protected mainline");
+  expect(() => launchBody({ prompt: "bad", repo: "https://github.com/example/repo", ref: "refs/heads/master", pushToRef: true })).toThrow("protected mainline");
+  expect(() => launchBody({ prompt: "bad", scratch: true, pushToRef: true })).toThrow("--push-to-ref");
+  expect(launchBody({ prompt: "good", repo: "https://github.com/example/repo", ref: "feat/safe", pushToRef: true })).toMatchObject({ workOnCurrentBranch: true });
+});
+
+test("one-shot runTask launches, waits, pulls artifacts, records cost stats, and archives", async () => {
+  const f = fixture();
+  const outDir = join(f.directory, "pulled");
+  const outcome = await f.run(runTask({
+    launch: {
+      env: "test-env",
+      prompt: "Generate artifact and finish",
+      requestId: "oneshot-1",
+      model: "grok-4.7:high",
+    },
+    pullArtifactsDir: outDir,
+    archiveOnFinish: true,
+  }));
+  expect(outcome.archived).toBe(true);
+  expect(outcome.taskAccepted).toBe(true);
+  expect(outcome.downloadedArtifacts).toHaveLength(1);
+  expect(existsSync(join(outDir, "sub", "proof.txt"))).toBe(true);
+
+  const receipt = await Effect.runPromise(f.store.get("oneshot-1"));
+  expect(receipt).toMatchObject({
+    state: "submitted",
+    resolvedModel: "grok-4.7",
+    terminalStatus: "FINISHED",
+    archived: true,
+    usage: { totalTokens: 5500, rawCostCents: 12.5, chargedCents: 0 },
+  });
+
+  const report = await f.run(stats({ days: 7, remote: true }));
+  expect(report.local).toMatchObject({ receiptCount: 1, totalTokens: 5500, rawCostCents: 12.5, chargedCents: 0, overageDetected: false });
+  expect(report.remote).toMatchObject({ sampledAgents: 1, totalTokens: 5500 });
+});
+
+test("one-shot runTask refuses empty result and skips archive so forensics remain", async () => {
+  const f = fixture();
+  f.setResult("   ");
+  const failed = await f.run(Effect.result(runTask({
+    launch: { scratch: true, prompt: "Silent fail", requestId: "oneshot-empty" },
+    archiveOnFinish: true,
+  })));
+  expect(failed._tag).toBe("Failure");
+  if (failed._tag === "Failure") expect(failed.failure.code).toBe("EMPTY_RESULT");
+  expect(f.calls.some((c) => c.path.endsWith("/archive"))).toBe(false);
+});
+
+test("steer and archive/unarchive are idempotent and recorded in receipts", async () => {
+  const f = fixture();
+  const first = await f.run(launch(input));
+  const steered = await f.run(steer({ agentId: first.receipt.agentId, prompt: "Focus on edge case", requestId: "steer-1" }));
+  expect(steered).toMatchObject({ delivery: "steered", runId: "run-initial" });
+  const replayed = await f.run(steer({ agentId: first.receipt.agentId, prompt: "Focus on edge case", requestId: "steer-1" }));
+  expect(replayed).toMatchObject({ replayed: true });
+  expect(await f.run(archiveAgent(first.receipt.agentId))).toEqual({ id: first.receipt.agentId, archived: true });
+  expect(await f.run(unarchiveAgent(first.receipt.agentId))).toEqual({ id: first.receipt.agentId, archived: false });
+});
+
+test("authoritative envs list, show, and rebuild handle unnamed entries and initial 404 build lag", async () => {
+  const f = fixture();
+  const listed = await f.run(listEnvironments(20));
+  expect(listed).toMatchObject({ catalogAvailable: true, complete: true });
+  expect(listed.items).toHaveLength(2);
+  const shown = await f.run(showEnvironment({ name: "test-env" }));
+  expect(shown).toMatchObject({
+    id: "env-common-1",
+    name: "test-env",
+    catalogAvailable: true,
+    parsedConfiguration: { install: "./install.sh", start: "./start.sh" },
+    activeBuild: { type: "build", buildId: "bld-active-1" },
+    activeBuildDetail: { status: "SUCCEEDED" },
+  });
+  const rebuilt = await Effect.runPromise(Effect.gen(function* () {
+    const fiber = yield* Effect.forkChild(rebuildEnvironment({ name: "test-env", wait: true, timeoutSeconds: 30, intervalSeconds: 1 }));
+    yield* TestClock.adjust("1 second");
+    yield* TestClock.adjust("1 second");
+    yield* TestClock.adjust("1 second");
+    return yield* Fiber.join(fiber);
+  }).pipe(Effect.provideService(CursorApi, f.api), Effect.provide(TestClock.layer())));
+  expect(rebuilt).toMatchObject({ environmentId: "env-common-1", buildId: "bld-new-1", status: "SUCCEEDED", waited: true });
 });
 
 test("a lost launch response is reconciled by identity without another POST", async () => {
@@ -180,19 +475,6 @@ test("a wait deadline interrupts a stalled GET, never the cloud run", async () =
   if (result._tag !== "Failure") throw new Error("Expected failure");
   expect(result.failure.code).toBe("WAIT_TIMEOUT");
   expect(calls).toEqual([{ method: "GET", path: "/v1/agents/bc-example/runs/run-initial" }]);
-});
-
-test("environment observations stay partial and distinguish configured names", async () => {
-  const f = fixture();
-  await f.run(addEnvironment("user-choice"));
-  await f.run(launch(input));
-  const envs = await f.run(listEnvironments(true));
-  expect(envs).toMatchObject({ complete: false, hasMoreAgents: true, scannedAgents: 1 });
-  expect(envs.items).toEqual(expect.arrayContaining([
-    expect.objectContaining({ name: "user-choice", source: "configured", repos: [] }),
-    expect.objectContaining({ name: "test-env", source: "observed", repos: [{ url: "https://github.com/example/attached" }] }),
-  ]));
-  expect(await f.run(listAgents(20, "previous"))).toMatchObject({ complete: false });
 });
 
 test("invalid targets are rejected before a remote request", async () => {
@@ -381,25 +663,6 @@ test("a rejected busy follow-up POST requires a new request ID and is not retrie
   if (replay._tag !== "Failure") throw new Error("Expected failure");
   expect(replay.failure.code).toBe("REQUEST_REJECTED");
   expect(f.calls.filter((call) => call.method === "POST" && String(call.path).endsWith("/runs"))).toHaveLength(1);
-});
-
-test("envs show lists last-seen snapshot repos without treating observation as a catalog", async () => {
-  const f = fixture();
-  await f.run(addEnvironment("test-env"));
-  await f.run(launch(input));
-  const shown = await f.run(showEnvironment("test-env", true));
-  expect(shown).toMatchObject({
-    name: "test-env",
-    configured: true,
-    observed: true,
-    complete: false,
-    catalogAvailable: false,
-    reposProvenance: "observed-agent",
-    repos: [{ url: "https://github.com/example/attached" }],
-    git: { promptDoesNotReplaceSnapshotRepos: true, envExclusiveOfRepoAndRef: true, authoritativeAfterLaunch: "agent.repos" },
-  });
-  const unseen = await f.run(showEnvironment("missing-env"));
-  expect(unseen).toMatchObject({ exists: false, repos: [], reposProvenance: "unavailable", catalogAvailable: false });
 });
 
 test("empty result text is first-class and is not treated as accepted work", async () => {

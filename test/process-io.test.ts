@@ -23,19 +23,54 @@ test("JSON output survives pipe backpressure beyond 64 KiB", async () => {
   expect(await new Response(child.stderr).text()).toBe("");
 });
 
-test("independent CLI processes can initialize and update the same state directory", async () => {
+test("independent processes can initialize and update the same SQLite receipt store concurrently", async () => {
   const directory = mkdtempSync(join(tmpdir(), "cursor-use-process-test-"));
-  const children = Array.from({ length: 6 }, (_, index) => Bun.spawn([process.execPath, "dist/main.js", "envs", "add", "--name", `env-${index}`, "--json"], {
-    cwd: root, env: { NO_COLOR: "1", CURSOR_USE_STATE_DIR: directory }, stdout: "pipe", stderr: "pipe", timeout: 4000,
-  }));
-  const results = await Promise.all(children.map(async (child) => ({ code: await child.exited, out: await new Response(child.stdout).text(), err: await new Response(child.stderr).text() })));
+  const children = Array.from({ length: 6 }, (_, index) => {
+    const script = `
+      import { Effect } from "effect";
+      import { makeReceiptStore } from "./src/receipts.ts";
+      const store = makeReceiptStore(process.env.CURSOR_USE_STATE_DIR!);
+      const now = new Date().toISOString();
+      await Effect.runPromise(store.prepare({
+        requestId: "req-${index}",
+        operation: "launch",
+        account: "42",
+        fingerprint: "fp-${index}",
+        agentId: "bc-${index}",
+        state: "submitted",
+        createdAt: now,
+        updatedAt: now,
+      }));
+      process.stdout.write(JSON.stringify({ ok: true, index: ${index} }) + "\\n");
+    `;
+    return Bun.spawn([process.execPath, "--eval", script], {
+      cwd: root,
+      env: { NO_COLOR: "1", CURSOR_USE_STATE_DIR: directory },
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 4000,
+    });
+  });
+  const results = await Promise.all(children.map(async (child) => ({
+    code: await child.exited,
+    out: await new Response(child.stdout).text(),
+    err: await new Response(child.stderr).text(),
+  })));
   for (const result of results) {
     expect(result.err).toBe("");
     expect(result.code).toBe(0);
     expect(JSON.parse(result.out).ok).toBe(true);
   }
-  const child = Bun.spawn([process.execPath, "dist/main.js", "envs", "list", "--json"], { cwd: root, env: { CURSOR_USE_STATE_DIR: directory }, stdout: "pipe", stderr: "pipe", timeout: 4000 });
+  const child = Bun.spawn([process.execPath, "dist/main.js", "receipts", "list", "--json"], {
+    cwd: root,
+    env: { CURSOR_USE_STATE_DIR: directory },
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 4000,
+  });
   const out = JSON.parse(await new Response(child.stdout).text());
-  expect(out.data.items.map((item: { name: string }) => item.name)).toEqual(["env-0", "env-1", "env-2", "env-3", "env-4", "env-5"]);
+  expect(out.data.map((item: { requestId: string }) => item.requestId).sort()).toEqual([
+    "req-0", "req-1", "req-2", "req-3", "req-4", "req-5",
+  ]);
   expect(await child.exited).toBe(0);
 });

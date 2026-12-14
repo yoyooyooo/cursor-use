@@ -20,6 +20,7 @@
 以指定 Run 的响应判断执行状态，而不是只看 Agent 是否 ACTIVE 或 IDLE。原始服务端状态应保留；未知状态不得自行归为成功。
 
 - `CREATING`、`RUNNING` 表示当前 Run 尚未结束。
+- `WAITING_FOR_BACKGROUND_WORK` 同样属于活跃运行态（云端正在等待后台进程或子 Agent），轮询等待须继续，未加 `--wait` 的 `follow-up` 须视为忙碌。
 - `FINISHED` 表示该轮执行结束，不自动证明用户验收通过。
 - 错误、取消或过期属于不同结果，不能统一输出为完成成功。
 - Agent 的 `IDLE` 只表示可接受续派，也可能出现在可恢复错误之后。

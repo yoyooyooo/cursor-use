@@ -15,11 +15,11 @@ export function makeCursorApi(options: ClientOptions): typeof CursorApi.Service 
   const once = (method: Method, path: string, body?: unknown) => Effect.tryPromise({
     try: async (signal) => {
       const response = await openCursorResponse(options, method, path, signal, body);
-      const text = await readResponseText(response, maxBytes, method === "POST");
+      const text = await readResponseText(response, maxBytes, method !== "GET");
       if (!response.ok) throw httpFailure(response, method, path, text, options.apiKey);
       if (response.status === 204) return {};
       try { return JSON.parse(text) as unknown; }
-      catch { throw new Fault({ code: "PROVIDER_CONTRACT", message: "Cursor returned invalid JSON.", uncertain: method === "POST" }); }
+      catch { throw new Fault({ code: "PROVIDER_CONTRACT", message: "Cursor returned invalid JSON.", uncertain: method !== "GET" }); }
     },
     catch: (error) => networkFailure(error, method, options.apiKey),
   });

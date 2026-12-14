@@ -38,7 +38,9 @@ for (const entrypoint of ["src/main.ts", "dist/main.js"]) {
       expect(result.stdout).toContain("--help");
       expect(result.stdout).toContain("--version");
       expect(result.stdout).toContain("Control Cursor Cloud Agents");
+      expect(result.stdout).toContain("run");
       expect(result.stdout).toContain("agents");
+      expect(result.stdout).toContain("stats");
       expect(result.stderr).toBe("");
     });
 
@@ -77,27 +79,60 @@ for (const entrypoint of ["src/main.ts", "dist/main.js"]) {
       expect(result.stdout).toBe("");
     });
 
-    test("capabilities explicitly report unavailable native Projects", async () => {
+    test("capabilities report authoritative environment catalog and out-of-scope native Projects", async () => {
       const result = await invoke(entrypoint, ["capabilities", "--json"]);
       expect(result.exitCode).toBe(0);
-      expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, data: { nativeProjects: { available: false }, environmentCatalog: { complete: false } } });
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        ok: true,
+        data: { nativeProjects: { available: false }, environmentCatalog: { available: "authoritative", complete: true } },
+      });
       expect(result.stderr).toBe("");
       const projects = await invoke(entrypoint, ["projects", "list", "--json"]);
       expect(projects.exitCode).toBe(1);
       expect(JSON.parse(projects.stderr).error.code).toBe("UNSUPPORTED");
     });
 
-    test("launch dry-run applies the user model default and explicit flags win", async () => {
+    test("launch and run dry-run apply v1/v2 modelRoles defaults and explicit @role flags", async () => {
       const home = mkdtempSync(join(tmpdir(), "cursor-use-cli-config-"));
       mkdirSync(join(home, ".cursor-use"));
-      writeFileSync(join(home, ".cursor-use", "config.json"), JSON.stringify({ version: 1, model: { id: "grok-4.6", params: [{ id: "effort", value: "xhigh" }, { id: "fast", value: "false" }] } }));
-      const configured = await invoke(entrypoint, ["agents", "launch", "--scratch", "--prompt", "configured model", "--dry-run", "--json"], home);
+      writeFileSync(join(home, ".cursor-use", "config.json"), JSON.stringify({
+        version: 2,
+        defaultThinkingLevel: "high",
+        modelRoles: {
+          worker: ["grok-4.7:high"],
+          flash: ["deepseek-v41-flash-1017:max"],
+          default: "@worker",
+          smol: "@flash",
+        },
+      }));
+      const configured = await invoke(entrypoint, ["agents", "launch", "--scratch", "--prompt", "configured role", "--dry-run", "--json"], home);
       expect(configured.exitCode).toBe(0);
-      expect(JSON.parse(configured.stdout)).toMatchObject({ ok: true, data: { request: { model: { id: "grok-4.6", params: [{ id: "effort", value: "xhigh" }, { id: "fast", value: "false" }] } } } });
-      const explicit = await invoke(entrypoint, ["agents", "launch", "--scratch", "--prompt", "explicit model", "--model", "test-model", "--dry-run", "--json"], home);
-      expect(explicit.exitCode).toBe(0);
-      expect(JSON.parse(explicit.stdout)).toMatchObject({ ok: true, data: { request: { model: { id: "test-model" } } } });
-      expect(JSON.parse(explicit.stdout).data.request.model.params).toBeUndefined();
+      expect(JSON.parse(configured.stdout)).toMatchObject({
+        ok: true,
+        data: {
+          request: { model: { id: "grok-4.7" } },
+          modelSelection: { requested: "@default", fromRole: true, candidates: [{ id: "grok-4.7", level: "high" }] },
+        },
+      });
+      const smolRun = await invoke(entrypoint, ["run", "--pr", "https://github.com/example/repo/pull/42", "--push-to-ref", "--model", "@smol", "--archive-on-finish", "--prompt", "fix ci", "--dry-run", "--json"], home);
+      expect(smolRun.exitCode).toBe(0);
+      expect(JSON.parse(smolRun.stdout)).toMatchObject({
+        ok: true,
+        data: {
+          request: {
+            workOnCurrentBranch: true,
+            repos: [{ url: "https://github.com/example/repo", prUrl: "https://github.com/example/repo/pull/42" }],
+            model: { id: "deepseek-v41-flash-1017" },
+          },
+          lifecycle: { mode: "one-shot-run", archiveOnFinish: true },
+        },
+      });
+    });
+
+    test("--push-to-ref rejects mainline branches locally before any network call", async () => {
+      const blocked = await invoke(entrypoint, ["run", "--repo", "https://github.com/example/repo", "--ref", "main", "--push-to-ref", "--prompt", "bad push", "--dry-run", "--json"]);
+      expect(blocked.exitCode).toBe(1);
+      expect(JSON.parse(blocked.stderr).error.code).toBe("INVALID_INPUT");
     });
 
     test("invalid user config fails before dry-run", async () => {
@@ -145,7 +180,7 @@ for (const entrypoint of ["src/main.ts", "dist/main.js"]) {
       expect(JSON.parse(combined.stderr).error.code).toBe("INVALID_INPUT");
     });
 
-    test("follow-up, result and envs show help describe the lived recovery holes", async () => {
+    test("follow-up, result, envs and stats help/local modes work cleanly", async () => {
       const follow = await invoke(entrypoint, ["agents", "follow-up", "--help"]);
       expect(follow.exitCode).toBe(0);
       expect(follow.stdout).toContain("--wait");
@@ -156,13 +191,10 @@ for (const entrypoint of ["src/main.ts", "dist/main.js"]) {
       const envs = await invoke(entrypoint, ["envs", "show", "--help"]);
       expect(envs.exitCode).toBe(0);
       expect(envs.stdout).toContain("--name");
-      expect(envs.stdout).toContain("--observed");
-      const shown = await invoke(entrypoint, ["envs", "show", "--name", "common", "--json"]);
-      expect(shown.exitCode).toBe(0);
-      expect(JSON.parse(shown.stdout)).toMatchObject({
-        ok: true,
-        data: { name: "common", catalogAvailable: false, reposProvenance: "unavailable", git: { promptDoesNotReplaceSnapshotRepos: true } },
-      });
+      expect(envs.stdout).toContain("--id");
+      const localStats = await invoke(entrypoint, ["stats", "--days", "7"]);
+      expect(localStats.exitCode).toBe(0);
+      expect(JSON.parse(localStats.stdout)).toMatchObject({ ok: true, data: { remoteSampled: false, local: { windowDays: 7, receiptCount: 0 } } });
     });
   });
 }
