@@ -4,8 +4,9 @@ import { CursorApi, type Method } from "./cursor-api.ts";
 import { assertInput, Fault, FOLLOW_UP_BUSY_NEXT_STEP, updateFault, validateAgentId, validateRunId } from "./errors.ts";
 import { ReceiptStore, type Receipt, type ReceiptUsage } from "./receipts.ts";
 import * as S from "./schemas.ts";
-import { resolveModelAgainstCatalog } from "./model-roles.ts";
+import { resolveModelsAgainstCatalog, type ResolvedModelChoice } from "./model-roles.ts";
 import {
+  parsePullRequestUrl,
   resolveLaunchPlan,
   validatePrompt,
   validateRepository,
@@ -187,22 +188,51 @@ function newReceipt(input: {
   };
 }
 
-function targetMatches(agent: typeof S.Agent.Type, receipt: Receipt) {
+function normalizeRepoKey(value: string): string {
+  const candidate = /^https?:\/\//i.test(value) ? value : `https://${value}`;
+  try {
+    const url = new URL(validateRepository(candidate));
+    return `${url.host}${url.pathname}`.toLowerCase().replace(/\/$/, "").replace(/\.git$/, "");
+  } catch {
+    return "";
+  }
+}
+
+function normalizePrKey(value: string): string {
+  try {
+    return parsePullRequestUrl(value).prUrl.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function targetMatches(
+  agent: typeof S.Agent.Type,
+  receipt: Receipt,
+  options: { readonly run?: typeof S.Run.Type | undefined; readonly requirePrProof?: boolean | undefined } = {},
+) {
   if (agent.id !== receipt.agentId || agent.env?.type !== "cloud") return false;
   if (receipt.environmentName && (agent.env?.type !== "cloud" || agent.env.name !== receipt.environmentName)) return false;
   const scratch = receipt.scratch || receipt.target === "scratch";
   if (!receipt.environmentName && !scratch && !receipt.expectedRepos) return false;
   if (scratch && ((agent.repos?.length ?? 0) !== 0 || Boolean(agent.env?.name))) return false;
   if (receipt.expectedRepos) {
-    const normalize = (value: string) => {
-      try { const url = new URL(validateRepository(value)); return `${url.host}${url.pathname}`.toLowerCase().replace(/\/$/, "").replace(/\.git$/, ""); }
-      catch { return ""; }
-    };
     if (agent.repos?.length !== receipt.expectedRepos.length) return false;
     if (!receipt.expectedRepos.every((expected, i) => {
       const actual = agent.repos![i]!;
-      if (!normalize(expected.url) || normalize(expected.url) !== normalize(actual.url)) return false;
+      const expectedRepo = normalizeRepoKey(expected.url);
+      if (!expectedRepo || expectedRepo !== normalizeRepoKey(actual.url)) return false;
       if (expected.startingRef && expected.startingRef !== actual.startingRef) return false;
+      if (!expected.prUrl && actual.prUrl !== undefined) return false;
+      if (expected.prUrl) {
+        const expectedPr = normalizePrKey(expected.prUrl);
+        if (!expectedPr) return false;
+        if (actual.prUrl !== undefined && normalizePrKey(actual.prUrl) !== expectedPr) return false;
+        const branch = options.run?.git?.branches?.find((b) => normalizeRepoKey(b.repoUrl) === expectedRepo);
+        if (branch !== undefined && (!branch.prUrl || normalizePrKey(branch.prUrl) !== expectedPr)) return false;
+        const proven = actual.prUrl !== undefined || (branch?.prUrl !== undefined && normalizePrKey(branch.prUrl) === expectedPr);
+        if (options.requirePrProof && !proven) return false;
+      }
       return true;
     })) return false;
   }
@@ -218,7 +248,13 @@ function reconcileReceipt(receipt: Receipt) {
     const result = yield* Effect.result(getAgent(receipt.agentId));
     if (result._tag === "Failure") return yield* Effect.fail(new Fault({ code: "OUTCOME_UNKNOWN", message: "Unable to prove whether the launch exists. No new request was sent.", uncertain: true, details: { receipt, lookupCode: result.failure.code } }));
     const agent = result.success;
-    if (!targetMatches(agent, receipt)) return yield* Effect.fail(new Fault({ code: "OUTCOME_UNKNOWN", message: "The observed agent does not confirm the recorded identity and target. No new request was sent.", uncertain: true, details: { receipt, agent } }));
+    const needsRunPrProof = Boolean(receipt.expectedRepos?.some((r) => Boolean(r.prUrl))) && Boolean(agent.latestRunId);
+    let observedRun: typeof S.Run.Type | undefined;
+    if (needsRunPrProof && agent.latestRunId) {
+      const runRes = yield* Effect.result(getRun(agent.id, agent.latestRunId));
+      if (runRes._tag === "Success") observedRun = runRes.success;
+    }
+    if (!targetMatches(agent, receipt, { run: observedRun, requirePrProof: true })) return yield* Effect.fail(new Fault({ code: "OUTCOME_UNKNOWN", message: "The observed agent does not confirm the recorded identity and target. No new request was sent.", uncertain: true, details: { receipt, agent } }));
     if (!agent.latestRunId) return yield* Effect.fail(new Fault({ code: "OUTCOME_UNKNOWN", message: "Agent exists but its run ID is not yet available. Query again later.", uncertain: true, details: { receipt, agent } }));
     const updated = yield* store.update(receipt.requestId, { state: "submitted", runId: agent.latestRunId, runAttribution: "latest-observed" });
     return { receipt: updated, agent, recovered: true, runAttribution: updated.runAttribution === "latest-observed" ? "latest_observed_not_proven_initial" : updated.runAttribution ?? "legacy-unclassified" };
@@ -290,34 +326,70 @@ export function launch(input: LaunchInput) {
     const existing = yield* existingReceipt(candidate);
     if (existing && existing.state !== "prepared") return yield* reconcileReceipt(existing);
 
-    let finalBody: Record<string, unknown> = body;
-    let resolvedModelId: string | undefined;
+    let modelChoices: ReadonlyArray<ResolvedModelChoice | undefined> = [undefined];
     if (modelPlan) {
       const catalog = yield* models();
-      const resolved = yield* validate(() => resolveModelAgainstCatalog(modelPlan, catalog.items, input.defaultThinkingLevel));
-      resolvedModelId = resolved.id;
-      finalBody = {
-        ...body,
-        model: {
-          id: resolved.id,
-          ...(resolved.params && resolved.params.length > 0
-            ? { params: resolved.params.map((p) => ({ id: p.id, value: p.value })) }
-            : {}),
-        },
-      };
+      modelChoices = yield* validate(() => resolveModelsAgainstCatalog(modelPlan, catalog.items, input.defaultThinkingLevel));
     }
 
     const store = yield* ReceiptStore;
-    const receipt = yield* store.prepare(candidate);
+    let receipt = yield* store.prepare(candidate);
     if (!(yield* store.claim(receipt.requestId))) return yield* reconcileReceipt(yield* store.get(receipt.requestId));
+
+    const attemptChoice = (choice: ResolvedModelChoice | undefined, targetReceipt: Receipt) => {
+      const payloadBody: Record<string, unknown> = choice
+        ? {
+            ...body,
+            model: {
+              id: choice.id,
+              ...(choice.params && choice.params.length > 0
+                ? { params: choice.params.map((p) => ({ id: p.id, value: p.value })) }
+                : {}),
+            },
+          }
+        : body;
+      return request("POST", "/v1/agents", S.CreatedAgent, { ...payloadBody, agentId: targetReceipt.agentId }).pipe(
+        Effect.flatMap((created) => targetMatches(created.agent, targetReceipt, { run: created.run }) && created.run.agentId === targetReceipt.agentId
+          ? Effect.succeed({ created, resolvedModelId: choice?.id })
+          : Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: "Cursor did not confirm the requested agent ID and target. Preserve returned IDs; do not retry.", uncertain: true, details: created }))),
+      );
+    };
+
+    let chosenModelId: string | undefined;
+    const dispatchWithQuotaFallback = Effect.gen(function* () {
+      for (let i = 0; i < modelChoices.length; i++) {
+        if (i > 0) {
+          receipt = yield* store.update(receipt.requestId, {
+            state: "dispatching",
+            agentId: `bc-${randomUUID()}`,
+          });
+        }
+        const outcome = yield* Effect.result(attemptChoice(modelChoices[i], receipt));
+        if (outcome._tag === "Success") {
+          chosenModelId = outcome.success.resolvedModelId;
+          return outcome.success.created;
+        }
+        const err = outcome.failure;
+        const canFallback = i + 1 < modelChoices.length
+          && err.uncertain === false
+          && err.providerCode === "usage_limit_exceeded";
+        if (!canFallback) {
+          return yield* Effect.fail(err);
+        }
+      }
+      return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "No model candidates available." }));
+    });
+
     return yield* saveOutcome(
       receipt,
-      request("POST", "/v1/agents", S.CreatedAgent, { ...finalBody, agentId: receipt.agentId }).pipe(
-        Effect.flatMap((created) => targetMatches(created.agent, receipt) && created.run.agentId === receipt.agentId
-          ? Effect.succeed(created)
-          : Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: "Cursor did not confirm the requested agent ID and target. Preserve returned IDs; do not retry.", uncertain: true, details: created }))),
-      ),
-      resolvedModelId ? { resolvedModel: resolvedModelId } : undefined,
+      dispatchWithQuotaFallback,
+    ).pipe(
+      Effect.flatMap((res) => chosenModelId && res.receipt.resolvedModel !== chosenModelId
+        ? store.update(res.receipt.requestId, { state: "submitted", resolvedModel: chosenModelId }).pipe(
+            Effect.map((updatedReceipt) => ({ ...res, receipt: updatedReceipt })),
+            Effect.orElseSucceed(() => res),
+          )
+        : Effect.succeed(res)),
     );
   });
 }
@@ -656,15 +728,22 @@ function resolveEnvironmentId(selector: { id?: string | undefined; name?: string
     const name = selector.name!;
     const listing = yield* listEnvironments(100, undefined, { all: true, maxPages: 10, query: name });
     const matches = listing.items.filter((item) => item.name === name);
-    if (matches.length === 0) {
-      return yield* Effect.fail(new Fault({ code: "NOT_FOUND", message: `Saved environment "${name}" was not found.`, details: { name } }));
-    }
     if (matches.length > 1) {
       return yield* Effect.fail(new Fault({
         code: "CONFLICT",
         message: `Multiple saved environments match "${name}". Disambiguate with --id.`,
         details: { name, matchingIds: matches.map((m) => m.id) },
       }));
+    }
+    if (!listing.complete) {
+      return yield* Effect.fail(new Fault({
+        code: "INCOMPLETE_CATALOG",
+        message: `Environment catalog was truncated before "${name}" could be uniquely verified. Pass --id explicitly.`,
+        details: { name, matchCountSoFar: matches.length, pages: listing.pages, truncated: listing.truncated },
+      }));
+    }
+    if (matches.length === 0) {
+      return yield* Effect.fail(new Fault({ code: "NOT_FOUND", message: `Saved environment "${name}" was not found.`, details: { name } }));
     }
     return matches[0]!.id;
   });

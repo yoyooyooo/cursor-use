@@ -16,8 +16,16 @@ export type ParsedModelSpec = {
 export type ResolvedCandidate = {
   readonly id: string;
   readonly level?: ThinkingLevel | undefined;
+  readonly levelFromOverride?: boolean | undefined;
   readonly speed?: SpeedPreference | undefined;
+  readonly speedFromOverride?: boolean | undefined;
   readonly explicitParams?: ReadonlyArray<typeof S.ModelParam.Type> | undefined;
+};
+
+export type ResolvedModelChoice = {
+  readonly id: string;
+  readonly params?: ReadonlyArray<typeof S.ModelParam.Type> | undefined;
+  readonly requested: string;
 };
 
 export type ModelSelectionPlan = {
@@ -75,7 +83,14 @@ export function expandRoleCandidates(
   const fail = (message: string): never => {
     throw new Fault({ code: errorCode, message });
   };
-  const expand = (name: string, stack: ReadonlyArray<string>, lvl?: ThinkingLevel, spd?: SpeedPreference): ResolvedCandidate[] => {
+  const expand = (
+    name: string,
+    stack: ReadonlyArray<string>,
+    lvl?: ThinkingLevel,
+    lvlFromOverride?: boolean,
+    spd?: SpeedPreference,
+    spdFromOverride?: boolean,
+  ): ResolvedCandidate[] => {
     if (stack.includes(name)) fail(`Circular modelRoles reference: ${[...stack, name].map((r) => `@${r}`).join(" -> ")}.`);
     if (stack.length >= 8) fail(`modelRoles indirection exceeded maximum depth (8) at @${name}.`);
     const entry = roles[name];
@@ -86,18 +101,24 @@ export function expandRoleCandidates(
     for (const raw of items) {
       const spec = parseModelSpec(raw, errorCode);
       const nextLevel = lvl ?? spec.level;
+      const nextLevelOverride = lvl !== undefined ? Boolean(lvlFromOverride) : false;
       const nextSpeed = spd ?? spec.speed;
+      const nextSpeedOverride = spd !== undefined ? Boolean(spdFromOverride) : false;
       if (spec.kind === "role") {
-        out.push(...expand(spec.target, [...stack, name], nextLevel, nextSpeed));
+        out.push(...expand(spec.target, [...stack, name], nextLevel, nextLevelOverride, nextSpeed, nextSpeedOverride));
       } else {
-        out.push({ id: spec.target, ...(nextLevel ? { level: nextLevel } : {}), ...(nextSpeed ? { speed: nextSpeed } : {}) });
+        out.push({
+          id: spec.target,
+          ...(nextLevel ? { level: nextLevel, ...(nextLevelOverride ? { levelFromOverride: true } : {}) } : {}),
+          ...(nextSpeed ? { speed: nextSpeed, ...(nextSpeedOverride ? { speedFromOverride: true } : {}) } : {}),
+        });
       }
     }
     return out;
   };
   const deduped: ResolvedCandidate[] = [];
   const seen = new Set<string>();
-  for (const cand of expand(roleName, [], overrideLevel, overrideSpeed)) {
+  for (const cand of expand(roleName, [], overrideLevel, overrideLevel !== undefined, overrideSpeed, overrideSpeed !== undefined)) {
     const key = `${cand.id}:${cand.level ?? ""}:${cand.speed ?? ""}`;
     if (!seen.has(key)) {
       seen.add(key);
@@ -201,30 +222,37 @@ function pickBestVariant(
   model: typeof S.Model.Type,
   targetLevel: ThinkingLevel | undefined,
   targetSpeed: SpeedPreference | undefined,
-): ReadonlyArray<typeof S.ModelParam.Type> | undefined {
+  strict: { readonly requireLevel: boolean; readonly requireSpeed: boolean },
+): ReadonlyArray<typeof S.ModelParam.Type> | undefined | null {
   const variants = (model.variants ?? []).filter((v) => v.params.length > 0);
-  if (variants.length === 0) return undefined;
   const targetIdx = targetLevel !== undefined ? THINKING_LEVELS.indexOf(targetLevel) : undefined;
   const hasEffortVariants = variants.some((v) => variantLevelIndex(v.params) !== undefined);
   const hasFastVariants = variants.some((v) => v.params.some((p) => p.id === "fast"));
+  if (strict.requireLevel && !hasEffortVariants) return null;
+  if (strict.requireSpeed && !hasFastVariants) return null;
+  if (variants.length === 0) return undefined;
 
-  const scored = variants.map((variant) => {
+  const pool = targetIdx !== undefined && hasEffortVariants
+    ? variants.filter((v) => variantLevelIndex(v.params) !== undefined)
+    : variants;
+
+  const scored = pool.map((variant) => {
     const vIdx = variantLevelIndex(variant.params);
     const effortPenalty = targetIdx !== undefined && hasEffortVariants && vIdx !== undefined
-      ? Math.abs(vIdx - targetIdx) * 100 + (vIdx < targetIdx ? 5 : 0)
+      ? Math.abs(vIdx - targetIdx) * 10_000 + (vIdx < targetIdx ? 500 : 0)
       : 0;
     const thinkingParam = variant.params.find((p) => p.id === "thinking")?.value;
     const thinkingPenalty = targetIdx !== undefined && thinkingParam !== undefined
-      ? (targetIdx >= 2 ? (thinkingParam === "true" ? 0 : 30) : (thinkingParam === "false" ? 0 : 30))
+      ? (targetIdx >= 2 ? (thinkingParam === "true" ? 0 : 300) : (thinkingParam === "false" ? 0 : 300))
       : 0;
     const fastParam = variant.params.find((p) => p.id === "fast")?.value;
     let speedPenalty = 0;
-    if (hasFastVariants && fastParam !== undefined) {
-      if (targetSpeed === "fast") speedPenalty = fastParam === "true" ? 0 : 80;
-      else if (targetSpeed === "slow") speedPenalty = fastParam === "false" ? 0 : 80;
-      else speedPenalty = variant.isDefault ? 0 : (fastParam === "false" ? 2 : 4);
+    if (hasFastVariants) {
+      if (targetSpeed === "fast") speedPenalty = fastParam === "true" ? 0 : 1_000;
+      else if (targetSpeed === "slow") speedPenalty = fastParam === "false" ? 0 : 1_000;
+      else if (fastParam !== undefined) speedPenalty = variant.isDefault ? 0 : (fastParam === "false" ? 2 : 4);
     }
-    const contextBonus = parseContextK(variant.params) / 100;
+    const contextBonus = Math.min(parseContextK(variant.params) / 100, 50);
     const defaultBonus = variant.isDefault ? 1.5 : 0;
     const maxBonus = variant.isMaxMode ? 0.5 : 0;
     const score = -(effortPenalty + thinkingPenalty + speedPenalty) + contextBonus + defaultBonus + maxBonus;
@@ -234,11 +262,13 @@ function pickBestVariant(
   return scored[0]?.variant.params;
 }
 
-export function resolveModelAgainstCatalog(
+export function resolveModelsAgainstCatalog(
   plan: ModelSelectionPlan,
   catalogItems: ReadonlyArray<typeof S.Model.Type>,
   defaultThinkingLevel?: ThinkingLevel,
-): { readonly id: string; readonly params?: ReadonlyArray<typeof S.ModelParam.Type> | undefined; readonly requested: string } {
+): ReadonlyArray<ResolvedModelChoice> {
+  const choices: ResolvedModelChoice[] = [];
+  let modifierFailure: string | undefined;
   for (const cand of plan.candidates) {
     const matched = catalogItems.find((item) => item.id === cand.id || (item.aliases ?? []).includes(cand.id));
     if (!matched) continue;
@@ -257,20 +287,38 @@ export function resolveModelAgainstCatalog(
       ) {
         throw new Fault({ code: "INVALID_INPUT", message: "The requested model parameter combination is not a listed variant." });
       }
-      return { id: matched.id, ...(cand.explicitParams.length ? { params: cand.explicitParams } : {}), requested: plan.requested };
+      choices.push({ id: matched.id, ...(cand.explicitParams.length ? { params: cand.explicitParams } : {}), requested: plan.requested });
+      continue;
     }
     const effectiveLevel = cand.level ?? (plan.applyDefaultThinking ? defaultThinkingLevel : undefined);
     const effectiveSpeed = cand.speed;
     if (!effectiveLevel && !effectiveSpeed) {
-      return { id: matched.id, requested: plan.requested };
+      choices.push({ id: matched.id, requested: plan.requested });
+      continue;
     }
-    const variantParams = pickBestVariant(matched, effectiveLevel, effectiveSpeed);
-    return { id: matched.id, ...(variantParams && variantParams.length ? { params: variantParams } : {}), requested: plan.requested };
+    const requireLevel = cand.level !== undefined && !cand.levelFromOverride;
+    const requireSpeed = cand.speed !== undefined && !cand.speedFromOverride;
+    const variantParams = pickBestVariant(matched, effectiveLevel, effectiveSpeed, { requireLevel, requireSpeed });
+    if (variantParams === null) {
+      modifierFailure ??= `Model "${matched.id}" does not support requested modifier "${[cand.level, cand.speed].filter(Boolean).join(":")}".`;
+      continue;
+    }
+    choices.push({ id: matched.id, ...(variantParams && variantParams.length ? { params: variantParams } : {}), requested: plan.requested });
   }
+  if (choices.length > 0) return choices;
+  if (modifierFailure) throw new Fault({ code: "INVALID_INPUT", message: modifierFailure });
   throw new Fault({
     code: "INVALID_INPUT",
     message: plan.candidates.length === 1
       ? "The requested model ID is not in this account's model catalog."
       : `None of the candidate models for ${plan.requested} are in this account's model catalog (${plan.candidates.map((c) => c.id).join(", ")}).`,
   });
+}
+
+export function resolveModelAgainstCatalog(
+  plan: ModelSelectionPlan,
+  catalogItems: ReadonlyArray<typeof S.Model.Type>,
+  defaultThinkingLevel?: ThinkingLevel,
+): ResolvedModelChoice {
+  return resolveModelsAgainstCatalog(plan, catalogItems, defaultThinkingLevel)[0]!;
 }

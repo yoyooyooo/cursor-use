@@ -53,6 +53,9 @@ function fixture() {
   let runStatus: string | ((n: number) => string) = "FINISHED";
   let runResult: string | null = "test result";
   let returnedEnvironment: string | undefined;
+  let envNextCursor: string | null = null;
+  let returnedPrUrlOverride: string | undefined;
+  const quotaExhaustedModels = new Set<string>();
   const api: typeof CursorApi.Service = {
     events: () => Stream.die("Unexpected SSE request"),
     request: (method, path, body) => Effect.suspend((): Effect.Effect<unknown, Fault> => {
@@ -78,6 +81,19 @@ function fixture() {
               variants: [
                 { params: [{ id: "reasoning_effort", value: "high" }] },
                 { params: [{ id: "reasoning_effort", value: "max" }], isDefault: true },
+              ],
+            },
+            {
+              id: "context-only-model",
+              variants: [
+                { params: [{ id: "context", value: "1m" }], isDefault: true },
+              ],
+            },
+            {
+              id: "mixed-context-effort-model",
+              variants: [
+                { params: [{ id: "context", value: "10m" }], isDefault: true, isMaxMode: true },
+                { params: [{ id: "context", value: "256k" }, { id: "reasoning_effort", value: "high" }] },
               ],
             },
           ],
@@ -116,13 +132,26 @@ function fixture() {
             { id: "env-unnamed", owner: "personal", repos: [{ url: "https://github.com/example/unnamed" }] },
             { id: "env-common-1", name: "test-env", owner: "personal", repos: [{ url: "https://github.com/example/attached" }] },
           ],
-          nextCursor: null,
+          nextCursor: envNextCursor,
         });
       }
       if (method === "POST" && path === "/v1/agents") {
-        const payload = body as { agentId: string; env?: { name: string }; repos?: Array<{ url: string; startingRef?: string; prUrl?: string }> };
+        const payload = body as { agentId: string; model?: { id: string }; env?: { name: string }; repos?: Array<{ url: string; startingRef?: string; prUrl?: string }> };
+        if (payload.model?.id && quotaExhaustedModels.has(payload.model.id)) {
+          return Effect.fail(new Fault({
+            code: "PROVIDER_ERROR",
+            message: "400 POST /v1/agents: On-demand usage is required.",
+            status: 400,
+            uncertain: false,
+            providerCode: "usage_limit_exceeded",
+          }));
+        }
         const envName = returnedEnvironment ?? payload.env?.name;
-        const repos = payload.repos ?? (payload.env?.name ? [{ url: "https://github.com/example/attached" }] : omitScratchRepos ? undefined : []);
+        const rawRepos = payload.repos ?? (payload.env?.name ? [{ url: "https://github.com/example/attached" }] : omitScratchRepos ? undefined : []);
+        const prOverride = returnedPrUrlOverride;
+        const repos = rawRepos && prOverride !== undefined
+          ? rawRepos.map((r, idx) => idx === 0 ? { ...r, prUrl: prOverride } : r)
+          : rawRepos;
         const agent = {
           id: payload.agentId,
           latestRunId: "run-initial",
@@ -171,7 +200,11 @@ function fixture() {
       if (path.includes("/runs/")) {
         runGets++;
         const status = typeof runStatus === "function" ? runStatus(runGets) : runStatus;
-        return Effect.succeed({ id: path.split("/")[5], agentId, status, result: runResult, git: { branches: [] } });
+        const agent = agents.get(agentId);
+        const branches = (agent?.repos ?? [])
+          .filter((r) => Boolean(r.prUrl))
+          .map((r) => ({ repoUrl: r.url.replace(/^https:\/\//, ""), branch: "cursor/pr-branch", prUrl: r.prUrl }));
+        return Effect.succeed({ id: path.split("/")[5], agentId, status, result: runResult, git: { branches } });
       }
       if (path.startsWith("/v1/agents?")) return Effect.succeed({ items: [...agents.values()].map(({ id, status }) => ({ id, status })), nextCursor: undefined });
       const agent = agents.get(agentId);
@@ -202,6 +235,9 @@ function fixture() {
     setStatus: (value: string | ((n: number) => string)) => { runStatus = value; },
     setResult: (value: string | null) => { runResult = value; },
     setReturnedEnvironment: (value: string) => { returnedEnvironment = value; },
+    setEnvNextCursor: (cursor: string | null) => { envNextCursor = cursor; },
+    setReturnedPrUrlOverride: (prUrl: string | undefined) => { returnedPrUrlOverride = prUrl; },
+    exhaustModelQuota: (modelId: string) => { quotaExhaustedModels.add(modelId); },
   };
 }
 
@@ -294,8 +330,84 @@ test("--pr and --push-to-ref build PR payloads while guarding mainline branches"
   });
   expect(() => launchBody({ prompt: "bad", repo: "https://github.com/example/repo", ref: "main", pushToRef: true })).toThrow("protected mainline");
   expect(() => launchBody({ prompt: "bad", repo: "https://github.com/example/repo", ref: "refs/heads/master", pushToRef: true })).toThrow("protected mainline");
+  expect(() => launchBody({ prompt: "bad", repo: "https://github.com/example/repo", ref: "refs/Heads/main", pushToRef: true })).toThrow("protected mainline");
+  expect(() => launchBody({
+    prompt: "bad multi",
+    repos: [
+      { url: "https://github.com/example/repo-a", startingRef: "feat/safe" },
+      { url: "https://github.com/example/repo-b", startingRef: "main" },
+    ],
+    pushToRef: true,
+  })).toThrow("protected mainline");
+  expect(() => launchBody({
+    prompt: "bad multi missing ref",
+    repos: [
+      { url: "https://github.com/example/repo-a", startingRef: "feat/safe" },
+      { url: "https://github.com/example/repo-b" },
+    ],
+    pushToRef: true,
+  })).toThrow("explicit non-protected branch");
   expect(() => launchBody({ prompt: "bad", scratch: true, pushToRef: true })).toThrow("--push-to-ref");
   expect(launchBody({ prompt: "good", repo: "https://github.com/example/repo", ref: "feat/safe", pushToRef: true })).toMatchObject({ workOnCurrentBranch: true });
+});
+
+test("modelRoles enforces explicit :level against effortless variants and falls back on usage_limit_exceeded", async () => {
+  const f = fixture();
+  const badLevel = await f.run(Effect.result(launch({
+    scratch: true,
+    prompt: "Reject :high on context-only model",
+    requestId: "reject-context-only-level",
+    model: "context-only-model:high",
+  })));
+  expect(badLevel._tag).toBe("Failure");
+  if (badLevel._tag === "Failure") {
+    expect(badLevel.failure.code).toBe("INVALID_INPUT");
+  }
+
+  await f.run(launch({
+    scratch: true,
+    prompt: "Prefer effort variant over giant context-only variant",
+    requestId: "prefer-effort-over-context",
+    model: "mixed-context-effort-model:high",
+  }));
+  const mixedPost = f.calls.find((c) => c.method === "POST" && c.path === "/v1/agents")?.body as { model: { id: string; params: Array<{ id: string; value: string }> } };
+  expect(mixedPost.model).toEqual({
+    id: "mixed-context-effort-model",
+    params: [{ id: "context", value: "256k" }, { id: "reasoning_effort", value: "high" }],
+  });
+
+  f.exhaustModelQuota("deepseek-v41-flash-1017");
+  const fallback = await f.run(launch({
+    scratch: true,
+    prompt: "Quota fallback across modelRoles",
+    requestId: "quota-fallback-1",
+    model: "@flash",
+    modelRoles: { flash: ["deepseek-v41-flash-1017:max", "grok-4.7:high"] },
+  }));
+  expect(fallback.receipt).toMatchObject({
+    requestId: "quota-fallback-1",
+    state: "submitted",
+    resolvedModel: "grok-4.7",
+  });
+  expect("agent" in fallback && fallback.agent?.id).toBe(fallback.receipt.agentId);
+});
+
+test("PR target mismatch and truncated environment catalogs fail closed", async () => {
+  const f = fixture();
+  f.setReturnedPrUrlOverride("https://github.com/example/repo/pull/777");
+  const wrongPr = await f.run(Effect.result(launch({
+    pr: "https://github.com/example/repo/pull/99",
+    prompt: "Check PR target verification",
+    requestId: "wrong-pr-1",
+  })));
+  expect(wrongPr._tag).toBe("Failure");
+  if (wrongPr._tag === "Failure") {
+    expect(wrongPr.failure.code).toBe("OUTCOME_UNKNOWN");
+  }
+
+  f.setEnvNextCursor("cursor-loop-1");
+  const truncatedEnv = await f.run(Effect.result(rebuildEnvironment({ name: "test-env" })));
+  expect(truncatedEnv._tag).toBe("Failure");
 });
 
 test("one-shot runTask launches, waits, pulls artifacts, records cost stats, and archives", async () => {

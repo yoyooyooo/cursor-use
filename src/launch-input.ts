@@ -70,7 +70,7 @@ export function parsePullRequestUrl(prUrl: string): { repoUrl: string; prUrl: st
 
 function assertNonProtectedBranch(ref: string | undefined, context: string) {
   assertInput(ref !== undefined && ref.trim().length > 0, `${context} requires an explicit non-protected branch reference.`);
-  const normalized = ref.trim().replace(/^refs\/heads\//, "").toLowerCase();
+  const normalized = ref.trim().replace(/^refs\/heads\//i, "").toLowerCase();
   assertInput(!PROTECTED_BRANCHES.has(normalized), `--push-to-ref refuses protected mainline branch "${ref}".`);
 }
 
@@ -101,8 +101,11 @@ export function resolveLaunchPlan(input: LaunchInput): {
 
   if (input.pushToRef) {
     assertInput(!input.scratch && !input.env, "--push-to-ref is only valid with --pr, --repo (with --ref), or --repos-file.");
-    if (!parsedPr) {
-      assertNonProtectedBranch(repos?.[0]?.startingRef, "--push-to-ref");
+    assertInput(repos !== undefined && repos.length > 0, "--push-to-ref requires at least one repository or pull request target.");
+    for (const repo of repos) {
+      if (repo.prUrl === undefined || repo.startingRef !== undefined) {
+        assertNonProtectedBranch(repo.startingRef, "--push-to-ref");
+      }
     }
   }
 
