@@ -6,6 +6,16 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-14
+
+- Add `cursor-use vm` command group (`up`, `list`, `exec`, `push`, `pull`, `ssh`, `down`) for lease-locked warm Cloud VMs:
+  - `vm up` launches (defaulting to `@flash` when configured), wakes/thaws idle or archived VMs, or 0-token hot-extends active leases over SSH, automatically probing SSH/`rsync` reachability and degrading gracefully to `control-plane-only` when Tailscale is absent.
+  - `vm list` performs stateless cross-machine VM discovery via `vm.tailscaleTag` (`tailscale status --json`) and parallel SSH lease probes, reporting live `remainingSeconds`, `agentId`, and `requestId` across machines.
+  - `vm exec`, `vm push`, `vm pull`, `vm ssh`, and `vm down` auto-select the sole online tagged VM when `--agent-id`/`--request-id` is omitted (failing closed with `AMBIGUOUS_VM` when multiple VMs are online) and renew a sliding lease (`max(current, now + 600)`) every 120s during active commands or interactive SSH sessions.
+- Allow `--pr <pr-url>` to combine with `--ref <starting-ref>` while keeping `--push-to-ref` mainline branch protection.
+- Add `agents delete --agent-id <id> --confirm`, cross-run `agents stream --agent-id <id>`, and `agents usage --agent-id <id> [--run-id <id>]`.
+- Add `--limit`, `--state`, and `--operation` filters to `receipts list`, plus `--cursor` as an alias for `--after-event` on `runs stream` and `agents stream`.
+
 ## 0.3.0 - 2026-12-14
 
 - Add `cursor-use run` one-shot lifecycle: idempotent launch/resume, `runs wait`, automatic `--pull-artifacts` verification, `EMPTY_RESULT` gate, and `--archive-on-finish`.

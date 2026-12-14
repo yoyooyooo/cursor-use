@@ -49,16 +49,17 @@ export const capabilities = {
     "models",
     "repos",
     "run (one-shot launch + wait + pull-artifacts + archive-on-finish)",
-    "agents list/show/result/launch/follow-up/steer/archive/unarchive/reconcile",
+    "vm up/list/exec/push/pull/ssh/down (lease-locked warm Cloud VMs + Tailscale SSH / control-plane fallback)",
+    "agents list/show/result/launch/follow-up/steer/archive/unarchive/delete/stream/usage/reconcile",
     "runs list/show/wait/stream/cancel",
-    "receipts list/show/bind-run",
+    "receipts list (--limit/--state/--operation)/show/bind-run",
     "envs list/show/rebuild",
     "usage",
     "stats (local receipt + remote usage telemetry)",
     "artifacts list/url/download",
     "bounded pagination",
     "modelRoles (@role aliases, :level/:fast variant matching, fallback chains)",
-    "PR targeting (--pr, mainline-guarded --push-to-ref)",
+    "PR targeting (--pr with optional --ref, mainline-guarded --push-to-ref)",
     "multiple repositories",
     "launch dry-run",
     "follow-up wait",
@@ -66,14 +67,20 @@ export const capabilities = {
   environmentCatalog: { available: "authoritative", sources: ["authoritative"], complete: true, buildsApi: true },
   nativeProjects: { available: false, reason: "Native Project workflows stay out of cursor-use scope; use single/multi-repo agents or named environments." },
   deferred: ["native Project operations", "envVars (beta may silently ignore values and conflicts with client agentId)"],
-  outOfScope: ["desktop and terminal interoperability", "permanent deletion", "worker and pool administration", "inline MCP and custom subagents"],
+  outOfScope: ["desktop and terminal interoperability", "worker and pool administration", "inline MCP and custom subagents"],
   mutations: [
     "run",
+    "vm up",
+    "vm exec",
+    "vm push",
+    "vm pull",
+    "vm down",
     "agents launch",
     "agents follow-up",
     "agents steer",
     "agents archive",
     "agents unarchive",
+    "agents delete (--confirm)",
     "runs cancel",
     "envs rebuild",
     "receipts bind-run (local)",
@@ -583,6 +590,52 @@ export function unarchiveAgent(agentId: string) {
     const store = yield* ReceiptStore;
     yield* Effect.ignore(store.recordTelemetryByAgent(agentId, undefined, { archived: false }));
     return { id: agentId, archived: false };
+  });
+}
+
+export function deleteAgent(agentId: string, confirmed: boolean) {
+  return Effect.gen(function* () {
+    yield* validate(() => {
+      validateAgentId(agentId);
+      assertInput(confirmed, "Permanent agent deletion requires --confirm.");
+    });
+    const response = yield* request("DELETE", agentPath(agentId), S.ObjectResponse);
+    if (response.id !== undefined && response.id !== agentId) {
+      return yield* Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: "Delete response did not confirm the requested agent.", uncertain: true }));
+    }
+    return { id: agentId, deleted: true, response };
+  });
+}
+
+export type ListReceiptsOptions = {
+  limit?: number | undefined;
+  state?: string | undefined;
+  operation?: string | undefined;
+};
+
+const VALID_RECEIPT_STATES = new Set(["prepared", "dispatching", "submitted", "unknown", "rejected"]);
+const VALID_RECEIPT_OPERATIONS = new Set(["launch", "follow-up", "steer"]);
+
+export function listReceipts(options: ListReceiptsOptions = {}) {
+  return Effect.gen(function* () {
+    yield* validate(() => {
+      if (options.limit !== undefined) {
+        assertInput(Number.isInteger(options.limit) && options.limit >= 1 && options.limit <= 1000, "--limit must be an integer between 1 and 1000.");
+      }
+      if (options.state !== undefined) {
+        assertInput(VALID_RECEIPT_STATES.has(options.state), `--state must be one of: ${[...VALID_RECEIPT_STATES].join(", ")}.`);
+      }
+      if (options.operation !== undefined) {
+        assertInput(VALID_RECEIPT_OPERATIONS.has(options.operation), `--operation must be one of: ${[...VALID_RECEIPT_OPERATIONS].join(", ")}.`);
+      }
+    });
+    const store = yield* ReceiptStore;
+    const all = yield* store.list();
+    const filtered = all.filter((r) =>
+      (options.state === undefined || r.state === options.state)
+      && (options.operation === undefined || r.operation === options.operation),
+    );
+    return options.limit !== undefined ? filtered.slice(0, options.limit) : filtered;
   });
 }
 

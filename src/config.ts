@@ -18,6 +18,12 @@ const ConfigStream = Schema.Struct({
   timeoutSeconds: Schema.optional(Schema.Number),
   reconnects: Schema.optional(Schema.Number),
 });
+const ConfigVm = Schema.Struct({
+  tailscaleTag: Schema.optional(Schema.String),
+  defaultTtlSeconds: Schema.optional(Schema.Number),
+  sshUser: Schema.optional(Schema.String),
+  connectTimeoutSeconds: Schema.optional(Schema.Number),
+});
 const ModelRoleEntry = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
 export const UserConfigSchema = Schema.Struct({
   version: Schema.Literals([1, 2]),
@@ -26,14 +32,31 @@ export const UserConfigSchema = Schema.Struct({
   modelRoles: Schema.optional(Schema.Record(Schema.String, ModelRoleEntry)),
   wait: Schema.optional(ConfigWait),
   stream: Schema.optional(ConfigStream),
+  vm: Schema.optional(ConfigVm),
 });
 export type UserConfig = typeof UserConfigSchema.Type;
 
-export const userConfigPath = (home = homedir()) => join(home, ".cursor-use", "config.json");
+export const userConfigPath = (home = process.env.HOME || homedir()) => join(home, ".cursor-use", "config.json");
 
 function validateInteger(value: number | undefined, name: string, minimum: number, maximum: number) {
   if (value === undefined) return;
   assertInput(Number.isInteger(value) && value >= minimum && value <= maximum, `${name} must be an integer from ${minimum} to ${maximum}.`);
+}
+
+export function validateTailscaleTag(tag: string, label = "tailscaleTag"): string {
+  assertInput(
+    /^tag:[A-Za-z0-9][A-Za-z0-9-]{0,62}$/.test(tag),
+    `${label} must be a valid Tailscale tag like "tag:cursor-cloud".`,
+  );
+  return tag;
+}
+
+export function validateSshUser(user: string, label = "sshUser"): string {
+  assertInput(
+    /^[A-Za-z_][A-Za-z0-9._-]{0,63}$/.test(user),
+    `${label} must be a valid POSIX username.`,
+  );
+  return user;
 }
 
 export function parseUserConfig(text: string, path = "~/.cursor-use/config.json"): UserConfig {
@@ -55,6 +78,12 @@ export function parseUserConfig(text: string, path = "~/.cursor-use/config.json"
     validateInteger(parsed.wait?.intervalSeconds, "Config wait.intervalSeconds", 1, 3600);
     validateInteger(parsed.stream?.timeoutSeconds, "Config stream.timeoutSeconds", 1, 3600);
     validateInteger(parsed.stream?.reconnects, "Config stream.reconnects", 0, 10);
+    if (parsed.vm) {
+      if (parsed.vm.tailscaleTag !== undefined) validateTailscaleTag(parsed.vm.tailscaleTag, "Config vm.tailscaleTag");
+      validateInteger(parsed.vm.defaultTtlSeconds, "Config vm.defaultTtlSeconds", 60, 86400);
+      if (parsed.vm.sshUser !== undefined) validateSshUser(parsed.vm.sshUser, "Config vm.sshUser");
+      validateInteger(parsed.vm.connectTimeoutSeconds, "Config vm.connectTimeoutSeconds", 1, 30);
+    }
     return parsed;
   } catch (error) {
     if (error instanceof Fault) throw error;

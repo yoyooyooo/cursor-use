@@ -31,9 +31,10 @@ Cursor Cloud Agents 已经在云端跑。终端这边还缺一套办法：
 ## 主要能力
 
 - 一体式 `run`（发车、等待、拉取产物、完活归档）及细粒度创建、续派、`steer` 纠偏、归档、等待、取消、查结果
+- 租约保活热云主机 `cursor-use vm`（`up`/`list`/`exec`/`push`/`pull`/`ssh`/`down`）：锁定云端 VM 跨过 15 分钟 Firecracker 休眠窗口，基于 Tailscale Tag 跨机器零 ID 自动发现，走原生 Tailscale SSH 零 Token 跑命令与 `rsync`/`scp` 传文件（未配 Tailscale 时自动降级至控制面与 S3 产物）
 - 本地 SQLite 回执，提交结果不明时也能恢复
-- 官方权威 `envs list/show/rebuild`、PR 靶向（`--pr` 与主干保护 `--push-to-ref`）及 OMP 同构 `modelRoles`（`@worker`、`@reviewer`、`@flash`、`:high`）
-- SSE 事件流，断线后有限次重连
+- 官方权威 `envs list/show/rebuild`、PR 靶向（`--pr` 支持组合 `--ref`，以及主干保护 `--push-to-ref`）及 OMP 同构 `modelRoles`（`@worker`、`@reviewer`、`@flash`、`:high`）
+- 单轮 `runs stream` 与跨轮 `agents stream` SSE 事件流，支持断线重连与 `--after-event` / `--cursor` 续读
 - 用量、`stats` 算力统计、产物列表，以及按大小和 SHA-256 校验的下载
 - 一份 skill，告诉外部 Agent 怎么调用这套 CLI
 
@@ -56,7 +57,7 @@ cursor-use --version
 cursor-use capabilities --json
 ```
 
-请安装 `0.3.0` 或更高版本。`0.2.1` 的依赖仍是 workspace `catalog:`，装不上。
+请安装 `0.4.0` 或更高版本（`0.2.1` 的依赖仍是 workspace `catalog:`，装不上）。
 
 从源码安装：
 

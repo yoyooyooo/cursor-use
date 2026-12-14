@@ -16,6 +16,18 @@ export const ReceiptUsageSchema = Schema.Struct({
 });
 export type ReceiptUsage = typeof ReceiptUsageSchema.Type;
 
+export const ReceiptVmSchema = Schema.Struct({
+  host: Schema.optional(Schema.String),
+  hostname: Schema.optional(Schema.String),
+  sshUser: Schema.optional(Schema.String),
+  transport: Schema.optional(Schema.Literals(["ssh", "control-plane-only"])),
+  syncDriver: Schema.optional(Schema.Literals(["rsync", "scp", "artifacts"])),
+  expiresAtEpoch: Schema.optional(Schema.Number),
+  leaseRunId: Schema.optional(Schema.String),
+  updatedAt: Schema.optional(Schema.String),
+});
+export type ReceiptVm = typeof ReceiptVmSchema.Type;
+
 export const ReceiptSchema = Schema.Struct({
   requestId: Schema.String,
   operation: Schema.Literals(["launch", "follow-up", "steer"]),
@@ -40,6 +52,7 @@ export const ReceiptSchema = Schema.Struct({
   terminalStatus: Schema.optional(Schema.String),
   archived: Schema.optional(Schema.Boolean),
   usage: Schema.optional(ReceiptUsageSchema),
+  vm: Schema.optional(ReceiptVmSchema),
   delivery: Schema.optional(Schema.Literals(["steered", "queued"])),
   error: Schema.optional(Schema.String),
 });
@@ -51,8 +64,9 @@ export class ReceiptStore extends Context.Service<ReceiptStore, {
   readonly prepare: (receipt: Receipt) => Effect.Effect<Receipt, Fault>;
   readonly get: (requestId: string) => Effect.Effect<Receipt, Fault>;
   readonly claim: (requestId: string) => Effect.Effect<boolean, Fault>;
-  readonly update: (requestId: string, patch: Pick<Receipt, "state"> & Partial<Pick<Receipt, "agentId" | "runId" | "error" | "runAttribution" | "resolvedModel" | "delivery" | "terminalStatus" | "archived" | "usage">>) => Effect.Effect<Receipt, Fault>;
+  readonly update: (requestId: string, patch: Pick<Receipt, "state"> & Partial<Pick<Receipt, "agentId" | "runId" | "error" | "runAttribution" | "resolvedModel" | "delivery" | "terminalStatus" | "archived" | "usage" | "vm">>) => Effect.Effect<Receipt, Fault>;
   readonly recordTelemetryByAgent: (agentId: string, runId: string | undefined, patch: ReceiptTelemetryPatch) => Effect.Effect<number, Fault>;
+  readonly recordVmByAgent: (agentId: string, vm: ReceiptVm) => Effect.Effect<number, Fault>;
   readonly list: () => Effect.Effect<ReadonlyArray<Receipt>, Fault>;
 }>()("cursor-use/ReceiptStore") {}
 
@@ -144,6 +158,22 @@ export function makeReceiptStore(directory: string): typeof ReceiptStore.Service
           ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
           ...(patch.resolvedModel !== undefined ? { resolvedModel: patch.resolvedModel } : {}),
           ...(patch.usage !== undefined ? { usage: { ...current.usage, ...patch.usage } } : {}),
+          updatedAt: now,
+        });
+        updatedCount++;
+      }
+      return updatedCount;
+    }).immediate()),
+    recordVmByAgent: (agentId, vm) => using((db) => db.transaction(() => {
+      const rows = db.query<{ data: string }, []>("SELECT data FROM receipts WHERE state = 'submitted' ORDER BY rowid DESC").all();
+      let updatedCount = 0;
+      const now = new Date().toISOString();
+      for (const row of rows) {
+        const current = parse(row);
+        if (current.agentId !== agentId) continue;
+        save(db, {
+          ...current,
+          vm: { ...current.vm, ...vm, updatedAt: vm.updatedAt ?? now },
           updatedAt: now,
         });
         updatedCount++;

@@ -4,7 +4,7 @@ import { TestClock } from "effect/testing";
 import { CursorApi, makeCursorApi } from "../src/cursor-api.ts";
 import type { WireEvent } from "../src/cursor-events.ts";
 import { Fault } from "../src/errors.ts";
-import { streamRun } from "../src/run-stream.ts";
+import { resolveAfterEvent, streamAgent, streamRun } from "../src/run-stream.ts";
 
 const agentId = "bc-stream-test";
 const runId = "run-stream-test";
@@ -54,6 +54,33 @@ test("malformed and oversized SSE events are typed failures", async () => {
     if (result._tag !== "Failure") throw new Error("Expected failure");
     expect(result.failure.code).toBe(code!);
   }
+});
+
+test("streamAgent streams cross-run agent SSE events, stops on ARCHIVED, and resolveAfterEvent accepts --cursor alias", async () => {
+  expect(resolveAfterEvent(undefined, "cur-1")).toBe("cur-1");
+  expect(resolveAfterEvent("cur-1", "cur-1")).toBe("cur-1");
+  expect(() => resolveAfterEvent("cur-1", "cur-2")).toThrow();
+
+  const emitted: WireEvent[] = [];
+  const api: typeof CursorApi.Service = {
+    request: unexpectedRequest,
+    events: (target, lastId) => {
+      expect(target).toBe(`/v1/agents/${agentId}/stream`);
+      expect(lastId).toBe("ev-0");
+      return Stream.fromIterable([
+        event("status", { agentId, status: "ACTIVE" }, "ev-1"),
+        event("assistant", { text: "cross-run hello" }, "ev-2"),
+        event("status", { agentId, status: "ARCHIVED" }, "ev-3"),
+      ]);
+    },
+  };
+  const summary = await Effect.runPromise(
+    streamAgent(agentId, { afterEvent: "ev-0" }, (e) => Effect.sync(() => { emitted.push(e); })).pipe(
+      Effect.provideService(CursorApi, api),
+    ),
+  );
+  expect(emitted.map((e) => e.event)).toEqual(["status", "assistant", "status"]);
+  expect(summary).toMatchObject({ agentId, status: "ARCHIVED", lastEventId: "ev-3", events: 3, historyComplete: false });
 });
 
 test("reconnect uses the last emitted event ID without dropping result/done", async () => {
