@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { chmodSync, lstatSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { Clock, Context, Deferred, Effect, Fiber, Layer, Stream } from "effect";
 import { downloadArtifact, type DownloadOptions, type DownloadReceipt } from "./artifact-download.ts";
 import { loadUserConfig, validateSshUser, validateTailscaleTag, type UserConfig } from "./config.ts";
@@ -134,12 +136,34 @@ export function validateRemoteSyncPath(path: string): string {
   return path;
 }
 
-function sshBaseArgs(connectTimeoutSeconds = 4): string[] {
+function resolveSafeSshMuxArgs(): string[] {
+  try {
+    const stateBase = process.env.CURSOR_USE_STATE_DIR ?? join(process.env.HOME || homedir(), ".local", "state", "cursor-use");
+    const muxDir = join(stateBase, "mux");
+    // macOS sun_path limit is 104 bytes; %C expands to a 40-char hash (+Temp suffix during bind).
+    if (Buffer.byteLength(muxDir, "utf8") > 52) return [];
+    mkdirSync(muxDir, { recursive: true, mode: 0o700 });
+    const info = lstatSync(muxDir);
+    if (info.isSymbolicLink() || !info.isDirectory()) return [];
+    if (typeof process.getuid === "function" && info.uid !== process.getuid()) return [];
+    if ((info.mode & 0o077) !== 0) chmodSync(muxDir, 0o700);
+    return [
+      "-o", "ControlMaster=auto",
+      "-o", `ControlPath=${join(muxDir, "%C")}`,
+      "-o", "ControlPersist=60",
+    ];
+  } catch {
+    return [];
+  }
+}
+
+function sshBaseArgs(connectTimeoutSeconds = 8): string[] {
   return [
     "-o", "BatchMode=yes",
     "-o", "StrictHostKeyChecking=accept-new",
     "-o", "LogLevel=ERROR",
     "-o", `ConnectTimeout=${connectTimeoutSeconds}`,
+    ...resolveSafeSshMuxArgs(),
   ];
 }
 
@@ -297,7 +321,7 @@ export function makeVmTransport(): typeof VmTransport.Service {
         });
       }),
 
-    rsyncTransfer: ({ source, destination, connectTimeoutSeconds = 5, deleteExtraneous = false }) =>
+    rsyncTransfer: ({ source, destination, connectTimeoutSeconds = 8, deleteExtraneous = false }) =>
       Effect.tryPromise({
         try: () => runSubprocess(
           [
@@ -305,7 +329,7 @@ export function makeVmTransport(): typeof VmTransport.Service {
             "-az",
             ...(deleteExtraneous ? ["--delete"] : []),
             "-e",
-            `ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR -o ConnectTimeout=${connectTimeoutSeconds}`,
+            ["ssh", ...sshBaseArgs(connectTimeoutSeconds)].map((a) => (/^[A-Za-z0-9._/%:=-]+$/.test(a) ? a : shellQuote(a))).join(" "),
             "--",
             source,
             destination,
@@ -481,7 +505,7 @@ function probePeerOverSsh(host: string, sshUser: string, connectTimeoutSeconds: 
       user: sshUser,
       remoteCommand: `sh -c ${shellQuote(PROBE_REMOTE_SCRIPT)}`,
       connectTimeoutSeconds,
-      timeoutSeconds: Math.max(connectTimeoutSeconds + 4, 8),
+      timeoutSeconds: Math.max(connectTimeoutSeconds + 10, 18),
     }));
     if (res._tag === "Failure" || res.success.exitCode !== 0) {
       return { reachable: false as const } satisfies SshProbeResult;
@@ -589,7 +613,7 @@ function stampVmLeaseOverSsh(options: {
       user: options.sshUser,
       remoteCommand: `sh -c ${shellQuote(script)}`,
       connectTimeoutSeconds: options.connectTimeoutSeconds,
-      timeoutSeconds: Math.max(options.connectTimeoutSeconds + 5, 10),
+      timeoutSeconds: Math.max(options.connectTimeoutSeconds + 12, 20),
     }));
     if (res._tag === "Failure" || res.success.exitCode !== 0) {
       return { reachable: false as const };
@@ -678,7 +702,7 @@ function resolveVmDefaults(config: UserConfig, overrides: {
   const ttlSeconds = overrides.ttlSeconds ?? config.vm?.defaultTtlSeconds ?? 1800;
   const sshUser = overrides.sshUser ?? config.vm?.sshUser ?? "ubuntu";
   const tailscaleTag = overrides.tailscaleTag ?? config.vm?.tailscaleTag;
-  const connectTimeoutSeconds = overrides.connectTimeoutSeconds ?? config.vm?.connectTimeoutSeconds ?? 4;
+  const connectTimeoutSeconds = overrides.connectTimeoutSeconds ?? config.vm?.connectTimeoutSeconds ?? 8;
   assertInput(Number.isInteger(ttlSeconds) && ttlSeconds >= 60 && ttlSeconds <= 86400, "--ttl must be an integer between 60 and 86400 seconds.");
   validateSshUser(sshUser, "--ssh-user");
   if (tailscaleTag !== undefined) validateTailscaleTag(tailscaleTag, "--tailscale-tag");
@@ -747,6 +771,7 @@ export function listVms(options: VmListOptions = {}) {
           leased: false,
           remainingSeconds: 0,
           ...(cached?.agentId ? { agentId: cached.agentId } : {}),
+          ...(cached?.vm?.leaseRunId ? { runId: cached.vm.leaseRunId } : {}),
           ...(cached?.requestId ? { requestId: cached.requestId } : {}),
           ...(cached?.environmentName ? { environmentName: cached.environmentName } : {}),
         } satisfies DiscoveredVm;
@@ -766,6 +791,7 @@ export function listVms(options: VmListOptions = {}) {
           leased: false,
           remainingSeconds: 0,
           ...(cachedByHost?.agentId ? { agentId: cachedByHost.agentId } : {}),
+          ...(cachedByHost?.vm?.leaseRunId ? { runId: cachedByHost.vm.leaseRunId } : {}),
           ...(cachedByHost?.requestId ? { requestId: cachedByHost.requestId } : {}),
           ...(cachedByHost?.environmentName ? { environmentName: cachedByHost.environmentName } : {}),
         } satisfies DiscoveredVm;
@@ -2053,13 +2079,13 @@ export function vmDown(options: VmDownOptions) {
     const store = yield* ReceiptStore;
 
     let releaseMethod: "ssh-lease-file" | "api-cancel" | "already-idle" | undefined;
-    if (target.sshReachable && target.host) {
+    if (target.host) {
       const rmRes = yield* Effect.result(transport.sshExec({
         host: target.host,
         user: sshUser,
         remoteCommand: `rm -f ${VM_LEASE_EXPIRES_PATH}`,
         connectTimeoutSeconds,
-        timeoutSeconds: 10,
+        timeoutSeconds: Math.max(connectTimeoutSeconds + 12, 20),
       }));
       if (rmRes._tag === "Success" && rmRes.success.exitCode === 0) {
         releaseMethod = "ssh-lease-file";
@@ -2146,7 +2172,7 @@ export function vmDown(options: VmDownOptions) {
             });
           }
         }
-        if (!target.leased) {
+        if ((target.sshReachable && !target.leased) || !target.host) {
           releaseMethod = releaseMethod ?? "already-idle";
         }
       }
