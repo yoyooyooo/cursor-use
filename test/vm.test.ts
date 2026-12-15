@@ -737,7 +737,8 @@ test("S2: validateVmName, parseVmLabels, persistent ~/.cursor-use-vm.json across
   });
   expect(prompt).toContain("WAITING_FOR_BACKGROUND_WORK");
   expect(prompt).toContain("TIMEOUT_BEHAVIOR_BACKGROUND");
-  expect(prompt).toContain("background=false");
+  expect(prompt).toContain("is_background: false");
+  expect(prompt).toContain("timeout: 84600000");
   expect(prompt).toContain('"vmName":"magpie-builder"');
 
   const home = mkdtempSync(join(tmpdir(), "cursor-use-s2-home-"));
@@ -887,9 +888,26 @@ test("S2 real /bin/sh (dash) execution: generated lease init, probe, stamp, idle
     });
     const initBlock = prompt.match(/```bash\n([\s\S]*?)\n```/)?.[1];
     expect(initBlock).toBeDefined();
-    const initRes = runDash(rewritePaths(initBlock!));
+    const initRes = runDash(rewritePaths(initBlock!), { CURSOR_USE_SKIP_HOLD: "1" });
     expect(initRes.exitCode).toBe(0);
     expect(initRes.stdout).toContain("CURSOR_USE_VM_READY ");
+
+    // Also verify the unified hold-and-release tail in /bin/sh when ttl=0 / expires immediately!
+    const zeroHoldPrompt = buildVmLeasePrompt({
+      ttlSeconds: 0,
+      nonce: "deadbeef-1234-5678-9abc-def012345678",
+      agentId: "bc-dash-hold",
+      vmName: "dash-vm",
+    });
+    const fullHoldBlock = zeroHoldPrompt.match(/```bash\n([\s\S]*?)\n```/)?.[1]!;
+    const fullHoldRes = runDash(
+      rewritePaths(fullHoldBlock).replace('if [ "${CURSOR_USE_SKIP_HOLD:-0}" = "1" ] || [ -z "$TS_IP" ]; then exit 0; fi', ""),
+    );
+    expect(fullHoldRes.exitCode).toBe(0);
+    expect(fullHoldRes.stdout).toContain("CURSOR_USE_VM_READY ");
+    expect(fullHoldRes.stdout).toContain("CURSOR_USE_VM_RELEASED ");
+    // Re-seed active lease via CURSOR_USE_SKIP_HOLD=1 for subsequent probe/stamp tests
+    expect(runDash(rewritePaths(initBlock!), { CURSOR_USE_SKIP_HOLD: "1" }).exitCode).toBe(0);
 
     const persistFile = join(sandboxHome, ".cursor-use-vm.json");
     const parsedPersist = JSON.parse(readFileSync(persistFile, "utf8")) as Record<string, unknown>;
@@ -1885,4 +1903,86 @@ test("v0.6.0: deterministic rollover jitter, foreign-host probe exclusion, and v
     rmSync(home, { recursive: true, force: true });
     rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+test("v0.6.1: single foreground bash block with timeout=84600000 and phantom-lease (IDLE agent with live .expires) hot self-healing", async () => {
+  // 1. Prompt structure invariant: exactly ONE fenced ```bash block, explicit is_background: false + timeout: 84600000, no premature background reply instruction
+  const prompt = buildVmLeasePrompt({
+    ttlSeconds: 3600,
+    nonce: "11111111-2222-3333-4444-555555555555",
+    agentId: "bc-v061",
+    vmName: "canary-24h",
+  });
+  const fencedBlocks = [...prompt.matchAll(/```bash\n[\s\S]*?\n```/g)];
+  expect(fencedBlocks.length).toBe(1);
+  expect(prompt).toContain("is_background: false");
+  expect(prompt).toContain("timeout: 84600000");
+  expect(prompt).toContain("NEVER set `is_background: true`");
+  expect(prompt).not.toContain("VM lease active in background.");
+
+  // 2. Phantom-lease self-healing: VM has active .expires on disk (remainingSeconds=3300),
+  //    but Cloud Agent prematurely transitioned to IDLE / FINISHED at t0 + 300 (< 1800s window)!
+  const home = mkdtempSync(join(tmpdir(), "cursor-use-v061-home-"));
+  mkdirSync(join(home, ".cursor-use"), { recursive: true });
+  writeFileSync(
+    join(home, ".cursor-use", "config.json"),
+    JSON.stringify({ version: 2, vm: { tailscaleTag: "tag:cursor-cloud", sshUser: "ubuntu" } }),
+  );
+  const h = makeMockVmHarness({
+    home,
+    peers: [{ ip: "100.88.1.9", hostName: "canary-peer", online: true, tags: ["tag:cursor-cloud"] }],
+  });
+  const t0 = h.getNowEpoch();
+  const launched = await h.run(vmUp({ env: "common", name: "canary-24h", ttlSeconds: 3600, requestId: "req-v061-1" }));
+  if ("dryRun" in launched || !("agentId" in launched) || typeof launched.agentId !== "string") {
+    throw new Error("Expected live launch");
+  }
+  const agentId = launched.agentId;
+  const firstRunId = launched.runId;
+  await h.run(vmPin({ name: "canary-24h", ttlSeconds: 3600, maxHours: 25 }));
+
+  // Simulate @flash prematurely finishing the Run while .expires on disk is still t0 + 3600!
+  h.setNowEpoch(t0 + 300);
+  h.setAgentStatus("IDLE");
+  h.setActiveRunStatus("FINISHED");
+
+  // Dry-run classifies the phantom lease as dry-run with HOT_IDLE + reason="phantom-lease-idle"
+  const dryPhantom = await h.run(vmReconcile({ dryRun: true }));
+  expect(dryPhantom.items[0]).toMatchObject({
+    agentId,
+    vmName: "canary-24h",
+    action: "dry-run",
+    freezeStage: "HOT_IDLE",
+    reason: "phantom-lease-idle",
+  });
+
+  // Live vmReconcile hot-relocks the VM via follow-up BEFORE 15m freeze instead of returning "healthy"!
+  const healedTick = await h.run(vmReconcile());
+  expect(healedTick).toMatchObject({
+    activePinCount: 1,
+    reconciledCount: 1,
+    wokenCount: 1,
+    failedCount: 0,
+  });
+  expect(healedTick.items[0]).toMatchObject({
+    agentId,
+    vmName: "canary-24h",
+    action: "woken",
+    reason: "phantom-lease-idle",
+    freezeStage: "LOCKED",
+  });
+  expect(healedTick.items[0]?.leaseRunId).not.toBe(firstRunId);
+
+  // 3. Past 1800s (e.g. t0 + 2500 -> runAge = 2200s >= 1800s), --verify-agent also catches late phantom leases!
+  h.setNowEpoch(t0 + 2500);
+  h.ensureHostFiles("100.88.1.9").set(VM_LEASE_EXPIRES_PATH, String(t0 + 5500));
+  h.setAgentStatus("IDLE");
+  h.setActiveRunStatus("FINISHED");
+  const lateVerified = await h.run(vmReconcile({ verifyAgent: true }));
+  expect(lateVerified.items[0]).toMatchObject({
+    agentId,
+    action: "woken",
+    reason: "phantom-lease-idle",
+  });
+  rmSync(home, { recursive: true, force: true });
 });

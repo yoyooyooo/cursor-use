@@ -436,6 +436,7 @@ const vmCommand = Command.make("vm").pipe(
       ...vmSelectorFlags,
       ttl: Flag.integer("ttl").pipe(Flag.optional, Flag.withDescription("Warm lease TTL in seconds (60-86400; default 1800).")),
       timeout: waitTimeout,
+      verifyAgent: Flag.boolean("verify-agent").pipe(Flag.withDescription("Verify authoritative Cloud Agent run liveness via API before SSH hot-extension.")),
       dryRun: Flag.boolean("dry-run"),
     }, (args) => respond(Effect.gen(function* () {
       const modelParams = yield* readJson(args.modelParams, Schema.Array(ModelParam));
@@ -464,6 +465,7 @@ const vmCommand = Command.make("vm").pipe(
         sshUser: optional(args.sshUser),
         tailscaleTag: optional(args.tailscaleTag),
         timeoutSeconds: optional(args.timeout),
+        verifyAgent: args.verifyAgent,
         dryRun: args.dryRun,
       });
     }))).pipe(Command.withDescription("Launch, wake, or 0-token hot-extend a lease-locked Cloud VM against the 15m Firecracker freeze.")),
@@ -601,6 +603,7 @@ const vmCommand = Command.make("vm").pipe(
       rolloverAfter: Flag.integer("rollover-after").pipe(Flag.optional, Flag.withDescription("Override run age threshold in seconds for seamless 23.5h epoch rollover (60-85800).")),
       extendBelow: Flag.integer("extend-below").pipe(Flag.optional, Flag.withDescription("Override remaining TTL threshold in seconds for 0-token SSH hot-extension (60-86400).")),
       concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent pinned-VM reconciliations per tick (1-20; default 5).")),
+      verifyAgent: Flag.boolean("verify-agent").pipe(Flag.withDescription("Always verify Cloud Agent run liveness via GET /v1/agents/:id beyond the initial 30m phantom-lease guard window.")),
       tailscaleTag: vmSelectorFlags.tailscaleTag,
       sshUser: vmSelectorFlags.sshUser,
       connectTimeout: Flag.integer("connect-timeout").pipe(Flag.optional, Flag.withDescription("SSH connect timeout in seconds (1-30; default 8).")),
@@ -611,6 +614,7 @@ const vmCommand = Command.make("vm").pipe(
       rolloverAfterSeconds: optional(args.rolloverAfter),
       extendBelowSeconds: optional(args.extendBelow),
       concurrency: optional(args.concurrency),
+      verifyAgent: args.verifyAgent,
       tailscaleTag: optional(args.tailscaleTag),
       sshUser: optional(args.sshUser),
       connectTimeoutSeconds: optional(args.connectTimeout),

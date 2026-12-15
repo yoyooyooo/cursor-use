@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+## 0.6.1 - 2026-12-15
+
+- 合并 `buildVmLeasePrompt` 初始化与租约守锁为单次前台 `run_terminal_cmd` 脚本（显式约束 `is_background: false` 与 `timeout: 84600000` = 23.5h，严禁 `is_background: true` 及在 `/tmp/cursor-use-lease.expires` 尚存时提前结束回复），从根源消除 `@flash` 随机后台化第二段脚本引发的 15 分钟幻影租约休眠。
+- `vm reconcile` 与 `vm up` 新增控制面幻影租约检测与 15 分钟热窗口自愈（首 30 分钟窗口自动启用，支持 `--verify-agent` 强制全时段核验）：当磁盘 `.expires` 未过期但云端 `GET /v1/agents/:id` 已变为 `IDLE` / `ARCHIVED` 时，自动清理旧锁并在热窗口内补发 `follow-up` 无损重锁（`reason: "phantom-lease-idle"`）。
+
 ## 0.6.0 - 2026-12-15
 
 - 新增多 VM 集群原生批量编排命令组（`cursor-use vm cluster up`、`vm cluster exec`、`vm cluster down`）：

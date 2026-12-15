@@ -6,6 +6,11 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.6.1 - 2026-12-15
+
+- Unify `buildVmLeasePrompt` initialization and lease holding into a single foreground `run_terminal_cmd` script (`is_background: false`, `timeout: 84600000` = 23.5h, explicitly forbidding `is_background: true` and premature final replies while `/tmp/cursor-use-lease.expires` exists) to eliminate stochastic 15-minute Firecracker freezes caused by `@flash` backgrounding a second shell command.
+- Add control-plane phantom-lease detection and hot-window self-healing in `vm reconcile` and `vm up` (`--verify-agent`, automatically active during the initial 30-minute run window): when disk `.expires` is active over SSH yet `GET /v1/agents/:id` shows `IDLE` / `ARCHIVED`, clean up `.expires` and re-lock via `follow-up` (`reason: "phantom-lease-idle"`) before the 15-minute Firecracker freeze fires.
+
 ## 0.6.0 - 2026-12-15
 
 - Add native multi-VM cluster orchestration (`cursor-use vm cluster up`, `vm cluster exec`, `vm cluster down`):
