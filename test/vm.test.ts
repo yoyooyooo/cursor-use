@@ -30,6 +30,7 @@ function makeMockVmHarness(options: {
   readonly sshReachable?: boolean;
   readonly unreachableHosts?: ReadonlyArray<string>;
   readonly sseReadyHostOverride?: string;
+  readonly vmActualHost?: string;
   readonly interactiveTty?: boolean;
   readonly initialAgentStatus?: string;
 } = {}) {
@@ -53,7 +54,29 @@ function makeMockVmHarness(options: {
   let agentStatus = options.initialAgentStatus ?? "ACTIVE";
   let latestAgentId = "bc-existing-vm";
   let latestRunId = "run-existing-1";
+  let latestNonce = "00000000-0000-0000-0000-000000000000";
   let nowEpoch = 1_800_000_000;
+
+  const extractNonceAndSeedVm = (promptText: string) => {
+    const m = promptText.match(/'"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"'/i);
+    if (m?.[1]) latestNonce = m[1];
+    const actualHost = options.vmActualHost ?? (options.sshReachable === false ? "" : "100.88.1.9");
+    if (actualHost) {
+      const files = ensureHostFiles(actualHost);
+      files.set(VM_LEASE_EXPIRES_PATH, String(nowEpoch + 1800));
+      files.set(VM_LEASE_JSON_PATH, JSON.stringify({
+        version: 1,
+        nonce: latestNonce,
+        agentId: latestAgentId,
+        host: actualHost,
+        hostname: "cursor-cloud-vm01",
+        user: "ubuntu",
+        startedAtEpoch: nowEpoch,
+        expiresAtEpoch: nowEpoch + 1800,
+        ttlSeconds: 1800,
+      }));
+    }
+  };
 
   const api: typeof CursorApi.Service = {
     request: (method, path, body) => Effect.sync(() => {
@@ -72,11 +95,12 @@ function makeMockVmHarness(options: {
         };
       }
       if (method === "POST" && path === "/v1/agents") {
-        const payload = body as { agentId: string; env?: { name?: string }; name?: string };
+        const payload = body as { agentId: string; env?: { name?: string }; name?: string; prompt?: { text?: string } };
         latestAgentId = payload.agentId;
         latestRunId = "run-vm-launched-1";
         agentStatus = "ACTIVE";
         activeRunStatus = "RUNNING";
+        extractNonceAndSeedVm(payload.prompt?.text ?? "");
         return {
           agent: {
             id: latestAgentId,
@@ -102,16 +126,19 @@ function makeMockVmHarness(options: {
         return { id };
       }
       if (method === "POST" && path === `/v1/agents/${latestAgentId}/runs`) {
+        const payload = body as { prompt?: { text?: string } };
         latestRunId = "run-vm-woken-2";
         agentStatus = "ACTIVE";
         activeRunStatus = "RUNNING";
+        extractNonceAndSeedVm(payload.prompt?.text ?? "");
         return { run: { id: latestRunId, agentId: latestAgentId, status: activeRunStatus } };
       }
-      if (method === "GET" && path === `/v1/agents/${latestAgentId}`) {
+      if (method === "GET" && (path === `/v1/agents/${latestAgentId}` || path === "/v1/agents/bc-existing-vm")) {
+        const reqId = decodeURIComponent(path.slice("/v1/agents/".length));
         return {
-          id: latestAgentId,
+          id: reqId,
           status: agentStatus,
-          latestRunId,
+          latestRunId: reqId === "bc-existing-vm" && latestAgentId !== "bc-existing-vm" ? "run-unrelated-coding-task" : latestRunId,
           env: { type: "cloud", name: "common" },
           repos: [],
         };
@@ -148,6 +175,7 @@ function makeMockVmHarness(options: {
         : (options.sshReachable === false ? "" : "100.88.1.9");
       const readyLine = `CURSOR_USE_VM_READY ${JSON.stringify({
         version: 1,
+        nonce: latestNonce,
         agentId: latestAgentId,
         host: hostIp,
         hostname: "cursor-cloud-vm01",
@@ -184,10 +212,17 @@ function makeMockVmHarness(options: {
       }
       // Stamp lease script
       if (remoteCommand.includes("base64 -d") && remoteCommand.includes(VM_LEASE_JSON_PATH)) {
+        const nonceCheck = remoteCommand.match(/grep -Fq '"nonce":"([A-Za-z0-9-]+)"'/);
+        if (nonceCheck?.[1]) {
+          const existingJson = files.get(VM_LEASE_JSON_PATH) ?? "";
+          if (!existingJson.includes(`"nonce":"${nonceCheck[1]}"`)) {
+            return { exitCode: 3, stdout: "", stderr: "Nonce mismatch" };
+          }
+        }
         const ttlMatch = remoteCommand.match(/EXP=\$\(\(NOW \+ (\d+)\)\)/);
         const ttl = ttlMatch ? Number(ttlMatch[1]) : 1800;
         const exp = nowEpoch + ttl;
-        const b64Match = remoteCommand.match(/printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d/);
+        const b64Match = remoteCommand.match(/printf %s ([A-Za-z0-9+/=]+) \| base64 -d/);
         const parsedBase = b64Match?.[1]
           ? JSON.parse(Buffer.from(b64Match[1], "base64").toString("utf8")) as Record<string, unknown>
           : {};
@@ -494,6 +529,35 @@ test("SSE CURSOR_USE_VM_READY untrusted host outside Tailscale peers is never SS
   expect(spoofHarness.sshCalls).toHaveLength(0);
   const savedSpoofReceipt = await Effect.runPromise(spoofHarness.store.get("spoof-host-test"));
   expect(savedSpoofReceipt.vm?.host).toBeUndefined();
+
+  // Spoofed SSE host pointing to a real sibling online tagged VM must NOT overwrite the sibling VM's lease!
+  const siblingHome = mkdtempSync(join(tmpdir(), "cursor-use-vm-sibling-"));
+  mkdirSync(join(siblingHome, ".cursor-use"));
+  writeFileSync(join(siblingHome, ".cursor-use", "config.json"), JSON.stringify({
+    version: 2,
+    vm: { tailscaleTag: "tag:cursor-cloud" },
+  }));
+  const siblingHarness = makeMockVmHarness({
+    home: siblingHome,
+    sseReadyHostOverride: "100.88.1.50",
+    vmActualHost: "100.88.1.9",
+    peers: [
+      { ip: "100.88.1.50", hostName: "sibling-vm", online: true, tags: ["tag:cursor-cloud"] },
+    ],
+  });
+  siblingHarness.ensureHostFiles("100.88.1.50").set(VM_LEASE_EXPIRES_PATH, "1800001800");
+  siblingHarness.ensureHostFiles("100.88.1.50").set(
+    VM_LEASE_JSON_PATH,
+    JSON.stringify({ version: 1, nonce: "sibling-other-nonce", agentId: "bc-sibling-victim", requestId: "req-sibling" }),
+  );
+  const siblingAttempt = await siblingHarness.run(vmUp({ scratch: true, requestId: "spoof-sibling-req" }));
+  expect(siblingAttempt).toMatchObject({ transport: "control-plane-only", syncDriver: "artifacts" });
+  expect(siblingHarness.ensureHostFiles("100.88.1.50").get(VM_LEASE_JSON_PATH)).toContain("bc-sibling-victim");
+
+  // vm down on a VM without a proven leaseRunId must NOT cancel an unrelated active agent.latestRunId!
+  const noRunIdDown = await siblingHarness.run(vmDown({ agentId: "bc-existing-vm" }));
+  expect(noRunIdDown).toMatchObject({ released: true, releaseMethod: "already-idle" });
+  expect(siblingHarness.apiCalls.some((c) => c.path.endsWith("/cancel"))).toBe(false);
 
   const h = makeMockVmHarness();
   let unconfirmedErr: unknown;
