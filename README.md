@@ -63,7 +63,7 @@ cursor-use --version
 cursor-use capabilities --json
 ```
 
-Use `0.6.1` or later (`0.2.1` contains workspace `catalog:` dependency references and will not install).
+Use `0.6.2` or later (`0.2.1` contains workspace `catalog:` dependency references and will not install).
 
 From source:
 
