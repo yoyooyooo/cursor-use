@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { Clock, Context, Deferred, Effect, Fiber, Layer, Stream } from "effect";
@@ -136,20 +136,25 @@ export function validateRemoteSyncPath(path: string): string {
   return path;
 }
 
-function resolveSafeSshMuxArgs(): string[] {
+export function resolveSafeSshMuxArgs(): string[] {
   try {
     const stateBase = process.env.CURSOR_USE_STATE_DIR ?? join(process.env.HOME || homedir(), ".local", "state", "cursor-use");
     const muxDir = join(stateBase, "mux");
-    // macOS sun_path limit is 104 bytes; %C expands to a 40-char hash (+Temp suffix during bind).
-    if (Buffer.byteLength(muxDir, "utf8") > 52) return [];
+    // Require token-safe ASCII (no spaces, quotes, or % tokens) and <= 45 bytes so
+    // muxDir + "/" (1) + %C (40) + ".XXXXXXXXXXXXXXXX" (17) + NUL (1) <= 104 bytes (macOS sun_path).
+    if (!/^[A-Za-z0-9._/-]+$/.test(muxDir) || Buffer.byteLength(muxDir, "utf8") > 45) return [];
     mkdirSync(muxDir, { recursive: true, mode: 0o700 });
     const info = lstatSync(muxDir);
     if (info.isSymbolicLink() || !info.isDirectory()) return [];
-    if (typeof process.getuid === "function" && info.uid !== process.getuid()) return [];
-    if ((info.mode & 0o077) !== 0) chmodSync(muxDir, 0o700);
+    const realMuxDir = realpathSync(muxDir);
+    if (!/^[A-Za-z0-9._/-]+$/.test(realMuxDir) || Buffer.byteLength(realMuxDir, "utf8") > 45) return [];
+    const realInfo = lstatSync(realMuxDir);
+    if (realInfo.isSymbolicLink() || !realInfo.isDirectory()) return [];
+    if (typeof process.getuid === "function" && realInfo.uid !== process.getuid()) return [];
+    if ((realInfo.mode & 0o077) !== 0) chmodSync(realMuxDir, 0o700);
     return [
       "-o", "ControlMaster=auto",
-      "-o", `ControlPath=${join(muxDir, "%C")}`,
+      "-o", `ControlPath=${join(realMuxDir, "%C")}`,
       "-o", "ControlPersist=60",
     ];
   } catch {
@@ -329,7 +334,7 @@ export function makeVmTransport(): typeof VmTransport.Service {
             "-az",
             ...(deleteExtraneous ? ["--delete"] : []),
             "-e",
-            ["ssh", ...sshBaseArgs(connectTimeoutSeconds)].map((a) => (/^[A-Za-z0-9._/%:=-]+$/.test(a) ? a : shellQuote(a))).join(" "),
+            (() => { const a = ["ssh", ...sshBaseArgs(connectTimeoutSeconds)]; if (!a.every((x) => /^[A-Za-z0-9._/%:=-]+$/.test(x))) throw new Error("Unsafe SSH transport option token for rsync -e."); return a.join(" "); })(),
             "--",
             source,
             destination,
