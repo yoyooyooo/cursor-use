@@ -724,7 +724,7 @@ export function buildVmLeasePrompt(options: {
     "mkdir -p /opt/cursor/artifacts",
     "TS_IP=''",
     "if command -v tailscale >/dev/null 2>&1; then",
-    "  for _ in $(seq 1 20); do",
+    "  for _ in $(seq 1 60); do",
     "    TS_IP=$(tailscale ip -4 2>/dev/null | head -n1 || true)",
     "    if [ -n \"$TS_IP\" ] && tailscale status --json 2>/dev/null | grep -q '\"Online\": *true'; then break; fi",
     "    sleep 1",
@@ -1360,14 +1360,19 @@ function resolveTargetVm(selector: {
     }
 
     if (selector.agentId !== undefined) {
-      const byLive = discovered.items.find((vm) => vm.agentId === selector.agentId);
+      const cached = byAgent.get(selector.agentId) ?? receipts.find((r) => r.agentId === selector.agentId);
+      const byLive = discovered.items.find(
+        (vm) =>
+          vm.agentId === selector.agentId
+          || Boolean(!vm.agentId && cached?.requestId && vm.requestId === cached.requestId),
+      );
       if (byLive) {
         return {
           agentId: selector.agentId,
-          runId: byLive.runId,
-          requestId: byLive.requestId,
-          environmentName: byLive.environmentName,
-          target: byLive.target,
+          runId: byLive.runId ?? cached?.vm?.leaseRunId ?? cached?.runId,
+          requestId: byLive.requestId ?? cached?.requestId,
+          environmentName: byLive.environmentName ?? cached?.environmentName,
+          target: byLive.target ?? cached?.target,
           host: byLive.host,
           sshUser: selector.sshUser,
           sshReachable: byLive.sshReachable,
@@ -1378,7 +1383,6 @@ function resolveTargetVm(selector: {
           remoteHostname: byLive.remoteHostname,
         } satisfies ResolvedVmTarget;
       }
-      const cached = byAgent.get(selector.agentId) ?? receipts.find((r) => r.agentId === selector.agentId);
       if (cached?.vm?.host && isVerifiedTailscalePeerHost(peers, cached.vm.host, selector.tailscaleTag)) {
         const probe = yield* probePeerOverSsh(cached.vm.host, selector.sshUser, selector.connectTimeoutSeconds);
         if (
@@ -3526,8 +3530,37 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
 
         // Step 7: Healthy active lease above extension threshold and below rollover threshold.
         if (sshVm && !phantomLease && sshVm.leased) {
+          if (!options.dryRun && (!sshVm.agentId || pin.host !== sshVm.host || !cachedReceipt?.vm?.host)) {
+            const activeRunId = sshVm.runId ?? cachedReceipt?.vm?.leaseRunId ?? cachedReceipt?.runId;
+            const backfilled = yield* stampAndRecordVmLease({
+              host: sshVm.host,
+              sshUser,
+              connectTimeoutSeconds,
+              ttlSeconds: Math.max(60, sshVm.remainingSeconds),
+              agentId: pin.agentId,
+              runId: activeRunId,
+              requestId,
+              environmentName,
+              target: targetDesc,
+              vmName,
+              labels,
+              startedAtEpoch: sshVm.startedAtEpoch,
+            });
+            if (backfilled.reachable) {
+              yield* Effect.ignore(savePinProgress("healthy", { host: sshVm.host }));
+              return {
+                agentId: pin.agentId,
+                ...(vmName ? { vmName } : {}),
+                action: "healthy",
+                freezeStage: sshVm.freezeStage,
+                ...(sshVm.runAgeSeconds !== undefined ? { runAgeSeconds: sshVm.runAgeSeconds } : {}),
+                expiresAtEpoch: backfilled.expiresAtEpoch,
+                ...(activeRunId ? { leaseRunId: activeRunId } : {}),
+              };
+            }
+          }
           if (!options.dryRun) {
-            yield* Effect.ignore(savePinProgress("healthy"));
+            yield* Effect.ignore(savePinProgress("healthy", { host: sshVm.host }));
           }
           return {
             agentId: pin.agentId,

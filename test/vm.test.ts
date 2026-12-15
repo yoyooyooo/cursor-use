@@ -1986,3 +1986,65 @@ test("v0.6.1: single foreground bash block with timeout=84600000 and phantom-lea
   });
   rmSync(home, { recursive: true, force: true });
 });
+
+test("v0.6.2: 60s cold-boot Tailscale readiness window, requestId live fallback for --agent-id, and healthy reconcile identity backfill", async () => {
+  const prompt = buildVmLeasePrompt({
+    ttlSeconds: 3600,
+    nonce: "22222222-3333-4444-5555-666666666666",
+    vmName: "canary-24h",
+  });
+  expect(prompt).toContain("for _ in $(seq 1 60); do");
+
+  const home = mkdtempSync(join(tmpdir(), "cursor-use-v062-home-"));
+  mkdirSync(join(home, ".cursor-use"), { recursive: true });
+  writeFileSync(
+    join(home, ".cursor-use", "config.json"),
+    JSON.stringify({ version: 2, vm: { tailscaleTag: "tag:cursor-cloud", sshUser: "ubuntu" } }),
+  );
+  // Launch initially when Tailscale peer hasn't registered yet (control-plane-only receipt without host, disk agentId empty)
+  const h = makeMockVmHarness({ home, peers: [] });
+  const t0 = h.getNowEpoch();
+  const launched = await h.run(vmUp({ env: "common", name: "canary-24h", ttlSeconds: 3600, requestId: "req-v062-1" }));
+  if ("dryRun" in launched || !("agentId" in launched) || typeof launched.agentId !== "string") {
+    throw new Error("Expected live launch");
+  }
+  expect(launched).toMatchObject({ transport: "control-plane-only" });
+  const agentId = launched.agentId;
+
+  // Tailscale peer finishes OAuth join a few seconds later with requestId in /tmp/cursor-use-lease.json and empty agentId
+  h.peers.push({ ip: "100.126.6.125", hostName: "cursor-cloud-late", online: true, tags: ["tag:cursor-cloud"] });
+  h.ensureHostFiles("100.126.6.125").set(VM_LEASE_EXPIRES_PATH, String(t0 + 3600));
+  h.ensureHostFiles("100.126.6.125").set(
+    VM_LEASE_JSON_PATH,
+    JSON.stringify({
+      version: 1,
+      nonce: "late-nonce-1234",
+      agentId: "",
+      requestId: "req-v062-1",
+      environmentName: "common",
+      target: "common",
+      host: "",
+      hostname: "cursor",
+      user: "ubuntu",
+      startedAtEpoch: t0,
+      expiresAtEpoch: t0 + 3600,
+      ttlSeconds: 3600,
+      vmName: "canary-24h",
+    }),
+  );
+
+  // 1. --agent-id resolves the live Tailscale VM via requestId correlation even before reconcile!
+  const execRes = await h.run(vmExec({ agentId, argv: ["echo", "ok"] }));
+  expect(execRes).toMatchObject({ agentId, host: "100.126.6.125", exitCode: 0 });
+
+  // 2. Pinning + healthy reconcile backfills agentId onto disk and host into SQLite receipts + vm_pins!
+  await h.run(vmPin({ agentId, ttlSeconds: 3600, maxHours: 25 }));
+  const rec = await h.run(vmReconcile());
+  expect(rec.items[0]).toMatchObject({ agentId, vmName: "canary-24h", action: "healthy" });
+  const diskJson = JSON.parse(h.ensureHostFiles("100.126.6.125").get(VM_LEASE_JSON_PATH) ?? "{}") as Record<string, unknown>;
+  expect(diskJson.agentId).toBe(agentId);
+  expect(diskJson.host).toBe("100.126.6.125");
+  const savedPin = await Effect.runPromise(h.store.getPin(agentId));
+  expect(savedPin?.host).toBe("100.126.6.125");
+  rmSync(home, { recursive: true, force: true });
+});
