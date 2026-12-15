@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -24,9 +25,100 @@ export const ReceiptVmSchema = Schema.Struct({
   syncDriver: Schema.optional(Schema.Literals(["rsync", "scp", "artifacts"])),
   expiresAtEpoch: Schema.optional(Schema.Number),
   leaseRunId: Schema.optional(Schema.String),
+  vmName: Schema.optional(Schema.String),
+  labels: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  startedAtEpoch: Schema.optional(Schema.Number),
+  startedAt: Schema.optional(Schema.String),
+  idleSinceEpoch: Schema.optional(Schema.Number),
   updatedAt: Schema.optional(Schema.String),
 });
 export type ReceiptVm = typeof ReceiptVmSchema.Type;
+export type VmReceiptInfo = ReceiptVm;
+export type VmIdent = Pick<ReceiptVm, "vmName" | "labels" | "startedAtEpoch" | "startedAt" | "idleSinceEpoch">;
+
+const N_RE = /^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$/, LV_RE = /^[A-Za-z0-9._:/@-]{1,128}$/;
+export const reqNonce = (reqId?: string): string | undefined => {
+  if (!reqId) return undefined;
+  const h = createHash("sha256").update(`vm-lease:${reqId}`).digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+};
+export const PERSIST_SH = 'PERSIST_JSON_PATH="${HOME:-/home/ubuntu}/.cursor-use-vm.json"';
+const inv = (message: string) => new Fault({ code: "INVALID_INPUT", message });
+export const checkVmName = (n: string): string => {
+  if (typeof n !== "string" || !N_RE.test(n)) throw inv(`Invalid VM name '${String(n)}'.`);
+  return n;
+};
+export function checkVmLabels(es?: ReadonlyArray<string>): Record<string, string> {
+  const o: Record<string, string> = {};
+  for (const e of es ?? []) {
+    if (typeof e !== "string" || !e) throw inv("Invalid --label entry.");
+    for (const s of e.split(",")) {
+      const i = s.indexOf("=");
+      if (i <= 0 || !N_RE.test(s.slice(0, i)) || !LV_RE.test(s.slice(i + 1))) throw inv(`Invalid --label '${s}'.`);
+      o[s.slice(0, i)] = s.slice(i + 1);
+    }
+  }
+  return o;
+}
+export const validateVmName = (n: string): Effect.Effect<string, Fault> =>
+  Effect.try({ try: () => checkVmName(n), catch: (e) => (e instanceof Fault ? e : inv("Invalid VM name.")) });
+export const parseVmLabels = (e: ReadonlyArray<string>): Effect.Effect<Record<string, string>, Fault> =>
+  Effect.try({ try: () => checkVmLabels(e), catch: (err) => (err instanceof Fault ? err : inv("Invalid --label.")) });
+export const okVmEpoch = (x: unknown): number =>
+  typeof x === "number" && Number.isFinite(x) && x > 0 && x <= 8_640_000_000_000 ? Math.floor(x) : 0;
+export const mergeVmLabels = (a?: Readonly<Record<string, string>>, b?: Readonly<Record<string, string>>) => {
+  const m = { ...(a ?? {}), ...(b ?? {}) };
+  return Object.keys(m).length ? m : undefined;
+};
+export const vmNameLabels = (vmName?: string, labels?: Readonly<Record<string, string>>) => ({
+  ...(vmName ? { vmName } : {}),
+  ...(labels && Object.keys(labels).length ? { labels } : {}),
+});
+export function extractVmIdent(p?: Record<string, unknown>): VmIdent {
+  if (!p) return {};
+  const l: Record<string, string> = {}, ep = okVmEpoch(p.startedAtEpoch), id = okVmEpoch(p.idleSinceEpoch);
+  if (p.labels && typeof p.labels === "object" && !Array.isArray(p.labels)) {
+    for (const [k, v] of Object.entries(p.labels)) if (typeof v === "string" && N_RE.test(k) && LV_RE.test(v)) l[k] = v;
+  }
+  const sa = ep ? new Date(ep * 1000).toISOString() : (typeof p.startedAt === "string" && p.startedAt ? p.startedAt : "");
+  return { ...vmNameLabels(typeof p.vmName === "string" && N_RE.test(p.vmName) ? p.vmName : "", l), ...(ep ? { startedAtEpoch: ep } : {}), ...(sa ? { startedAt: sa } : {}), ...(id ? { idleSinceEpoch: id } : {}) };
+}
+export const mergeVmIdent = (a?: VmIdent, b?: VmIdent, act?: boolean): VmIdent => extractVmIdent({
+  vmName: b?.vmName ?? a?.vmName,
+  labels: mergeVmLabels(a?.labels, b?.labels),
+  startedAtEpoch: b?.startedAtEpoch ?? a?.startedAtEpoch,
+  idleSinceEpoch: act ? undefined : (b?.idleSinceEpoch ?? a?.idleSinceEpoch),
+});
+export function parseVmMetaJson<T extends VmIdent>(raw: string): T | undefined {
+  try {
+    const p = JSON.parse(raw.trim() || "{}") as Record<string, unknown>, o: Record<string, unknown> = {};
+    if (!p || typeof p !== "object" || Array.isArray(p)) return;
+    for (const [k, v] of Object.entries(p)) {
+      if ((typeof v === "string" && v && !["vmName", "startedAt"].includes(k)) || (typeof v === "number" && Number.isFinite(v) && ["version", "expiresAtEpoch", "ttlSeconds"].includes(k))) o[k] = v;
+    }
+    const id = extractVmIdent(p);
+    return Object.keys(o).length || Object.keys(id).length ? ({ version: 1, ...o, ...id } as unknown as T) : undefined;
+  } catch { return; }
+}
+export const probeMetaCache = new Map<string, VmIdent & Record<string, unknown>>();
+export function mergeProbeMeta<T extends VmIdent>(host: string, raw: string, act: boolean): T | undefined {
+  const [jT = "{}", pT = "{}"] = raw.split("---CURSOR_USE_PERSIST_JSON---"), lm = parseVmMetaJson<T>(jT), pm = parseVmMetaJson<T>(pT);
+  const m = pm || lm ? ({ ...pm, ...lm, version: 1, ...mergeVmIdent(pm, lm, act), ...(act ? { idleSinceEpoch: undefined } : {}) } as unknown as T) : undefined;
+  if (m) probeMetaCache.set(host, m as VmIdent & Record<string, unknown>); else probeMetaCache.delete(host);
+  return m;
+}
+export const atomicWriteSh = (d: string, v: string): ReadonlyArray<string> => [
+  `[ ! -L ${d} ] && [ ! -L ${d}.tmp.$$ ] || exit 4`,
+  `printf '%s\\n' "${v}" > ${d}.tmp.$$`,
+  `if [ -L ${d} ]; then rm -f ${d}.tmp.$$; exit 4; fi`,
+  `mv -f ${d}.tmp.$$ ${d}`,
+];
+export function buildIdlePersistLines(t: VmIdent & { leased?: boolean } & Record<string, unknown>, user: string, expPath: string): string {
+  const { agentId, runId, requestId, environmentName, target, vmName, labels, host, startedAtEpoch, idleSinceEpoch, leased } = t;
+  const st = okVmEpoch(startedAtEpoch) || undefined, kp = !leased ? okVmEpoch(idleSinceEpoch) || undefined : undefined;
+  const b = Buffer.from(JSON.stringify({ version: 1, agentId, runId, requestId, environmentName, target, ...vmNameLabels(vmName, labels), host, user, startedAtEpoch: st })).toString("base64");
+  return ["set -eu; umask 077", `rm -f ${expPath}; NOW=$(date +%s); IDLE=${kp ?? "$NOW"}; ${PERSIST_SH}`, `B=$(printf %s ${b} | base64 -d); J="\${B%\\}}${st ? "" : ',\\"startedAtEpoch\\":$NOW'},\\"idleSinceEpoch\\":$IDLE}"`, ...atomicWriteSh('"$PERSIST_JSON_PATH"', "$J"), 'printf "%s\\n" "$IDLE"'].join("\n");
+}
 
 export const ReceiptSchema = Schema.Struct({
   requestId: Schema.String,
@@ -59,6 +151,26 @@ export const ReceiptSchema = Schema.Struct({
 export type Receipt = typeof ReceiptSchema.Type;
 
 export type ReceiptTelemetryPatch = Partial<Pick<Receipt, "terminalStatus" | "archived" | "usage" | "resolvedModel">>;
+
+export function activeReceiptsByAgent(receipts: ReadonlyArray<Receipt>): Map<string, Receipt> {
+  const del = new Set(receipts.filter((r) => r.terminalStatus === "DELETED").map((r) => r.agentId)), m = new Map<string, Receipt>();
+  for (const r of receipts) {
+    if (r.state !== "submitted" || !r.agentId || del.has(r.agentId)) continue;
+    const c = m.get(r.agentId);
+    if (!c) { m.set(r.agentId, r); continue; }
+    const vm = r.vm || c.vm ? { ...r.vm, ...c.vm, ...(r.vm?.labels || c.vm?.labels ? { labels: { ...r.vm?.labels, ...c.vm?.labels } } : {}) } : undefined;
+    if (vm && c.vm && c.vm.idleSinceEpoch === undefined && (c.vm.expiresAtEpoch ?? 0) > 0) delete (vm as { idleSinceEpoch?: number }).idleSinceEpoch;
+    const e = c.environmentName ?? r.environmentName, t = c.target ?? r.target;
+    m.set(r.agentId, { ...c, ...(e ? { environmentName: e } : {}), ...(t ? { target: t } : {}), ...(vm ? { vm } : {}) });
+  }
+  return m;
+}
+
+export const recordVmIdle = (
+  s: { readonly recordVmByAgent: (agentId: string, vm: ReceiptVm) => Effect.Effect<number, Fault> },
+  t: VmIdent & { readonly agentId?: string | undefined; readonly leased?: boolean },
+  out = "",
+) => t.agentId ? Effect.ignore(s.recordVmByAgent(t.agentId, { expiresAtEpoch: 0, leaseRunId: undefined, idleSinceEpoch: okVmEpoch(Number(out.trim())) || (!t.leased ? okVmEpoch(t.idleSinceEpoch) : 0) || Math.floor(Date.now() / 1000) })) : Effect.void;
 
 export class ReceiptStore extends Context.Service<ReceiptStore, {
   readonly prepare: (receipt: Receipt) => Effect.Effect<Receipt, Fault>;
@@ -179,6 +291,9 @@ export function makeReceiptStore(directory: string): typeof ReceiptStore.Service
         if ("leaseRunId" in vm && vm.leaseRunId === undefined) {
           delete (mergedVm as { leaseRunId?: string }).leaseRunId;
         }
+        if ("idleSinceEpoch" in vm && vm.idleSinceEpoch === undefined) {
+          delete (mergedVm as { idleSinceEpoch?: number }).idleSinceEpoch;
+        }
         save(db, {
           ...current,
           vm: mergedVm,
@@ -195,3 +310,10 @@ export function makeReceiptStore(directory: string): typeof ReceiptStore.Service
 export const ReceiptStoreLive = Layer.sync(ReceiptStore, () => makeReceiptStore(
   process.env.CURSOR_USE_STATE_DIR ?? join(homedir(), ".local", "state", "cursor-use"),
 ));
+
+export const fmtVmPromptExt = (vmName?: string, labels?: Readonly<Record<string, string>>): string => {
+  const vn = vmName !== undefined ? checkVmName(vmName) : undefined;
+  const vl = labels && Object.keys(labels).length ? checkVmLabels(Object.entries(labels).map(([k, v]) => (typeof v === "string" ? `${k}=${v}` : "!"))) : undefined;
+  return `${vn ? `,"vmName":${JSON.stringify(vn)}` : ""}${vl ? `,"labels":${JSON.stringify(vl)}` : ""}`;
+};
+export { activeReceiptsByAgent as aRecs, atomicWriteSh as atSh, checkVmLabels as chkL, checkVmName as chkN, extractVmIdent as idOf, mergeVmIdent as mrgId, mergeVmLabels as mrgL, okVmEpoch as okE, PERSIST_SH as P_SH, probeMetaCache as pCache, recordVmIdle as recIdle, vmNameLabels as nmL };

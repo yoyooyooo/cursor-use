@@ -1,16 +1,20 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Layer, Stream } from "effect";
 import { ArtifactDownloader } from "../src/artifact-download.ts";
 import { CursorApi } from "../src/cursor-api.ts";
 import { deleteAgent, launchBody, listReceipts } from "../src/operations.ts";
-import { makeReceiptStore, ReceiptStore } from "../src/receipts.ts";
+import { atomicWriteSh, makeReceiptStore, ReceiptStore, type VmReceiptInfo } from "../src/receipts.ts";
 import {
+  buildVmLeasePrompt,
   listVms,
   normalizeLocalSyncOperand,
+  parseVmLabels,
   resolveSafeSshMuxArgs,
+  validateVmName,
+  VM_IDENTITY_JSON_PATH,
   VM_LEASE_EXPIRES_PATH,
   VM_LEASE_JSON_PATH,
   vmDown,
@@ -34,7 +38,11 @@ function makeMockVmHarness(options: {
   readonly vmActualHost?: string;
   readonly interactiveTty?: boolean;
   readonly initialAgentStatus?: string;
+  readonly realShHome?: string;
+  readonly legacyProbeOnly?: boolean;
+  readonly rehydrateOnWake?: boolean;
 } = {}) {
+  const PERSIST = "/home/ubuntu/.cursor-use-vm.json";
   const home = options.home ?? mkdtempSync(join(tmpdir(), "cursor-use-vm-home-"));
   const stateDir = mkdtempSync(join(tmpdir(), "cursor-use-vm-state-"));
   const store = makeReceiptStore(stateDir);
@@ -76,6 +84,7 @@ function makeMockVmHarness(options: {
         expiresAtEpoch: nowEpoch + 1800,
         ttlSeconds: 1800,
       }));
+      files.set(PERSIST, files.get(VM_LEASE_JSON_PATH)!);
     }
   };
 
@@ -131,6 +140,11 @@ function makeMockVmHarness(options: {
         latestRunId = "run-vm-woken-2";
         agentStatus = "ACTIVE";
         activeRunStatus = "RUNNING";
+        if (options.rehydrateOnWake && !peers.some((p) => p.ip === "100.88.1.9" && p.online)) {
+          const idx = peers.findIndex((p) => p.ip === "100.88.1.9");
+          const wokePeer: TailscalePeer = { ip: "100.88.1.9", hostName: "rehydrated", online: true, tags: ["tag:cursor-cloud"] };
+          if (idx >= 0) peers[idx] = wokePeer; else peers.push(wokePeer);
+        }
         extractNonceAndSeedVm(payload.prompt?.text ?? "");
         return { run: { id: latestRunId, agentId: latestAgentId, status: activeRunStatus } };
       }
@@ -196,6 +210,10 @@ function makeMockVmHarness(options: {
     hasLocalBinary: (bin) => Effect.succeed(bin === "rsync" ? (options.localHasRsync ?? true) : true),
     sshExec: ({ host, user, remoteCommand }) => Effect.sync((): ExecResult => {
       sshCalls.push({ host, user, remoteCommand });
+      if (options.realShHome) {
+        const p = Bun.spawnSync(["/bin/sh", "-c", remoteCommand.replaceAll(VM_LEASE_EXPIRES_PATH, join(options.realShHome, "n.e")).replaceAll(VM_LEASE_JSON_PATH, join(options.realShHome, "n.j"))], { env: { ...process.env, HOME: options.realShHome }, stdout: "pipe" });
+        return { exitCode: p.exitCode, stdout: new TextDecoder().decode(p.stdout), stderr: "" };
+      }
       if (options.sshReachable === false || options.unreachableHosts?.includes(host)) {
         return { exitCode: 255, stdout: "", stderr: "Connection timed out" };
       }
@@ -207,7 +225,9 @@ function makeMockVmHarness(options: {
         const hasRsync = (options.remoteHasRsync ?? true) ? "1" : "0";
         return {
           exitCode: 0,
-          stdout: `NOW=${nowEpoch}\nHOST=cursor-cloud-vm01\nRSYNC=${hasRsync}\nEXP=${exp}\n---JSON---\n${json}\n`,
+          stdout: options.legacyProbeOnly
+            ? `NOW=${nowEpoch}\nHOST=cursor-cloud-vm01\nRSYNC=${hasRsync}\nEXP=${exp}\n---JSON---\n${json}\n`
+            : `NOW=${nowEpoch}\nHOST=cursor-cloud-vm01\nRSYNC=${hasRsync}\nEXP=${exp}\n---JSON---\n${json}\n---CURSOR_USE_PERSIST_JSON---\n${files.get(PERSIST) ?? "{}"}\n`,
           stderr: "",
         };
       }
@@ -215,7 +235,7 @@ function makeMockVmHarness(options: {
       if (remoteCommand.includes("base64 -d") && remoteCommand.includes(VM_LEASE_JSON_PATH)) {
         const nonceCheck = remoteCommand.match(/grep -Fq '"nonce":"([A-Za-z0-9-]+)"'/);
         if (nonceCheck?.[1]) {
-          const existingJson = files.get(VM_LEASE_JSON_PATH) ?? "";
+          const existingJson = (files.get(VM_LEASE_JSON_PATH) ?? "") + (files.get(PERSIST) ?? "");
           if (!existingJson.includes(`"nonce":"${nonceCheck[1]}"`)) {
             return { exitCode: 3, stdout: "", stderr: "Nonce mismatch" };
           }
@@ -227,14 +247,16 @@ function makeMockVmHarness(options: {
         const parsedBase = b64Match?.[1]
           ? JSON.parse(Buffer.from(b64Match[1], "base64").toString("utf8")) as Record<string, unknown>
           : {};
+        const stM = remoteCommand.match(/startedAtEpoch\\":(\d+)/) ?? remoteCommand.match(/startedAtEpoch":(\d+)/);
         const fullJson = JSON.stringify({
           ...parsedBase,
           hostname: "cursor-cloud-vm01",
-          startedAtEpoch: nowEpoch,
+          startedAtEpoch: stM?.[1] ? Number(stM[1]) : nowEpoch,
           expiresAtEpoch: exp,
         });
         files.set(VM_LEASE_EXPIRES_PATH, String(exp));
         files.set(VM_LEASE_JSON_PATH, fullJson);
+        files.set(PERSIST, fullJson);
         const hasRsync = (options.remoteHasRsync ?? true) ? "1" : "0";
         return {
           exitCode: 0,
@@ -259,9 +281,15 @@ function makeMockVmHarness(options: {
       // Remove lease file (vm down / vm exec --release)
       if (remoteCommand.includes(`rm -f ${VM_LEASE_EXPIRES_PATH}`)) {
         files.delete(VM_LEASE_EXPIRES_PATH);
+        const im = remoteCommand.match(/IDLE=(\d+)/), idle = im?.[1] ? Number(im[1]) : nowEpoch;
+        const bm = remoteCommand.match(/printf %s ([A-Za-z0-9+/=]+) \| base64 -d/);
+        if (bm?.[1]) {
+          const base = JSON.parse(Buffer.from(bm[1], "base64").toString("utf8")) as Record<string, unknown>;
+          files.set(PERSIST, JSON.stringify({ ...base, startedAtEpoch: base.startedAtEpoch ?? nowEpoch, hostname: "cursor-cloud-vm01", idleSinceEpoch: idle }));
+        }
         activeRunStatus = "FINISHED";
         agentStatus = "IDLE";
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: `${idle}\n`, stderr: "" };
       }
       // Generic user command in vmExec
       if (remoteCommand.includes("exit 7")) {
@@ -299,11 +327,11 @@ function makeMockVmHarness(options: {
     Layer.succeed(ArtifactDownloader, downloader),
   );
 
-  const run = <A, E>(eff: Effect.Effect<A, E, CursorApi | ReceiptStore | VmTransport | ArtifactDownloader>) => {
+  const run = <A, E>(eff: Effect.Effect<A, E, CursorApi | ReceiptStore | VmTransport | ArtifactDownloader>, apiKey: string | null = "test-key") => {
     const prevHome = process.env.HOME;
     const prevKey = process.env.CURSOR_API_KEY;
     process.env.HOME = home;
-    process.env.CURSOR_API_KEY = "test-key";
+    if (apiKey === null) delete process.env.CURSOR_API_KEY; else process.env.CURSOR_API_KEY = apiKey;
     return Effect.runPromise(eff.pipe(Effect.provide(layer))).finally(() => {
       if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
       if (prevKey === undefined) delete process.env.CURSOR_API_KEY; else process.env.CURSOR_API_KEY = prevKey;
@@ -605,4 +633,181 @@ test("resolveSafeSshMuxArgs enables mux for short 0700 token-safe path and disab
     if (prev === undefined) delete process.env.CURSOR_USE_STATE_DIR;
     else process.env.CURSOR_USE_STATE_DIR = prev;
   }
+});
+
+const PERSIST_P = "/home/ubuntu/.cursor-use-vm.json";
+const expectFault = async (p: Promise<unknown>, code: string) => {
+  let err: unknown;
+  try { await p; } catch (e) { err = e; }
+  expect(err).toMatchObject({ code });
+};
+
+test("S2 persistent identity, --name/--label guards, WAITING_FOR_BACKGROUND_WORK, TOCTOU symlink guard, and frozen auto-wake", async () => {
+  expect(VM_IDENTITY_JSON_PATH).toBe("$HOME/.cursor-use-vm.json");
+  for (const ok of ["a", "0", "wk-a", "vm.01_builder-prod", `a${"b".repeat(61)}9`]) expect(await Effect.runPromise(validateVmName(ok))).toBe(ok);
+  for (const bad of ["", "-a", "a-", ".a", "a.", "_a", "a_", "Upper", " a", "a ", "a b", "a/b", `a${"b".repeat(62)}9`]) await expectFault(Effect.runPromise(validateVmName(bad)), "INVALID_INPUT");
+  expect(await Effect.runPromise(parseVmLabels([]))).toEqual({});
+  expect(await Effect.runPromise(parseVmLabels(["role=builder", "shard=1,url=https://a.b/c@1:2_3-4"]))).toEqual({ role: "builder", shard: "1", url: "https://a.b/c@1:2_3-4" });
+  for (const bad of [[""], ["noeq"], ["=v"], ["k="], ["k=v,"], [",k=v"], ["k=v,,x=1"], ["Bad=v"], ["-k=v"], ["k=a b"], ['k="q"'], ["k=a=b"], ["k=a\nb"], [`k=${"x".repeat(129)}`]]) await expectFault(Effect.runPromise(parseVmLabels(bad)), "INVALID_INPUT");
+
+  const prompt = buildVmLeasePrompt({ ttlSeconds: 86400, nonce: "11111111-2222-3333-4444-555555555555", vmName: "wk-24h", labels: { role: "builder" } });
+  for (const s of ['PERSIST_JSON_PATH="${HOME:-/home/ubuntu}/.cursor-use-vm.json"', "umask 077", '[ ! -L "$PERSIST_JSON_PATH" ]', "if [ -L ", "TIMEOUT_BEHAVIOR_BACKGROUND", "DO NOT start another hold loop", "VM lease active in background.", "WAITING_FOR_BACKGROUND_WORK"]) expect(prompt).toContain(s);
+  expect(prompt).not.toContain("'${HOME:-/home/ubuntu}/.cursor-use-vm.json'");
+
+  // P1-2 & P0-1 & P2-1: Real /bin/sh 0600 probe, symlink TOCTOU exit 4 with zero leaked .tmp.$$, array/empty-string/bounds sanitization
+  const fh = mkdtempSync(join(tmpdir(), "cu-sh-"));
+  try {
+    const pf = join(fh, ".cursor-use-vm.json");
+    writeFileSync(pf, JSON.stringify({ version: 1, agentId: "bc-t", requestId: "req-t", environmentName: "common", vmName: "wk-t", labels: { role: "builder" }, startedAtEpoch: 1_800_000_000, idleSinceEpoch: 1_800_000_600 }), { mode: 0o600 });
+    chmodSync(pf, 0o600);
+    expect(lstatSync(pf).mode & 0o777).toBe(0o600);
+    // Simulate buildVmLeasePrompt empty-string READY_JSON in /tmp/cursor-use-lease.json: must NOT clobber agentId/requestId/environmentName!
+    writeFileSync(join(fh, "n.j"), JSON.stringify({ version: 1, nonce: "n-1", agentId: "", requestId: "", environmentName: "", vmName: "wk-t" }));
+    const shH = makeMockVmHarness({ home: fh, realShHome: fh, peers: [{ ip: "100.99.1.1", hostName: "sh", online: true, tags: ["tag:cursor-cloud"] }] });
+    expect((await shH.run(listVms({ tailscaleTag: "tag:cursor-cloud" }), null)).items[0]).toMatchObject({
+      agentId: "bc-t", requestId: "req-t", environmentName: "common", vmName: "wk-t", labels: { role: "builder" },
+      startedAt: new Date(1_800_000_000 * 1000).toISOString(), idleSinceEpoch: 1_800_000_600,
+    });
+    // JSON array in /tmp/cursor-use-lease.json and out-of-bounds startedAtEpoch (9e15) must never throw RangeError or clobber persist meta
+    writeFileSync(join(fh, "n.j"), "[\"bad-array\"]");
+    writeFileSync(pf, JSON.stringify({ version: 1, agentId: "bc-bounds", vmName: "wk-bounds", startedAtEpoch: 9e15 }));
+    const bItem = (await shH.run(listVms({ tailscaleTag: "tag:cursor-cloud" }), null)).items[0]!;
+    expect(bItem).toMatchObject({ agentId: "bc-bounds", vmName: "wk-bounds" });
+    expect(bItem.startedAt).toBeUndefined();
+
+    // Symlink TOCTOU guard under /bin/sh `set -eu`: exits 4, preserves target, and leaks 0 .tmp.* files
+    const victim = join(fh, "victim.txt");
+    writeFileSync(victim, "SAFE");
+    rmSync(pf);
+    symlinkSync(victim, pf);
+    const symRun = Bun.spawnSync(["/bin/sh", "-c", ["set -eu; umask 077", 'DST="$HOME/.cursor-use-vm.json"', ...atomicWriteSh('"$DST"', '{"pwn":1}')].join("\n")], { env: { ...process.env, HOME: fh } });
+    expect(symRun.exitCode).toBe(4);
+    expect(readFileSync(victim, "utf8")).toBe("SAFE");
+    expect(readdirSync(fh).filter((f) => f.includes(".tmp."))).toEqual([]);
+  } finally { rmSync(fh, { recursive: true, force: true }); }
+
+  // P0-1: Legacy ---JSON--- probe output without ---CURSOR_USE_PERSIST_JSON--- delimiter
+  const legH = makeMockVmHarness({ legacyProbeOnly: true, peers: [{ ip: "100.77.1.1", hostName: "leg", online: true, tags: ["tag:cursor-cloud"] }] });
+  legH.ensureHostFiles("100.77.1.1").set(VM_LEASE_JSON_PATH, JSON.stringify({ version: 1, agentId: "bc-leg", vmName: "wk-leg" }));
+  expect((await legH.run(listVms({ tailscaleTag: "tag:cursor-cloud" }), null)).items[0]).toMatchObject({ agentId: "bc-leg", vmName: "wk-leg" });
+
+  const home = mkdtempSync(join(tmpdir(), "cu-s2-"));
+  mkdirSync(join(home, ".cursor-use"));
+  writeFileSync(join(home, ".cursor-use", "config.json"), JSON.stringify({ version: 2, modelRoles: { flash: ["deepseek-v41-flash-1017:max"] }, vm: { tailscaleTag: "tag:cursor-cloud" } }));
+  const h = makeMockVmHarness({ home, rehydrateOnWake: true, interactiveTty: true, peers: [{ ip: "100.88.1.9", hostName: "vm01", online: true, tags: ["tag:cursor-cloud"] }] });
+
+  // P2-2: --dry-run prompt parity
+  const dryPlain = await h.run(vmUp({ env: "common", dryRun: true }));
+  const dryNamed = await h.run(vmUp({ env: "common", name: "wk-a", labels: ["role=builder"], dryRun: true }));
+  if (!("dryRun" in dryPlain) || !("dryRun" in dryNamed)) throw new Error("dry");
+  expect(dryNamed.promptBytes).toBeGreaterThan(dryPlain.promptBytes);
+  expect(dryNamed.vm).toMatchObject({ vmName: "wk-a", labels: { role: "builder" } });
+
+  const up = await h.run(vmUp({ env: "common", name: "wk-a", labels: ["role=builder", "shard=1"], requestId: "req-a1" }));
+  expect(up).toMatchObject({ mode: "launched", vmName: "wk-a", labels: { role: "builder", shard: "1" }, host: "100.88.1.9" });
+  if ("dryRun" in up) throw new Error("live");
+  expect(h.apiCalls.find((c) => c.method === "POST" && c.path === "/v1/agents")?.body).toMatchObject({ name: "wk-a" });
+
+  const hf = h.ensureHostFiles("100.88.1.9");
+  expect(JSON.parse(hf.get(VM_LEASE_JSON_PATH) ?? "{}")).toMatchObject({ vmName: "wk-a", labels: { role: "builder", shard: "1" }, startedAtEpoch: 1_800_000_000 });
+  expect(JSON.parse(hf.get(PERSIST_P) ?? "{}")).toMatchObject({ vmName: "wk-a", labels: { role: "builder", shard: "1" }, startedAtEpoch: 1_800_000_000 });
+  const vmRec: VmReceiptInfo | undefined = (await Effect.runPromise(h.store.get("req-a1"))).vm;
+  expect(vmRec).toMatchObject({ vmName: "wk-a", labels: { role: "builder", shard: "1" }, startedAtEpoch: 1_800_000_000 });
+
+  // P1-3: --request-id replay does NOT trigger DUPLICATE_VM_NAME on its own VM and preserves startedAtEpoch
+  h.setNowEpoch(1_800_000_120);
+  const replayed = await h.run(vmUp({ env: "common", name: "wk-a", labels: ["role=builder", "shard=1"], requestId: "req-a1" }));
+  expect(replayed).toMatchObject({ mode: "extended", replayed: true, vmName: "wk-a" });
+  expect(JSON.parse(hf.get(PERSIST_P) ?? "{}")).toMatchObject({ startedAtEpoch: 1_800_000_000 });
+
+  const nCalls = h.apiCalls.length;
+  await expectFault(h.run(vmUp({ env: "common", name: "wk-a", requestId: "req-dup" })), "DUPLICATE_VM_NAME");
+  expect(h.apiCalls.length).toBe(nCalls);
+
+  // P1-3: Upfront selector mutual exclusion
+  await expectFault(h.run(vmExec({ name: "wk-a", agentId: up.agentId, argv: ["true"] })), "INVALID_INPUT");
+  await expectFault(h.run(vmExec({ name: "wk-a", requestId: "req-a1", argv: ["true"] })), "INVALID_INPUT");
+  await expectFault(h.run(vmDown({ agentId: up.agentId, requestId: "req-a1" })), "INVALID_INPUT");
+
+  // Cross-machine stateless discovery & operations
+  const b = makeMockVmHarness({ home, peers: [{ ip: "100.88.42.77", hostName: "ta", online: true, tags: ["tag:cursor-cloud"] }, { ip: "100.88.42.78", hostName: "tb", online: true, tags: ["tag:cursor-cloud"] }] });
+  b.ensureHostFiles("100.88.42.77").set(PERSIST_P, hf.get(PERSIST_P)!);
+  b.ensureHostFiles("100.88.42.77").set(VM_LEASE_EXPIRES_PATH, hf.get(VM_LEASE_EXPIRES_PATH)!);
+  b.ensureHostFiles("100.88.42.78").set(PERSIST_P, JSON.stringify({ version: 1, agentId: "bc-b", vmName: "wk-b", labels: { role: "builder", shard: "2" }, startedAtEpoch: 1_800_000_100, idleSinceEpoch: 1_800_000_050 }));
+  b.ensureHostFiles("100.88.42.78").set(VM_LEASE_EXPIRES_PATH, hf.get(VM_LEASE_EXPIRES_PATH)!);
+
+  const allB = await b.run(listVms(), null);
+  expect(allB.items.find((i) => i.host === "100.88.42.77")).toMatchObject({ agentId: up.agentId, vmName: "wk-a", labels: { role: "builder", shard: "1" }, startedAt: new Date(1_800_000_000 * 1000).toISOString() });
+  expect(allB.items.find((i) => i.host === "100.88.42.78")?.idleSinceEpoch).toBeUndefined();
+  expect((await b.run(listVms({ name: "wk-a" }), null)).items).toHaveLength(1);
+  expect((await b.run(listVms({ labels: ["role=builder", "shard=2"] }), null)).items[0]?.vmName).toBe("wk-b");
+
+  expect(await b.run(vmExec({ name: "wk-a", argv: ["true"] }), null)).toMatchObject({ host: "100.88.42.77" });
+  expect(await b.run(vmSync({ direction: "push", name: "wk-b", source: "./a", destination: "/tmp/a" }), null)).toMatchObject({ host: "100.88.42.78" });
+  expect(await b.run(vmSync({ direction: "pull", name: "wk-a", source: "/tmp/a", destination: "./a" }), null)).toMatchObject({ host: "100.88.42.77" });
+  expect(await b.run(vmSsh({ name: "wk-b", printOnly: true }), null)).toMatchObject({ host: "100.88.42.78" });
+  expect(await b.run(vmUp({ name: "wk-a", labels: ["tier=gold"], ttlSeconds: 3600 }), null)).toMatchObject({ mode: "extended", vmName: "wk-a", labels: { role: "builder", shard: "1", tier: "gold" } });
+
+  await expectFault(b.run(vmUp({ agentId: up.agentId, name: "wk-b", ttlSeconds: 3600 }), null), "DUPLICATE_VM_NAME");
+  b.peers.push({ ip: "100.88.42.79", hostName: "dup", online: true, tags: ["tag:cursor-cloud"] });
+  b.ensureHostFiles("100.88.42.79").set(PERSIST_P, JSON.stringify({ version: 1, agentId: "bc-b2", vmName: "wk-b" }));
+  await expectFault(b.run(vmExec({ name: "wk-b", argv: ["true"] }), null), "AMBIGUOUS_VM_NAME");
+  await expectFault(b.run(vmUp({ name: "wk-b", ttlSeconds: 3600 }), null), "AMBIGUOUS_VM_NAME");
+
+  // P1-1: vmExec --release stamps idleSinceEpoch in both ~/.cursor-use-vm.json and SQLite, and re-leasing clears idleSinceEpoch in SQLite
+  h.setNowEpoch(1_800_000_500);
+  expect(await h.run(vmExec({ name: "wk-a", argv: ["true"], release: true }))).toMatchObject({ released: true });
+  expect(JSON.parse(hf.get(PERSIST_P) ?? "{}")).toMatchObject({ vmName: "wk-a", idleSinceEpoch: 1_800_000_500 });
+  expect((await Effect.runPromise(h.store.get("req-a1"))).vm?.idleSinceEpoch).toBe(1_800_000_500);
+
+  // Re-lease and verify listVms clears stale SQLite idleSinceEpoch when leased === true
+  h.setNowEpoch(1_800_000_600);
+  await h.run(vmUp({ name: "wk-a", ttlSeconds: 1800 }));
+  await Effect.runPromise(h.store.recordVmByAgent(up.agentId!, { idleSinceEpoch: 1_800_000_500 }));
+  expect((await h.run(listVms({ name: "wk-a" }))).items[0]?.idleSinceEpoch).toBeUndefined();
+  expect((await Effect.runPromise(h.store.get("req-a1"))).vm?.idleSinceEpoch).toBeUndefined();
+
+  // P1-1: vm down stamps idleSinceEpoch, and subsequent vm down --archive on already-idle VM preserves original idleSinceEpoch
+  h.setNowEpoch(1_800_000_750);
+  expect(await h.run(vmDown({ name: "wk-a" }))).toMatchObject({ released: true });
+  expect(JSON.parse(hf.get(PERSIST_P) ?? "{}")).toMatchObject({ vmName: "wk-a", idleSinceEpoch: 1_800_000_750 });
+  expect((await Effect.runPromise(h.store.get("req-a1"))).vm?.idleSinceEpoch).toBe(1_800_000_750);
+  h.setNowEpoch(1_800_000_900);
+  expect(await h.run(vmDown({ name: "wk-a", archive: true }))).toMatchObject({ released: true, archived: true });
+  expect(JSON.parse(hf.get(PERSIST_P) ?? "{}")).toMatchObject({ vmName: "wk-a", idleSinceEpoch: 1_800_000_750 });
+  expect((await Effect.runPromise(h.store.get("req-a1"))).vm?.idleSinceEpoch).toBe(1_800_000_750);
+
+  // P0-2 & P1-1: Newer follow-up/steer submitted receipts with vm: undefined do NOT shadow vmName/labels, and listVms --all --name/--label matches offline peers
+  const iso = new Date().toISOString();
+  await Effect.runPromise(h.store.prepare({ requestId: "req-fu-shadow", operation: "follow-up", account: "42", fingerprint: "fu-shadow", agentId: up.agentId!, runId: "run-fu-9", runAttribution: "confirmed", state: "submitted", createdAt: iso, updatedAt: iso }));
+  h.peers[0] = { ip: "100.88.1.9", hostName: "vm01", online: false, tags: ["tag:cursor-cloud"] };
+  const offListed = await h.run(listVms({ all: true, name: "wk-a", labels: ["role=builder"] }));
+  expect(offListed.items).toHaveLength(1);
+  expect(offListed.items[0]).toMatchObject({ online: false, vmName: "wk-a", labels: { role: "builder", shard: "1" }, idleSinceEpoch: 1_800_000_750 });
+
+  // Offline S3 artifact pull by --name without waking, and unknown --name fails with VM_NOT_FOUND
+  await expectFault(h.run(vmExec({ name: "no-such-vm", argv: ["true"] })), "VM_NOT_FOUND");
+  expect(await h.run(vmSync({ direction: "pull", name: "wk-a", source: "/opt/cursor/artifacts/cursor-use-lease.json", destination: join(mkdtempSync(join(tmpdir(), "cu-p-")), "l.json") }))).toMatchObject({ driver: "artifacts", agentId: up.agentId });
+
+  // P0-2: Frozen/offline --name auto-wakes in vmExec, vmSync push, and interactive vmSsh!
+  h.setNowEpoch(1_800_002_000);
+  expect(await h.run(vmExec({ name: "wk-a", argv: ["true"] }))).toMatchObject({ host: "100.88.1.9", woken: true });
+  h.peers.splice(0, h.peers.length);
+  h.setActiveRunStatus("FINISHED");
+  expect(await h.run(vmSync({ direction: "push", name: "wk-a", source: "./src", destination: "/tmp/dst" }))).toMatchObject({ host: "100.88.1.9", woken: true });
+  h.peers.splice(0, h.peers.length);
+  h.setActiveRunStatus("FINISHED");
+  expect(await h.run(vmSsh({ name: "wk-a" }))).toMatchObject({ host: "100.88.1.9", interactiveSessionRan: true });
+
+  // Offline SQLite ambiguity & DELETED exclusion + wake duplicate name guard
+  for (const [rid, aid] of [["r-s1", "bc-s1"], ["r-s2", "bc-s2"]] as const) {
+    await Effect.runPromise(h.store.prepare({ requestId: rid, operation: "launch", account: "42", fingerprint: rid, agentId: aid, runId: "run-1", runAttribution: "confirmed", state: "submitted", createdAt: iso, updatedAt: iso, vm: { vmName: "wk-s" } }));
+  }
+  h.peers.splice(0, h.peers.length);
+  await expectFault(h.run(vmDown({ name: "wk-s" })), "AMBIGUOUS_VM_NAME");
+  await Effect.runPromise(h.store.recordTelemetryByAgent("bc-s1", undefined, { terminalStatus: "DELETED" }));
+  h.peers.push({ ip: "100.88.1.9", hostName: "other", online: true, tags: ["tag:cursor-cloud"] });
+  hf.delete(VM_LEASE_JSON_PATH);
+  hf.set(PERSIST_P, JSON.stringify({ version: 1, agentId: "bc-other", vmName: "wk-s" }));
+  await expectFault(h.run(vmUp({ agentId: "bc-s2", ttlSeconds: 1800 })), "DUPLICATE_VM_NAME");
 });

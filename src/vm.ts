@@ -8,13 +8,17 @@ import { loadUserConfig, validateSshUser, validateTailscaleTag, type UserConfig 
 import { CursorApi } from "./cursor-api.ts";
 import { assertInput, Fault, validateAgentId } from "./errors.ts";
 import * as operations from "./operations.ts";
-import { ReceiptStore, type Receipt, type ReceiptVm } from "./receipts.ts";
+import { aRecs, atSh, buildIdlePersistLines, chkL, fmtVmPromptExt, idOf, mergeProbeMeta, mrgId, mrgL, nmL, okE, P_SH, parseVmLabels, pCache, ReceiptStore, recIdle, type Receipt, type ReceiptVm, reqNonce, validateVmName, type VmIdent } from "./receipts.ts";
+export { parseVmLabels, validateVmName };
 import { prepareArtifactsRoot, resolveSafeArtifactOutput } from "./run-task.ts";
 
 export const VM_LEASE_JSON_PATH = "/tmp/cursor-use-lease.json";
 export const VM_LEASE_EXPIRES_PATH = "/tmp/cursor-use-lease.expires";
 export const VM_ARTIFACT_LEASE_PATH = "/opt/cursor/artifacts/cursor-use-lease.json";
-
+export const VM_IDENTITY_JSON_PATH = "$HOME/.cursor-use-vm.json";
+const iCmd = (t: VmIdent & { leased?: boolean } & Record<string, unknown>, u: string) => `sh -c ${shellQuote(buildIdlePersistLines(t, u, VM_LEASE_EXPIRES_PATH))}`;
+const UpRef = Context.Reference<{ ids: VmIdent }>("cu/UpRef", { defaultValue: () => ({ ids: {} }) });
+const cDup = (n?: string, tailscaleTag?: string, sshUser?: string, a?: string, h?: string, req?: string) => n ? Effect.flatMap(listVms({ tailscaleTag, sshUser }), (l) => l.items.some((o) => o.vmName === n && !(a && o.agentId ? o.agentId === a : (req && o.requestId === req) || (h && o.host === h))) ? Effect.fail(new Fault({ code: "DUPLICATE_VM_NAME", message: n })) : Effect.void) : Effect.void;
 export type TailscalePeer = {
   readonly ip: string;
   readonly hostName: string;
@@ -44,7 +48,7 @@ export type VmLeaseMetadata = {
   readonly startedAtEpoch?: number | undefined;
   readonly expiresAtEpoch?: number | undefined;
   readonly ttlSeconds?: number | undefined;
-};
+} & VmIdent;
 
 export type DiscoveredVm = {
   readonly host: string;
@@ -65,7 +69,7 @@ export type DiscoveredVm = {
   readonly environmentName?: string | undefined;
   readonly target?: string | undefined;
   readonly remoteHostname?: string | undefined;
-};
+} & VmIdent;
 
 export class VmTransport extends Context.Service<VmTransport, {
   readonly tailscalePeers: () => Effect.Effect<ReadonlyArray<TailscalePeer>, Fault>;
@@ -377,9 +381,10 @@ export function buildVmLeasePrompt(options: {
   readonly requestId?: string | undefined;
   readonly agentId?: string | undefined;
   readonly environmentName?: string | undefined;
-  readonly target?: string | undefined;
+  readonly target?: string | undefined; vmName?: string | undefined; labels?: Readonly<Record<string, string>> | undefined;
 }): string {
   assertInput(/^[A-Za-z0-9-]{8,128}$/.test(options.nonce), "Invalid VM lease nonce.");
+  const ext = fmtVmPromptExt(options.vmName, options.labels);
   const meta = {
     nonce: options.nonce,
     requestId: options.requestId ?? "",
@@ -406,9 +411,9 @@ export function buildVmLeasePrompt(options: {
     "HOST_NAME=$(uname -n 2>/dev/null || hostname || echo vm)",
     "CUR_USER=$(id -un 2>/dev/null || echo ubuntu)",
     `READY_JSON=$(printf '{"version":1,"nonce":%s,"agentId":%s,"requestId":%s,"environmentName":%s,"target":%s,"host":"%s","hostname":"%s","user":"%s","startedAtEpoch":%s,"expiresAtEpoch":%s,"ttlSeconds":${options.ttlSeconds}}' ${shellQuote(JSON.stringify(meta.nonce))} ${shellQuote(JSON.stringify(meta.agentId))} ${shellQuote(JSON.stringify(meta.requestId))} ${shellQuote(JSON.stringify(meta.environmentName))} ${shellQuote(JSON.stringify(meta.target))} "$TS_IP" "$HOST_NAME" "$CUR_USER" "$NOW" "$EXP")`,
-    `printf '%s\\n' "$READY_JSON" > ${VM_LEASE_JSON_PATH}.tmp`,
-    `mv ${VM_LEASE_JSON_PATH}.tmp ${VM_LEASE_JSON_PATH}`,
-    `cp -f ${VM_LEASE_JSON_PATH} ${VM_ARTIFACT_LEASE_PATH} 2>/dev/null || true`,
+    `umask 077; ${P_SH}`, ...(ext ? [`READY_JSON="\${READY_JSON%\\}}"${shellQuote(`${ext}}`)}`] : []),
+    ...atSh(VM_LEASE_JSON_PATH, "$READY_JSON"), ...atSh('"$PERSIST_JSON_PATH"', "$READY_JSON"),
+    `[ ! -L ${VM_ARTIFACT_LEASE_PATH} ] && cp -f ${VM_LEASE_JSON_PATH} ${VM_ARTIFACT_LEASE_PATH} 2>/dev/null || true`,
     "printf 'CURSOR_USE_VM_READY %s\\n' \"$READY_JSON\"",
   ].join("\n");
 
@@ -430,11 +435,11 @@ export function buildVmLeasePrompt(options: {
     "```bash",
     initCmd,
     "```",
-    "Step 2: Immediately run this exact foreground hold loop (do NOT set background=true). If the terminal tool auto-backgrounds it after 10 minutes while /tmp/cursor-use-lease.expires still exists and $(date +%s) < $(cat /tmp/cursor-use-lease.expires 2>/dev/null || echo 0), re-run the same foreground loop until /tmp/cursor-use-lease.expires is removed or expired:",
+    "Step 2: Run once in foreground (background=false):",
     "```bash",
     holdCmd,
     "```",
-    "Step 3: Once the hold loop exits, reply solely with: VM lease released.",
+    "Step 3: If auto-backgrounded (TIMEOUT_BEHAVIOR_BACKGROUND), DO NOT start another hold loop, poll, sleep, or edit files — reply `VM lease active in background.` (WAITING_FOR_BACKGROUND_WORK). Else reply: VM lease released.",
   ].join("\n\n");
 }
 
@@ -487,8 +492,9 @@ const PROBE_REMOTE_SCRIPT = [
   "HOST_NAME=$(uname -n 2>/dev/null || hostname || echo vm)",
   "HAS_RSYNC=0; command -v rsync >/dev/null 2>&1 && HAS_RSYNC=1",
   `EXP=$(cat ${VM_LEASE_EXPIRES_PATH} 2>/dev/null || echo '')`,
-  "printf 'NOW=%s\\nHOST=%s\\nRSYNC=%s\\nEXP=%s\\n---JSON---\\n' \"$NOW\" \"$HOST_NAME\" \"$HAS_RSYNC\" \"$EXP\"",
-  `cat ${VM_LEASE_JSON_PATH} 2>/dev/null || echo '{}'`,
+  P_SH, "printf 'NOW=%s\\nHOST=%s\\nRSYNC=%s\\nEXP=%s\\n---JSON---\\n' \"$NOW\" \"$HOST_NAME\" \"$HAS_RSYNC\" \"$EXP\"",
+  `[ ! -L ${VM_LEASE_JSON_PATH} ] && cat ${VM_LEASE_JSON_PATH} 2>/dev/null || echo '{}'`,
+  "printf '\\n---CURSOR_USE_PERSIST_JSON---\\n'; [ ! -L \"$PERSIST_JSON_PATH\" ] && cat \"$PERSIST_JSON_PATH\" 2>/dev/null || echo '{}'",
 ].join("; ");
 
 type SshProbeResult = {
@@ -529,28 +535,7 @@ function probePeerOverSsh(host: string, sshUser: string, connectTimeoutSeconds: 
     const remoteHasRsync = kv.get("RSYNC") === "1";
     const expRaw = kv.get("EXP") ?? "";
     const expNum = /^\d+$/.test(expRaw) ? Number(expRaw) : undefined;
-    let lease: VmLeaseMetadata | undefined;
-    try {
-      const parsed = JSON.parse(jsonText || "{}") as Record<string, unknown>;
-      if (parsed && typeof parsed === "object" && Object.keys(parsed).length > 0) {
-        lease = {
-          version: typeof parsed.version === "number" ? parsed.version : 1,
-          nonce: typeof parsed.nonce === "string" && parsed.nonce ? parsed.nonce : undefined,
-          agentId: typeof parsed.agentId === "string" && parsed.agentId ? parsed.agentId : undefined,
-          runId: typeof parsed.runId === "string" && parsed.runId ? parsed.runId : undefined,
-          requestId: typeof parsed.requestId === "string" && parsed.requestId ? parsed.requestId : undefined,
-          environmentName: typeof parsed.environmentName === "string" && parsed.environmentName ? parsed.environmentName : undefined,
-          target: typeof parsed.target === "string" && parsed.target ? parsed.target : undefined,
-          host: typeof parsed.host === "string" && parsed.host ? parsed.host : undefined,
-          hostname: typeof parsed.hostname === "string" && parsed.hostname ? parsed.hostname : undefined,
-          user: typeof parsed.user === "string" && parsed.user ? parsed.user : undefined,
-          startedAtEpoch: typeof parsed.startedAtEpoch === "number" ? parsed.startedAtEpoch : undefined,
-          expiresAtEpoch: typeof parsed.expiresAtEpoch === "number" ? parsed.expiresAtEpoch : undefined,
-          ttlSeconds: typeof parsed.ttlSeconds === "number" ? parsed.ttlSeconds : undefined,
-        };
-      }
-    } catch { /* ignore malformed lease json */ }
-    const effectiveExpires = expNum;
+    const lease = mergeProbeMeta<VmLeaseMetadata>(host, jsonText, expNum !== undefined && expNum > nowEpoch), effectiveExpires = expNum;
     return {
       reachable: true as const,
       nowEpoch,
@@ -579,9 +564,9 @@ function stampVmLeaseOverSsh(options: {
       yield* operations.validate(() => assertInput(/^[A-Za-z0-9-]{8,128}$/.test(options.expectedNonce!), "Invalid expectedNonce."));
     }
     const transport = yield* VmTransport;
-    const localHasRsync = yield* transport.hasLocalBinary("rsync");
+    const localHasRsync = yield* transport.hasLocalBinary("rsync"), { ids } = yield* UpRef, st = okE(ids.startedAtEpoch) || undefined;
     const payloadBase = {
-      version: 1,
+      version: 1, ...nmL(ids.vmName, ids.labels),
       ...(options.expectedNonce ? { nonce: options.expectedNonce } : {}),
       agentId: options.agentId,
       ...(options.runId ? { runId: options.runId } : {}),
@@ -607,10 +592,9 @@ function stampVmLeaseOverSsh(options: {
       "HAS_RSYNC=0; command -v rsync >/dev/null 2>&1 && HAS_RSYNC=1",
       `BASE=$(printf %s ${payloadB64} | base64 -d)`,
       "CLEAN_HOST=$(printf '%s' \"$HOST_NAME\" | tr -cd 'A-Za-z0-9._-')",
-      "STAMP=\"${BASE%\\}},\\\"hostname\\\":\\\"$CLEAN_HOST\\\",\\\"startedAtEpoch\\\":$NOW,\\\"expiresAtEpoch\\\":$EXP}\"",
-      `printf '%s\\n' "$STAMP" > ${VM_LEASE_JSON_PATH}.tmp`,
-      `mv ${VM_LEASE_JSON_PATH}.tmp ${VM_LEASE_JSON_PATH}`,
-      `cp -f ${VM_LEASE_JSON_PATH} ${VM_ARTIFACT_LEASE_PATH} 2>/dev/null || true`,
+      `umask 077; ${P_SH}; STAMP="\${BASE%\\}},\\"hostname\\":\\"$CLEAN_HOST\\",\\"startedAtEpoch\\":${st ?? "$NOW"},\\"expiresAtEpoch\\":$EXP}"`,
+      ...atSh(VM_LEASE_JSON_PATH, "$STAMP"), ...atSh('"$PERSIST_JSON_PATH"', "$STAMP"),
+      `[ ! -L ${VM_ARTIFACT_LEASE_PATH} ] && cp -f ${VM_LEASE_JSON_PATH} ${VM_ARTIFACT_LEASE_PATH} 2>/dev/null || true`,
       "printf 'NOW=%s\\nEXP=%s\\nHOST=%s\\nRSYNC=%s\\n' \"$NOW\" \"$EXP\" \"$HOST_NAME\" \"$HAS_RSYNC\"",
     ].join("\n");
     const res = yield* Effect.result(transport.sshExec({
@@ -719,10 +703,11 @@ export type VmListOptions = {
   readonly tailscaleTag?: string | undefined;
   readonly sshUser?: string | undefined;
   readonly all?: boolean | undefined;
+  name?: string | undefined; labels?: ReadonlyArray<string> | undefined;
 };
-
 export function listVms(options: VmListOptions = {}) {
   return Effect.gen(function* () {
+    const fn = options.name !== undefined ? yield* validateVmName(options.name) : undefined, fl = options.labels?.length ? yield* parseVmLabels(options.labels) : undefined;
     const config = yield* loadUserConfig();
     const { sshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
       resolveVmDefaults(config, { sshUser: options.sshUser, tailscaleTag: options.tailscaleTag }),
@@ -730,7 +715,7 @@ export function listVms(options: VmListOptions = {}) {
     const transport = yield* VmTransport;
     const localHasRsync = yield* transport.hasLocalBinary("rsync");
     const store = yield* ReceiptStore;
-    const receipts = yield* store.list();
+    const receipts = [...aRecs(yield* store.list()).values()];
     const receiptByAgent = new Map<string, Receipt>();
     const receiptByHost = new Map<string, Receipt>();
     for (const r of receipts) {
@@ -824,6 +809,7 @@ export function listVms(options: VmListOptions = {}) {
             : !leased
               ? { leaseRunId: undefined }
               : {}),
+          ...mrgId(cached?.vm, probe.lease, leased), ...(leased ? { idleSinceEpoch: undefined } : {}),
         }));
       }
       return {
@@ -847,10 +833,12 @@ export function listVms(options: VmListOptions = {}) {
         ...(probe.lease?.environmentName ?? cached?.environmentName ? { environmentName: probe.lease?.environmentName ?? cached?.environmentName } : {}),
         ...(probe.lease?.target ?? cached?.target ? { target: probe.lease?.target ?? cached?.target } : {}),
         remoteHostname: probe.remoteHostname,
+        ...mrgId(cached?.vm, probe.lease, leased),
       } satisfies DiscoveredVm;
     }), { concurrency: 6 });
-
+    for (const v of probed) if (!v.sshReachable) Object.assign(v, mrgId((v.agentId ? receiptByAgent.get(v.agentId) : undefined)?.vm ?? receiptByHost.get(v.host)?.vm));
     const items = options.all ? probed : probed.filter((vm) => vm.online && (tailscaleTag !== undefined || vm.sshReachable));
+    if (fn || fl) (items as DiscoveredVm[]).splice(0, items.length, ...items.filter((v) => (!fn || v.vmName === fn) && (!fl || Object.entries(fl).every(([k, val]) => v.labels?.[k] === val))));
     return {
       discoveryMode: tailscaleTag ? "tailscale-tag" : "local-receipt-cache",
       ...(tailscaleTag ? { tailscaleTag } : {}),
@@ -876,7 +864,7 @@ type ResolvedVmTarget = {
   readonly expiresAtEpoch?: number | undefined;
   readonly remainingSeconds: number;
   readonly remoteHostname?: string | undefined;
-};
+} & VmIdent;
 
 function isVerifiedTailscalePeerHost(
   peers: ReadonlyArray<TailscalePeer>,
@@ -892,12 +880,15 @@ function resolveTargetVm(selector: {
   readonly sshUser: string;
   readonly tailscaleTag?: string | undefined;
   readonly connectTimeoutSeconds: number;
+  name?: string | undefined;
 }) {
+  let byAg = new Map<string, Receipt>(), live: ReadonlyArray<DiscoveredVm> = [];
   return Effect.gen(function* () {
+    const vn = selector.name !== undefined ? yield* validateVmName(selector.name) : undefined;
     yield* operations.validate(() => {
       assertInput(
-        !(selector.agentId !== undefined && selector.requestId !== undefined),
-        "Specify at most one of --agent-id or --request-id.",
+        [vn, selector.agentId, selector.requestId].filter((x) => x !== undefined).length <= 1,
+        "Specify at most one of --name, --agent-id, or --request-id.",
       );
       if (selector.agentId !== undefined) validateAgentId(selector.agentId);
       if (selector.requestId !== undefined) {
@@ -910,6 +901,13 @@ function resolveTargetVm(selector: {
     const transport = yield* VmTransport;
     const peers = yield* transport.tailscalePeers();
     const discovered = yield* listVms({ tailscaleTag: selector.tailscaleTag, sshUser: selector.sshUser });
+    byAg = aRecs(receipts); live = discovered.items; (receipts as Receipt[]).splice(0, receipts.length, ...byAg.values());
+    if (vn !== undefined) {
+      const on = live.filter((v) => v.online && v.vmName === vn), rs = on.length ? [] : [...byAg.values()].filter((r) => r.vm?.vmName === vn);
+      if (on.length > 1 || rs.length > 1) return yield* Effect.fail(new Fault({ code: "AMBIGUOUS_VM_NAME", message: vn }));
+      if (!on[0] && !rs[0]) return yield* Effect.fail(new Fault({ code: "VM_NOT_FOUND", message: vn, nextStep: "run-vm-up" }));
+      const r = rs[0]!; return on[0] ? { ...on[0], sshUser: selector.sshUser } : { agentId: r.agentId, runId: r.vm?.leaseRunId, requestId: r.requestId, environmentName: r.environmentName, target: r.target, host: undefined, sshUser: selector.sshUser, sshReachable: false, syncDriver: "artifacts" as const, leased: false, remainingSeconds: 0, ...mrgId(r.vm, { vmName: vn }) };
+    }
 
     if (selector.agentId !== undefined) {
       const byLive = discovered.items.find((vm) => vm.agentId === selector.agentId);
@@ -1091,7 +1089,10 @@ function resolveTargetVm(selector: {
       remainingSeconds: sole.remainingSeconds,
       remoteHostname: sole.remoteHostname,
     } satisfies ResolvedVmTarget;
-  });
+  }).pipe(Effect.map((t): ResolvedVmTarget => {
+    const lv = live.find((v) => (t.host && v.host === t.host) || (t.agentId && v.agentId === t.agentId)) ?? (t.host ? pCache.get(t.host) : undefined), ag = t.agentId ? byAg.get(t.agentId) : undefined;
+    return { ...t, environmentName: t.environmentName ?? ag?.environmentName, target: t.target ?? ag?.target, ...mrgId(ag?.vm, mrgId(lv, t as VmIdent, t.leased), t.leased), ...(t.leased ? { idleSinceEpoch: undefined } : {}) };
+  }));
 }
 
 function waitForVmReady(options: {
@@ -1225,6 +1226,7 @@ export type VmUpLaunchOptions = {
   readonly tailscaleTag?: string | undefined;
   readonly timeoutSeconds?: number | undefined;
   readonly dryRun?: boolean | undefined;
+  labels?: ReadonlyArray<string> | undefined;
 };
 
 function chooseVmDefaultModel(cliModel: string | undefined, config: UserConfig): string | undefined {
@@ -1257,6 +1259,7 @@ export function previewVmUp(options: VmUpLaunchOptions, config: UserConfig) {
     requestId: options.requestId,
     environmentName: options.env,
     target: targetSummary,
+    vmName: options.name, labels: options.labels?.length ? chkL(options.labels) : undefined,
   });
   const launchPreview = operations.previewLaunch({
     prompt,
@@ -1286,6 +1289,7 @@ export function previewVmUp(options: VmUpLaunchOptions, config: UserConfig) {
       ...(tailscaleTag ? { tailscaleTag } : {}),
       leaseExpiresPath: VM_LEASE_EXPIRES_PATH,
       leaseMetadataPath: VM_LEASE_JSON_PATH,
+      ...nmL(options.name, chkL(options.labels)),
     },
   };
 }
@@ -1293,6 +1297,7 @@ export function previewVmUp(options: VmUpLaunchOptions, config: UserConfig) {
 export function vmUp(options: VmUpLaunchOptions) {
   return Effect.gen(function* () {
     const config = yield* loadUserConfig();
+    const ctx = yield* UpRef, vn = options.name !== undefined ? yield* validateVmName(options.name) : undefined, pl = options.labels ? yield* parseVmLabels(options.labels) : undefined;
     if (options.dryRun) {
       return yield* operations.validate(() => previewVmUp(options, config));
     }
@@ -1323,10 +1328,13 @@ export function vmUp(options: VmUpLaunchOptions) {
       yield* operations.validate(() => {
         assertInput(options.agentId === undefined, "Do not combine --agent-id with a fresh VM launch target.");
       });
+      const rr = vn && options.requestId ? yield* Effect.option(store.get(options.requestId)) : undefined, rv = rr?._tag === "Some" ? rr.value : undefined;
+      yield* cDup(vn, tailscaleTag, sshUser, rv?.agentId || undefined, rv?.vm?.host, options.requestId);
+      ctx.ids = nmL(vn, pl);
       const prePeers = yield* transport.tailscalePeers();
       const preExistingHosts = new Set(prePeers.filter((p) => p.online).map((p) => p.ip));
       const minStartedAtEpoch = Math.floor(Date.now() / 1000) - 5;
-      const leaseNonce = randomUUID();
+      const leaseNonce = reqNonce(options.requestId) ?? randomUUID();
       const targetSummary = options.env ?? options.pr ?? options.repo ?? (options.repos ? "multiple-repositories" : "scratch");
       const prompt = buildVmLeasePrompt({
         ttlSeconds,
@@ -1334,6 +1342,7 @@ export function vmUp(options: VmUpLaunchOptions) {
         requestId: options.requestId,
         environmentName: options.env,
         target: targetSummary,
+        vmName: vn, labels: pl,
       });
       const launched = yield* operations.launch({
         prompt,
@@ -1375,6 +1384,7 @@ export function vmUp(options: VmUpLaunchOptions) {
           && replayProbe.expiresAtEpoch > replayProbe.nowEpoch
           && (replayProbe.lease?.agentId === agentId || replayProbe.lease?.requestId === receipt.requestId);
         if (replayRun._tag === "Success" && operations.activeRunStatuses.has(replayRun.success.status) && liveReplayLease) {
+          ctx.ids = mrgId(receipt.vm, mrgId(replayProbe.lease, ctx.ids, true), true);
           const stampedReplay = yield* stampVmLeaseOverSsh({
             host: receipt.vm.host,
             sshUser,
@@ -1514,7 +1524,11 @@ export function vmUp(options: VmUpLaunchOptions) {
       sshUser,
       tailscaleTag,
       connectTimeoutSeconds,
+      ...(options.agentId !== undefined || options.requestId !== undefined ? {} : { name: vn }),
     });
+    const en = vn ?? target.vmName, el = mrgL(target.labels, pl);
+    ctx.ids = idOf({ vmName: en, labels: el, startedAtEpoch: target.startedAtEpoch });
+    yield* cDup(en, tailscaleTag, sshUser, target.agentId, target.host);
 
     // Fast path: VM is SSH-reachable AND currently leased -> 0-token hot extension!
     if (target.sshReachable && target.host && target.leased) {
@@ -1595,6 +1609,7 @@ export function vmUp(options: VmUpLaunchOptions) {
       agentId: target.agentId,
       environmentName: agent.env?.name ?? target.environmentName,
       target: target.target,
+      vmName: en, labels: el,
     });
     const followed = yield* operations.followUp({
       agentId: target.agentId,
@@ -1682,10 +1697,15 @@ export function vmUp(options: VmUpLaunchOptions) {
       expiresAt: new Date(fallbackExpires * 1000).toISOString(),
       remainingSeconds: Math.max(0, fallbackExpires - Math.floor(Date.now() / 1000)),
     };
-  });
+  }).pipe(Effect.flatMap((res) => Effect.gen(function* () {
+    if ("dryRun" in res) return res;
+    const { ids } = yield* UpRef, aid = "agentId" in res && typeof res.agentId === "string" ? res.agentId : undefined;
+    if (aid) yield* Effect.ignore((yield* ReceiptStore).recordVmByAgent(aid, { ...idOf({ ...ids, startedAtEpoch: ids.startedAtEpoch ?? (res.expiresAtEpoch - res.ttlSeconds) }), idleSinceEpoch: undefined }));
+    return { ...res, ...nmL(ids.vmName, ids.labels) };
+  })), Effect.provideServiceEffect(UpRef, Effect.sync(() => ({ ids: {} }))));
 }
-
 function ensureSshTargetReady(selector: {
+  name?: string | undefined;
   readonly agentId?: string | undefined;
   readonly requestId?: string | undefined;
   readonly sshUser: string;
@@ -1732,6 +1752,7 @@ function ensureSshTargetReady(selector: {
 }
 
 export type VmExecOptions = {
+  name?: string | undefined;
   readonly agentId?: string | undefined;
   readonly requestId?: string | undefined;
   readonly command?: string | undefined;
@@ -1765,6 +1786,7 @@ export function vmExec(options: VmExecOptions) {
     });
 
     const { target, woken } = yield* ensureSshTargetReady({
+      name: options.name,
       agentId: options.agentId,
       requestId: options.requestId,
       sshUser,
@@ -1802,11 +1824,12 @@ export function vmExec(options: VmExecOptions) {
       const rmRes = yield* Effect.result(transport.sshExec({
         host,
         user: sshUser,
-        remoteCommand: `rm -f ${VM_LEASE_EXPIRES_PATH}`,
+        remoteCommand: iCmd(target, sshUser),
         connectTimeoutSeconds,
         timeoutSeconds: 10,
       }));
       released = rmRes._tag === "Success" && rmRes.success.exitCode === 0;
+      if (released && rmRes._tag === "Success") yield* recIdle(yield* ReceiptStore, target, rmRes.success.stdout);
     }
 
     const payload = {
@@ -1836,6 +1859,7 @@ export function vmExec(options: VmExecOptions) {
 }
 
 export type VmSyncOptions = {
+  name?: string | undefined;
   readonly direction: "push" | "pull";
   readonly source: string;
   readonly destination: string;
@@ -1862,6 +1886,7 @@ export function vmSync(options: VmSyncOptions) {
 
     const startMs = yield* Clock.currentTimeMillis;
     const initialTarget = yield* resolveTargetVm({
+      name: options.name,
       agentId: options.agentId,
       requestId: options.requestId,
       sshUser,
@@ -1894,6 +1919,7 @@ export function vmSync(options: VmSyncOptions) {
     const { target, woken } = initialTarget.sshReachable && initialTarget.host && initialTarget.leased
       ? { target: initialTarget, woken: false }
       : yield* ensureSshTargetReady({
+          name: options.name,
           agentId: options.agentId,
           requestId: options.requestId,
           sshUser,
@@ -1966,6 +1992,7 @@ export function vmSync(options: VmSyncOptions) {
 }
 
 export type VmSshOptions = {
+  name?: string | undefined;
   readonly agentId?: string | undefined;
   readonly requestId?: string | undefined;
   readonly sshUser?: string | undefined;
@@ -1983,6 +2010,7 @@ export function vmSsh(options: VmSshOptions) {
     const willRunInteractive = !options.printOnly && transport.isInteractiveTty();
     const { target } = willRunInteractive
       ? yield* ensureSshTargetReady({
+          name: options.name,
           agentId: options.agentId,
           requestId: options.requestId,
           sshUser,
@@ -1991,6 +2019,7 @@ export function vmSsh(options: VmSshOptions) {
         })
       : {
           target: yield* resolveTargetVm({
+            name: options.name,
             agentId: options.agentId,
             requestId: options.requestId,
             sshUser,
@@ -2035,6 +2064,7 @@ export function vmSsh(options: VmSshOptions) {
 }
 
 export type VmDownOptions = {
+  name?: string | undefined;
   readonly agentId?: string | undefined;
   readonly requestId?: string | undefined;
   readonly pullArtifactsDir?: string | undefined;
@@ -2060,6 +2090,7 @@ export function vmDown(options: VmDownOptions) {
     });
 
     const target = yield* resolveTargetVm({
+      name: options.name,
       agentId: options.agentId,
       requestId: options.requestId,
       sshUser,
@@ -2088,12 +2119,12 @@ export function vmDown(options: VmDownOptions) {
       const rmRes = yield* Effect.result(transport.sshExec({
         host: target.host,
         user: sshUser,
-        remoteCommand: `rm -f ${VM_LEASE_EXPIRES_PATH}`,
+        remoteCommand: iCmd(target, sshUser),
         connectTimeoutSeconds,
         timeoutSeconds: Math.max(connectTimeoutSeconds + 12, 20),
       }));
       if (rmRes._tag === "Success" && rmRes.success.exitCode === 0) {
-        releaseMethod = "ssh-lease-file";
+        releaseMethod = "ssh-lease-file"; Object.assign(target, { leased: false, idleSinceEpoch: okE(Number(rmRes.success.stdout.trim())) || (!target.leased ? okE(target.idleSinceEpoch) : 0) });
       }
     }
 
@@ -2196,9 +2227,7 @@ export function vmDown(options: VmDownOptions) {
       yield* operations.archiveAgent(target.agentId!);
       archived = true;
     }
-    if (target.agentId) {
-      yield* Effect.ignore(store.recordVmByAgent(target.agentId, { expiresAtEpoch: 0, leaseRunId: undefined }));
-    }
+    if (target.agentId) yield* recIdle(store, target);
     return {
       released: true,
       releaseMethod,
