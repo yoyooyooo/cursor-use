@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { Clock, Context, Deferred, Effect, Fiber, Layer, Stream } from "effect";
 import { downloadArtifact, type DownloadOptions, type DownloadReceipt } from "./artifact-download.ts";
@@ -29,6 +30,7 @@ export type ExecResult = {
 
 export type VmLeaseMetadata = {
   readonly version: number;
+  readonly nonce?: string | undefined;
   readonly agentId?: string | undefined;
   readonly runId?: string | undefined;
   readonly requestId?: string | undefined;
@@ -342,12 +344,15 @@ export const VmTransportLive = Layer.sync(VmTransport, () => makeVmTransport());
 
 export function buildVmLeasePrompt(options: {
   readonly ttlSeconds: number;
+  readonly nonce: string;
   readonly requestId?: string | undefined;
   readonly agentId?: string | undefined;
   readonly environmentName?: string | undefined;
   readonly target?: string | undefined;
 }): string {
+  assertInput(/^[A-Za-z0-9-]{8,128}$/.test(options.nonce), "Invalid VM lease nonce.");
   const meta = {
+    nonce: options.nonce,
     requestId: options.requestId ?? "",
     agentId: options.agentId ?? "",
     environmentName: options.environmentName ?? "",
@@ -371,7 +376,7 @@ export function buildVmLeasePrompt(options: {
     `mv ${VM_LEASE_EXPIRES_PATH}.tmp ${VM_LEASE_EXPIRES_PATH}`,
     "HOST_NAME=$(uname -n 2>/dev/null || hostname || echo vm)",
     "CUR_USER=$(id -un 2>/dev/null || echo ubuntu)",
-    `READY_JSON=$(printf '{"version":1,"agentId":%s,"requestId":%s,"environmentName":%s,"target":%s,"host":"%s","hostname":"%s","user":"%s","startedAtEpoch":%s,"expiresAtEpoch":%s,"ttlSeconds":${options.ttlSeconds}}' ${shellQuote(JSON.stringify(meta.agentId))} ${shellQuote(JSON.stringify(meta.requestId))} ${shellQuote(JSON.stringify(meta.environmentName))} ${shellQuote(JSON.stringify(meta.target))} "$TS_IP" "$HOST_NAME" "$CUR_USER" "$NOW" "$EXP")`,
+    `READY_JSON=$(printf '{"version":1,"nonce":%s,"agentId":%s,"requestId":%s,"environmentName":%s,"target":%s,"host":"%s","hostname":"%s","user":"%s","startedAtEpoch":%s,"expiresAtEpoch":%s,"ttlSeconds":${options.ttlSeconds}}' ${shellQuote(JSON.stringify(meta.nonce))} ${shellQuote(JSON.stringify(meta.agentId))} ${shellQuote(JSON.stringify(meta.requestId))} ${shellQuote(JSON.stringify(meta.environmentName))} ${shellQuote(JSON.stringify(meta.target))} "$TS_IP" "$HOST_NAME" "$CUR_USER" "$NOW" "$EXP")`,
     `printf '%s\\n' "$READY_JSON" > ${VM_LEASE_JSON_PATH}.tmp`,
     `mv ${VM_LEASE_JSON_PATH}.tmp ${VM_LEASE_JSON_PATH}`,
     `cp -f ${VM_LEASE_JSON_PATH} ${VM_ARTIFACT_LEASE_PATH} 2>/dev/null || true`,
@@ -413,6 +418,7 @@ function extractReadyMarkerFromValue(value: unknown): VmLeaseMetadata | undefine
         if (parsed && typeof parsed === "object") {
           return {
             version: typeof parsed.version === "number" ? parsed.version : 1,
+            nonce: typeof parsed.nonce === "string" && parsed.nonce ? parsed.nonce : undefined,
             agentId: typeof parsed.agentId === "string" && parsed.agentId ? parsed.agentId : undefined,
             requestId: typeof parsed.requestId === "string" && parsed.requestId ? parsed.requestId : undefined,
             environmentName: typeof parsed.environmentName === "string" && parsed.environmentName ? parsed.environmentName : undefined,
@@ -500,6 +506,7 @@ function probePeerOverSsh(host: string, sshUser: string, connectTimeoutSeconds: 
       if (parsed && typeof parsed === "object" && Object.keys(parsed).length > 0) {
         lease = {
           version: typeof parsed.version === "number" ? parsed.version : 1,
+          nonce: typeof parsed.nonce === "string" && parsed.nonce ? parsed.nonce : undefined,
           agentId: typeof parsed.agentId === "string" && parsed.agentId ? parsed.agentId : undefined,
           runId: typeof parsed.runId === "string" && parsed.runId ? parsed.runId : undefined,
           requestId: typeof parsed.requestId === "string" && parsed.requestId ? parsed.requestId : undefined,
@@ -532,16 +539,21 @@ function stampVmLeaseOverSsh(options: {
   readonly connectTimeoutSeconds: number;
   readonly ttlSeconds: number;
   readonly agentId: string;
+  readonly expectedNonce?: string | undefined;
   readonly runId?: string | undefined;
   readonly requestId?: string | undefined;
   readonly environmentName?: string | undefined;
   readonly target?: string | undefined;
 }) {
   return Effect.gen(function* () {
+    if (options.expectedNonce !== undefined) {
+      yield* operations.validate(() => assertInput(/^[A-Za-z0-9-]{8,128}$/.test(options.expectedNonce!), "Invalid expectedNonce."));
+    }
     const transport = yield* VmTransport;
     const localHasRsync = yield* transport.hasLocalBinary("rsync");
     const payloadBase = {
       version: 1,
+      ...(options.expectedNonce ? { nonce: options.expectedNonce } : {}),
       agentId: options.agentId,
       ...(options.runId ? { runId: options.runId } : {}),
       ...(options.requestId ? { requestId: options.requestId } : {}),
@@ -554,6 +566,9 @@ function stampVmLeaseOverSsh(options: {
     const payloadB64 = Buffer.from(JSON.stringify(payloadBase), "utf8").toString("base64");
     const script = [
       "set -eu",
+      ...(options.expectedNonce
+        ? [`[ -f ${VM_LEASE_JSON_PATH} ] && grep -Fq '"nonce":"${options.expectedNonce}"' ${VM_LEASE_JSON_PATH} || exit 3`]
+        : []),
       "mkdir -p /opt/cursor/artifacts",
       "NOW=$(date +%s)",
       `EXP=$((NOW + ${options.ttlSeconds}))`,
@@ -561,7 +576,7 @@ function stampVmLeaseOverSsh(options: {
       `mv ${VM_LEASE_EXPIRES_PATH}.tmp ${VM_LEASE_EXPIRES_PATH}`,
       "HOST_NAME=$(uname -n 2>/dev/null || hostname || echo vm)",
       "HAS_RSYNC=0; command -v rsync >/dev/null 2>&1 && HAS_RSYNC=1",
-      `BASE=$(printf '%s' '${payloadB64}' | base64 -d)`,
+      `BASE=$(printf %s ${payloadB64} | base64 -d)`,
       "CLEAN_HOST=$(printf '%s' \"$HOST_NAME\" | tr -cd 'A-Za-z0-9._-')",
       "STAMP=\"${BASE%\\}},\\\"hostname\\\":\\\"$CLEAN_HOST\\\",\\\"startedAtEpoch\\\":$NOW,\\\"expiresAtEpoch\\\":$EXP}\"",
       `printf '%s\\n' "$STAMP" > ${VM_LEASE_JSON_PATH}.tmp`,
@@ -773,7 +788,11 @@ export function listVms(options: VmListOptions = {}) {
           transport: "ssh",
           syncDriver,
           expiresAtEpoch: leased && probe.expiresAtEpoch !== undefined ? probe.expiresAtEpoch : 0,
-          leaseRunId: probe.lease?.runId,
+          ...(probe.lease?.runId !== undefined
+            ? { leaseRunId: probe.lease.runId }
+            : !leased
+              ? { leaseRunId: undefined }
+              : {}),
         }));
       }
       return {
@@ -792,7 +811,7 @@ export function listVms(options: VmListOptions = {}) {
         } : {}),
         remainingSeconds,
         ...(agentId ? { agentId } : {}),
-        ...(probe.lease?.runId ?? cached?.runId ? { runId: probe.lease?.runId ?? cached?.runId } : {}),
+        ...(probe.lease?.runId ?? cached?.vm?.leaseRunId ? { runId: probe.lease?.runId ?? cached?.vm?.leaseRunId } : {}),
         ...(probe.lease?.requestId ?? cached?.requestId ? { requestId: probe.lease?.requestId ?? cached?.requestId } : {}),
         ...(probe.lease?.environmentName ?? cached?.environmentName ? { environmentName: probe.lease?.environmentName ?? cached?.environmentName } : {}),
         ...(probe.lease?.target ?? cached?.target ? { target: probe.lease?.target ?? cached?.target } : {}),
@@ -891,7 +910,7 @@ function resolveTargetVm(selector: {
           const rem = probe.expiresAtEpoch !== undefined ? Math.max(0, probe.expiresAtEpoch - probe.nowEpoch) : 0;
           return {
             agentId: selector.agentId,
-            runId: probe.lease?.runId ?? cached.runId,
+            runId: probe.lease?.runId ?? cached.vm?.leaseRunId,
             requestId: probe.lease?.requestId ?? cached.requestId,
             environmentName: cached.environmentName,
             target: cached.target,
@@ -908,7 +927,7 @@ function resolveTargetVm(selector: {
       }
       return {
         agentId: selector.agentId,
-        runId: cached?.runId,
+        runId: cached?.vm?.leaseRunId,
         requestId: cached?.requestId,
         environmentName: cached?.environmentName,
         target: cached?.target,
@@ -945,7 +964,7 @@ function resolveTargetVm(selector: {
       if (byAgentLive) {
         return {
           agentId: localReceipt.agentId,
-          runId: byAgentLive.runId ?? localReceipt.runId,
+          runId: byAgentLive.runId ?? localReceipt.vm?.leaseRunId,
           requestId: localReceipt.requestId,
           environmentName: localReceipt.environmentName,
           target: localReceipt.target,
@@ -969,7 +988,7 @@ function resolveTargetVm(selector: {
           const rem = probe.expiresAtEpoch !== undefined ? Math.max(0, probe.expiresAtEpoch - probe.nowEpoch) : 0;
           return {
             agentId: localReceipt.agentId,
-            runId: probe.lease?.runId ?? localReceipt.runId,
+            runId: probe.lease?.runId ?? localReceipt.vm?.leaseRunId,
             requestId: localReceipt.requestId,
             environmentName: localReceipt.environmentName,
             target: localReceipt.target,
@@ -986,7 +1005,7 @@ function resolveTargetVm(selector: {
       }
       return {
         agentId: localReceipt.agentId,
-        runId: localReceipt.runId,
+        runId: localReceipt.vm?.leaseRunId,
         requestId: localReceipt.requestId,
         environmentName: localReceipt.environmentName,
         target: localReceipt.target,
@@ -1047,6 +1066,7 @@ function resolveTargetVm(selector: {
 function waitForVmReady(options: {
   readonly agentId: string;
   readonly runId: string;
+  readonly expectedNonce: string;
   readonly requestId?: string | undefined;
   readonly sshUser: string;
   readonly tailscaleTag?: string | undefined;
@@ -1067,12 +1087,22 @@ function waitForVmReady(options: {
       Stream.runForEach((event) => Effect.gen(function* () {
         const marker = extractReadyMarkerFromValue(event.data);
         if (marker) {
+          if (marker.nonce !== options.expectedNonce) return;
           if (marker.agentId && marker.agentId !== options.agentId) return;
           if (marker.requestId && options.requestId && marker.requestId !== options.requestId) return;
           const peers = yield* transport.tailscalePeers();
-          const verifiedHost = marker.host && isVerifiedTailscalePeerHost(peers, marker.host, options.tailscaleTag)
-            ? marker.host
-            : undefined;
+          let verifiedHost: string | undefined;
+          if (marker.host && isVerifiedTailscalePeerHost(peers, marker.host, options.tailscaleTag)) {
+            const probe = yield* probePeerOverSsh(marker.host, options.sshUser, options.connectTimeoutSeconds);
+            if (
+              probe.reachable
+              && probe.expiresAtEpoch !== undefined
+              && probe.expiresAtEpoch > probe.nowEpoch
+              && probe.lease?.nonce === options.expectedNonce
+            ) {
+              verifiedHost = marker.host;
+            }
+          }
           yield* Deferred.succeed(found, { readyMeta: marker, host: verifiedHost });
           return;
         }
@@ -1112,11 +1142,12 @@ function waitForVmReady(options: {
         for (const peer of candidates) {
           const probe = yield* probePeerOverSsh(peer.ip, options.sshUser, options.connectTimeoutSeconds);
           if (!probe.reachable || probe.expiresAtEpoch === undefined || probe.expiresAtEpoch <= probe.nowEpoch) continue;
-          const matchesAgent = probe.lease?.agentId === options.agentId;
-          const matchesReq = Boolean(options.requestId && probe.lease?.requestId === options.requestId);
+          if (probe.lease?.nonce !== options.expectedNonce) continue;
+          const matchesAgent = !probe.lease?.agentId || probe.lease.agentId === options.agentId;
+          const matchesReq = !options.requestId || !probe.lease?.requestId || probe.lease.requestId === options.requestId;
           const freshForThisRun = probe.lease?.runId === options.runId
             || (probe.lease?.startedAtEpoch !== undefined && probe.lease.startedAtEpoch >= options.minStartedAtEpoch);
-          if ((matchesAgent || matchesReq) && freshForThisRun) {
+          if (matchesAgent && matchesReq && freshForThisRun) {
             yield* Deferred.succeed(found, { readyMeta: probe.lease, host: peer.ip });
             return;
           }
@@ -1191,6 +1222,7 @@ export function previewVmUp(options: VmUpLaunchOptions, config: UserConfig) {
   const targetSummary = options.env ?? options.pr ?? options.repo ?? (options.repos ? "multiple-repositories" : "scratch");
   const prompt = buildVmLeasePrompt({
     ttlSeconds,
+    nonce: "00000000-0000-0000-0000-000000000000",
     requestId: options.requestId,
     environmentName: options.env,
     target: targetSummary,
@@ -1263,9 +1295,11 @@ export function vmUp(options: VmUpLaunchOptions) {
       const prePeers = yield* transport.tailscalePeers();
       const preExistingHosts = new Set(prePeers.filter((p) => p.online).map((p) => p.ip));
       const minStartedAtEpoch = Math.floor(Date.now() / 1000) - 5;
+      const leaseNonce = randomUUID();
       const targetSummary = options.env ?? options.pr ?? options.repo ?? (options.repos ? "multiple-repositories" : "scratch");
       const prompt = buildVmLeasePrompt({
         ttlSeconds,
+        nonce: leaseNonce,
         requestId: options.requestId,
         environmentName: options.env,
         target: targetSummary,
@@ -1357,6 +1391,7 @@ export function vmUp(options: VmUpLaunchOptions) {
       const ready = yield* waitForVmReady({
         agentId,
         runId,
+        expectedNonce: leaseNonce,
         requestId: receipt.requestId,
         sshUser,
         tailscaleTag,
@@ -1377,6 +1412,7 @@ export function vmUp(options: VmUpLaunchOptions) {
           connectTimeoutSeconds,
           ttlSeconds,
           agentId,
+          expectedNonce: leaseNonce,
           runId,
           requestId: receipt.requestId,
           environmentName: options.env ?? receipt.environmentName,
@@ -1520,8 +1556,10 @@ export function vmUp(options: VmUpLaunchOptions) {
     const prePeers = yield* transport.tailscalePeers();
     const preExistingHosts = new Set(prePeers.filter((p) => p.online && p.ip !== target.host).map((p) => p.ip));
     const minStartedAtEpoch = Math.floor(Date.now() / 1000) - 5;
+    const wakeNonce = randomUUID();
     const wakePrompt = buildVmLeasePrompt({
       ttlSeconds,
+      nonce: wakeNonce,
       requestId: target.requestId,
       agentId: target.agentId,
       environmentName: agent.env?.name ?? target.environmentName,
@@ -1546,6 +1584,7 @@ export function vmUp(options: VmUpLaunchOptions) {
     const ready = yield* waitForVmReady({
       agentId: target.agentId,
       runId,
+      expectedNonce: wakeNonce,
       requestId: target.requestId ?? followed.receipt.requestId,
       sshUser,
       tailscaleTag,
@@ -1555,9 +1594,9 @@ export function vmUp(options: VmUpLaunchOptions) {
       minStartedAtEpoch,
     });
     const latestPeers = yield* transport.tailscalePeers();
-    const verifiedWakeHost = [ready.host, target.host].find(
-      (h): h is string => Boolean(h && isVerifiedTailscalePeerHost(latestPeers, h, tailscaleTag)),
-    );
+    const verifiedWakeHost = ready.host && isVerifiedTailscalePeerHost(latestPeers, ready.host, tailscaleTag)
+      ? ready.host
+      : undefined;
     if (verifiedWakeHost) {
       const stamped = yield* stampVmLeaseOverSsh({
         host: verifiedWakeHost,
@@ -1565,6 +1604,7 @@ export function vmUp(options: VmUpLaunchOptions) {
         connectTimeoutSeconds,
         ttlSeconds,
         agentId: target.agentId,
+        expectedNonce: wakeNonce,
         runId,
         requestId: target.requestId ?? followed.receipt.requestId,
         environmentName: agent.env?.name ?? target.environmentName,
@@ -2028,25 +2068,24 @@ export function vmDown(options: VmDownOptions) {
 
     let terminalStatus: string | undefined;
     let usageSummary: unknown;
-    let observedRunId = target.runId;
+    const leaseRunId = target.runId;
     const downloadedArtifacts: Array<{ artifactPath: string } & DownloadReceipt> = [];
 
     if (target.agentId && hasApiKey) {
-      const agent = yield* operations.getAgent(target.agentId);
-      observedRunId = observedRunId ?? agent.latestRunId;
-      if (observedRunId) {
-        const initialRun = yield* operations.getRun(target.agentId, observedRunId);
+      yield* operations.getAgent(target.agentId);
+      if (leaseRunId) {
+        const initialRun = yield* operations.getRun(target.agentId, leaseRunId);
         if (operations.terminalRunStatuses.has(initialRun.status)) {
           terminalStatus = initialRun.status;
           releaseMethod = releaseMethod ?? "already-idle";
         } else {
           if (releaseMethod !== "ssh-lease-file") {
-            yield* operations.cancelRun(target.agentId, observedRunId);
+            yield* operations.cancelRun(target.agentId, leaseRunId);
             releaseMethod = "api-cancel";
           }
           const deadline = (yield* Clock.currentTimeMillis) + waitTimeoutSeconds * 1000;
           while ((yield* Clock.currentTimeMillis) < deadline) {
-            const run = yield* operations.getRun(target.agentId, observedRunId);
+            const run = yield* operations.getRun(target.agentId, leaseRunId);
             if (operations.terminalRunStatuses.has(run.status)) {
               terminalStatus = run.status;
               break;
@@ -2054,11 +2093,11 @@ export function vmDown(options: VmDownOptions) {
             yield* Effect.sleep(2_000);
           }
           if (!terminalStatus) {
-            yield* Effect.ignore(operations.cancelRun(target.agentId, observedRunId));
+            yield* Effect.ignore(operations.cancelRun(target.agentId, leaseRunId));
             releaseMethod = "api-cancel";
             const cancelDeadline = (yield* Clock.currentTimeMillis) + 12_000;
             while ((yield* Clock.currentTimeMillis) < cancelDeadline) {
-              const run = yield* operations.getRun(target.agentId, observedRunId);
+              const run = yield* operations.getRun(target.agentId, leaseRunId);
               if (operations.terminalRunStatuses.has(run.status)) {
                 terminalStatus = run.status;
                 break;
@@ -2070,13 +2109,13 @@ export function vmDown(options: VmDownOptions) {
             return yield* Effect.fail(new Fault({
               code: "WAIT_TIMEOUT",
               message: "Requested VM release/cancellation, but the cloud run did not reach a terminal status before deadline.",
-              details: { agentId: target.agentId, runId: observedRunId, releaseMethod },
+              details: { agentId: target.agentId, runId: leaseRunId, releaseMethod },
             }));
           }
         }
         const summaryRes = artifactsRoot !== undefined
-          ? { _tag: "Success" as const, success: yield* operations.agentResult(target.agentId, observedRunId) }
-          : yield* Effect.result(operations.agentResult(target.agentId, observedRunId));
+          ? { _tag: "Success" as const, success: yield* operations.agentResult(target.agentId, leaseRunId) }
+          : yield* Effect.result(operations.agentResult(target.agentId, leaseRunId));
         if (summaryRes._tag === "Success") {
           usageSummary = summaryRes.success.usage;
           terminalStatus = terminalStatus ?? summaryRes.success.run.status;
@@ -2094,7 +2133,22 @@ export function vmDown(options: VmDownOptions) {
           }
         }
       } else {
-        releaseMethod = releaseMethod ?? "already-idle";
+        if (artifactsRoot !== undefined) {
+          const listed = yield* operations.listArtifacts(target.agentId);
+          for (const item of listed.items) {
+            const outputPath = yield* operations.validate(() => resolveSafeArtifactOutput(artifactsRoot, item.path));
+            const dl = yield* downloadArtifact(target.agentId, item.path, outputPath, options.artifactOptions ?? {});
+            downloadedArtifacts.push({
+              artifactPath: dl.artifactPath,
+              output: dl.output,
+              bytes: dl.bytes,
+              sha256: dl.sha256,
+            });
+          }
+        }
+        if (!target.leased) {
+          releaseMethod = releaseMethod ?? "already-idle";
+        }
       }
     }
 
@@ -2118,7 +2172,7 @@ export function vmDown(options: VmDownOptions) {
       released: true,
       releaseMethod,
       ...(target.agentId ? { agentId: target.agentId } : {}),
-      ...(observedRunId ? { runId: observedRunId } : {}),
+      ...(leaseRunId ? { runId: leaseRunId } : {}),
       ...(target.requestId ? { requestId: target.requestId } : {}),
       ...(target.host ? { host: target.host } : {}),
       ...(terminalStatus ? { terminalStatus } : {}),
