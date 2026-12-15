@@ -291,9 +291,12 @@ const statsCommand = Command.make("stats", {
   Command.withDescription("Summarize local receipt token/cost telemetry and optional remote account usage."),
 );
 
-const vmLabelFlag = Flag.string("label").pipe(Flag.atLeast(0), Flag.withDescription("VM label k=v (repeatable or comma-separated)."));
+const vmLabelFlag = Flag.string("label").pipe(
+  Flag.atLeast(0),
+  Flag.withDescription("Persistent VM metadata label key=value (repeatable or comma-separated)."),
+);
 const vmSelectorFlags = {
-  name: optionalString("name").pipe(Flag.withDescription("Persistent VM name.")),
+  name: optionalString("name").pipe(Flag.withDescription("Persistent VM name stored in ~/.cursor-use-vm.json across thaws and IP changes.")),
   agentId: optionalString("agent-id").pipe(Flag.withDescription("Target Cloud Agent ID (bc-...). Omit to auto-select the sole online tagged VM.")),
   requestId: optionalString("request-id").pipe(Flag.withDescription("Resolve target VM by request receipt ID across local state or live Tailnet tags.")),
   sshUser: optionalString("ssh-user").pipe(Flag.withDescription("SSH POSIX user (defaults to config vm.sshUser or ubuntu).")),
@@ -354,9 +357,11 @@ const vmCommand = Command.make("vm").pipe(
       tailscaleTag: vmSelectorFlags.tailscaleTag,
       sshUser: vmSelectorFlags.sshUser,
       all: Flag.boolean("all").pipe(Flag.withDescription("Include offline tagged peers as well as online VMs.")),
-      name: vmSelectorFlags.name, label: vmLabelFlag,
+      name: vmSelectorFlags.name,
+      label: vmLabelFlag,
     }, (args) => respond(vmOps.listVms({
-      name: optional(args.name), labels: args.label,
+      name: optional(args.name),
+      labels: args.label,
       tailscaleTag: optional(args.tailscaleTag),
       sshUser: optional(args.sshUser),
       all: args.all,
@@ -442,6 +447,55 @@ const vmCommand = Command.make("vm").pipe(
       tailscaleTag: optional(args.tailscaleTag),
       waitTimeoutSeconds: optional(args.waitTimeout),
     }))).pipe(Command.withDescription("Release the VM lease cleanly, record run usage telemetry, optionally pull S3 artifacts, and archive.")),
+    Command.make("pin", {
+      ...vmSelectorFlags,
+      host: optionalString("host").pipe(Flag.withDescription("Target Tailscale IP, MagicDNS name, or peer hostname.")),
+      ttl: Flag.integer("ttl").pipe(Flag.optional, Flag.withDescription("Pinned lease TTL in seconds (60-86400; default 3600).")),
+      maxHours: Flag.integer("max-hours").pipe(Flag.optional, Flag.withDescription("Maximum autonomous keep-alive window in hours (1-720; default 72).")),
+      rolloverAfter: Flag.integer("rollover-after").pipe(Flag.optional, Flag.withDescription("Seamless run epoch rollover threshold in seconds (60-85800; default 84600 = 23.5h).")),
+      connectTimeout: Flag.integer("connect-timeout").pipe(Flag.optional, Flag.withDescription("SSH connect timeout in seconds (1-30; default 8).")),
+    }, (args) => respond(vmOps.vmPin({
+      name: optional(args.name),
+      agentId: optional(args.agentId),
+      requestId: optional(args.requestId),
+      host: optional(args.host),
+      ttlSeconds: optional(args.ttl),
+      maxHours: optional(args.maxHours),
+      rolloverAfterSeconds: optional(args.rolloverAfter),
+      tailscaleTag: optional(args.tailscaleTag),
+      sshUser: optional(args.sshUser),
+      connectTimeoutSeconds: optional(args.connectTimeout),
+    }))).pipe(Command.withDescription("Pin a Cloud VM for autonomous multi-day keep-alive, hot-extension, and 23.5h epoch rollover.")),
+    Command.make("unpin", {
+      name: vmSelectorFlags.name,
+      agentId: vmSelectorFlags.agentId,
+      requestId: vmSelectorFlags.requestId,
+      all: Flag.boolean("all").pipe(Flag.withDescription("Unpin all currently active pinned Cloud VMs.")),
+    }, (args) => respond(vmOps.vmUnpin({
+      name: optional(args.name),
+      agentId: optional(args.agentId),
+      requestId: optional(args.requestId),
+      all: args.all,
+    }))).pipe(Command.withDescription("Remove autonomous keeper pin(s) locally without requiring Tailscale or API access.")),
+    Command.make("reconcile", {
+      name: vmSelectorFlags.name,
+      agentId: vmSelectorFlags.agentId,
+      rolloverAfter: Flag.integer("rollover-after").pipe(Flag.optional, Flag.withDescription("Override run age threshold in seconds for seamless 23.5h epoch rollover (60-85800).")),
+      extendBelow: Flag.integer("extend-below").pipe(Flag.optional, Flag.withDescription("Override remaining TTL threshold in seconds for 0-token SSH hot-extension (60-86400).")),
+      tailscaleTag: vmSelectorFlags.tailscaleTag,
+      sshUser: vmSelectorFlags.sshUser,
+      connectTimeout: Flag.integer("connect-timeout").pipe(Flag.optional, Flag.withDescription("SSH connect timeout in seconds (1-30; default 8).")),
+      dryRun: Flag.boolean("dry-run").pipe(Flag.withDescription("Inspect and classify pinned VMs without modifying leases or sending cloud requests.")),
+    }, (args) => respond(vmOps.vmReconcile({
+      name: optional(args.name),
+      agentId: optional(args.agentId),
+      rolloverAfterSeconds: optional(args.rolloverAfter),
+      extendBelowSeconds: optional(args.extendBelow),
+      tailscaleTag: optional(args.tailscaleTag),
+      sshUser: optional(args.sshUser),
+      connectTimeoutSeconds: optional(args.connectTimeout),
+      dryRun: args.dryRun,
+    }))).pipe(Command.withDescription("Idempotent keeper tick: 0-pin short-circuit, 0-token SSH hot-extend, 23.5h epoch rollover, and thaw recovery.")),
   ]),
 );
 
