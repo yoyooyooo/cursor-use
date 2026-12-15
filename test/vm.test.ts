@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Layer, Stream } from "effect";
@@ -10,6 +10,7 @@ import { makeReceiptStore, ReceiptStore } from "../src/receipts.ts";
 import {
   listVms,
   normalizeLocalSyncOperand,
+  resolveSafeSshMuxArgs,
   VM_LEASE_EXPIRES_PATH,
   VM_LEASE_JSON_PATH,
   vmDown,
@@ -572,4 +573,36 @@ test("SSE CURSOR_USE_VM_READY untrusted host outside Tailscale peers is never SS
   const limited = await h.run(listReceipts({ limit: 1, state: "submitted", operation: "launch" }));
   expect(limited).toHaveLength(1);
   expect(limited[0]?.requestId).toBe("r-filter-2");
+});
+
+test("resolveSafeSshMuxArgs enables mux for short 0700 token-safe path and disables for >45-byte, space, %, or long-symlink paths", () => {
+  const prev = process.env.CURSOR_USE_STATE_DIR;
+  const shortDir = mkdtempSync(join("/tmp", "cu-mux-"));
+  const longTarget = mkdtempSync(join("/tmp", "cursor-use-very-long-mux-real-target-dir-"));
+  const shortSymlink = `${shortDir}-lnk`;
+  try {
+    process.env.CURSOR_USE_STATE_DIR = shortDir;
+    const okArgs = resolveSafeSshMuxArgs();
+    expect(okArgs).toContain("ControlMaster=auto");
+    expect(okArgs.some((a) => a.startsWith("ControlPath=") && a.endsWith("/%C"))).toBe(true);
+
+    process.env.CURSOR_USE_STATE_DIR = "/tmp/cu mux space";
+    expect(resolveSafeSshMuxArgs()).toEqual([]);
+
+    process.env.CURSOR_USE_STATE_DIR = "/tmp/cu-%t-token";
+    expect(resolveSafeSshMuxArgs()).toEqual([]);
+
+    process.env.CURSOR_USE_STATE_DIR = longTarget;
+    expect(resolveSafeSshMuxArgs()).toEqual([]);
+
+    symlinkSync(longTarget, shortSymlink);
+    process.env.CURSOR_USE_STATE_DIR = shortSymlink;
+    expect(resolveSafeSshMuxArgs()).toEqual([]);
+  } finally {
+    rmSync(shortSymlink, { recursive: true, force: true });
+    rmSync(shortDir, { recursive: true, force: true });
+    rmSync(longTarget, { recursive: true, force: true });
+    if (prev === undefined) delete process.env.CURSOR_USE_STATE_DIR;
+    else process.env.CURSOR_USE_STATE_DIR = prev;
+  }
 });
