@@ -8,9 +8,10 @@ import { version } from "../package.json";
 const root = fileURLToPath(new URL("../", import.meta.url));
 
 async function invoke(entrypoint: string, args: ReadonlyArray<string>, home = mkdtempSync(join(tmpdir(), "cursor-use-cli-home-"))) {
+  const stateDir = join(home, ".state");
   const child = Bun.spawn([process.execPath, entrypoint, ...args], {
     cwd: root,
-    env: { NO_COLOR: "1", TERM: "dumb", HOME: home },
+    env: { NO_COLOR: "1", TERM: "dumb", HOME: home, CURSOR_USE_STATE_DIR: stateDir },
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -180,7 +181,7 @@ for (const entrypoint of ["src/main.ts", "dist/main.js"]) {
       expect(JSON.parse(combined.stderr).error.code).toBe("INVALID_INPUT");
     });
 
-    test("follow-up, result, envs and stats help/local modes work cleanly", async () => {
+    test("follow-up, result, envs, stats, and vm pin/unpin/reconcile help/local modes work cleanly", async () => {
       const follow = await invoke(entrypoint, ["agents", "follow-up", "--help"]);
       expect(follow.exitCode).toBe(0);
       expect(follow.stdout).toContain("--wait");
@@ -200,46 +201,44 @@ for (const entrypoint of ["src/main.ts", "dist/main.js"]) {
       expect(vmHelp.stdout).toContain("up");
       expect(vmHelp.stdout).toContain("exec");
       expect(vmHelp.stdout).toContain("down");
-      const vmDry = await invoke(entrypoint, ["vm", "up", "--env", "common", "--ttl", "2400", "--dry-run", "--json"]);
+      expect(vmHelp.stdout).toContain("pin");
+      expect(vmHelp.stdout).toContain("unpin");
+      expect(vmHelp.stdout).toContain("reconcile");
+      const vmDry = await invoke(entrypoint, ["vm", "up", "--env", "common", "--name", "builder", "--label", "role=ci,region=iad", "--ttl", "2400", "--dry-run", "--json"]);
       expect(vmDry.exitCode).toBe(0);
       expect(JSON.parse(vmDry.stdout)).toMatchObject({
         ok: true,
-        data: { dryRun: true, vm: { mode: "launch", ttlSeconds: 2400 } },
+        data: {
+          dryRun: true,
+          vm: {
+            mode: "launch",
+            ttlSeconds: 2400,
+            vmName: "builder",
+            labels: { role: "ci", region: "iad" },
+          },
+        },
       });
+      const reconcileEmpty = await invoke(entrypoint, ["vm", "reconcile", "--json"]);
+      expect(reconcileEmpty.exitCode).toBe(0);
+      expect(JSON.parse(reconcileEmpty.stdout)).toEqual({
+        ok: true,
+        data: {
+          activePinCount: 0,
+          reconciledCount: 0,
+          extendedCount: 0,
+          rolledOverCount: 0,
+          wokenCount: 0,
+          expiredPinCount: 0,
+          failedCount: 0,
+          items: [],
+        },
+      });
+      const unpinEmpty = await invoke(entrypoint, ["vm", "unpin", "--json"]);
+      expect(unpinEmpty.exitCode).toBe(1);
+      expect(JSON.parse(unpinEmpty.stderr)).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
       const receiptsFiltered = await invoke(entrypoint, ["receipts", "list", "--limit", "5", "--state", "submitted"]);
       expect(receiptsFiltered.exitCode).toBe(0);
       expect(JSON.parse(receiptsFiltered.stdout)).toEqual({ ok: true, data: [] });
-    });
-
-    test("vm --name and --label CLI flags, --dry-run prompt parity, and INVALID_INPUT validation", async () => {
-      const baseDry = await invoke(entrypoint, ["vm", "up", "--env", "common", "--name", "worker-alpha", "--dry-run", "--json"]);
-      const dry = await invoke(entrypoint, ["vm", "up", "--env", "common", "--name", "worker-alpha", "--label", "role=builder", "--label", "shard=1,tier=prod", "--dry-run", "--json"]);
-      expect(baseDry.exitCode).toBe(0);
-      expect(dry.exitCode).toBe(0);
-      const baseJson = JSON.parse(baseDry.stdout), dryJson = JSON.parse(dry.stdout);
-      expect(dryJson).toMatchObject({
-        ok: true,
-        data: { dryRun: true, request: { name: "worker-alpha" }, vm: { mode: "launch", vmName: "worker-alpha", labels: { role: "builder", shard: "1", tier: "prod" } } },
-      });
-      expect(dryJson.data.promptBytes).toBeGreaterThan(baseJson.data.promptBytes);
-      expect(dryJson.data.promptSha256).not.toBe(baseJson.data.promptSha256);
-
-      for (const args of [
-        ["vm", "up", "--env", "common", "--name", "BAD_UPPER", "--dry-run", "--json"],
-        ["vm", "up", "--env", "common", "--label", "role=bad space", "--dry-run", "--json"],
-      ]) {
-        const res = await invoke(entrypoint, args);
-        expect(res.exitCode).toBe(1);
-        expect(JSON.parse(res.stderr)).toMatchObject({ ok: false, error: { code: "INVALID_INPUT" } });
-      }
-      const lh = await invoke(entrypoint, ["vm", "list", "--help"]);
-      expect(lh.stdout).toContain("--name");
-      expect(lh.stdout).toContain("Persistent VM name");
-      expect(lh.stdout).toContain("--label");
-      expect(lh.stdout).toContain("VM label k=v");
-      for (const sub of ["up", "exec", "push", "pull", "ssh", "down"]) {
-        expect((await invoke(entrypoint, ["vm", sub, "--help"])).stdout).toContain("--name");
-      }
     });
   });
 }

@@ -49,7 +49,7 @@ export const capabilities = {
     "models",
     "repos",
     "run (one-shot launch + wait + pull-artifacts + archive-on-finish)",
-    "vm up/list/exec/push/pull/ssh/down (lease-locked warm Cloud VMs + Tailscale SSH / control-plane fallback)",
+    "vm up/list/exec/push/pull/ssh/down/pin/unpin/reconcile (persistent named warm Cloud VMs, 4-tier freeze confidence, 0-token Tailscale SSH keeper & 23.5h epoch rollover)",
     "agents list/show/result/launch/follow-up/steer/archive/unarchive/delete/stream/usage/reconcile",
     "runs list/show/wait/stream/cancel",
     "receipts list (--limit/--state/--operation)/show/bind-run",
@@ -75,6 +75,9 @@ export const capabilities = {
     "vm push",
     "vm pull",
     "vm down",
+    "vm pin",
+    "vm unpin (local)",
+    "vm reconcile",
     "agents launch",
     "agents follow-up",
     "agents steer",
@@ -603,6 +606,9 @@ export function deleteAgent(agentId: string, confirmed: boolean) {
     if (response.id !== undefined && response.id !== agentId) {
       return yield* Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: "Delete response did not confirm the requested agent.", uncertain: true }));
     }
+    const store = yield* ReceiptStore;
+    yield* Effect.ignore(store.recordTelemetryByAgent(agentId, undefined, { terminalStatus: "DELETED" }));
+    yield* Effect.ignore(store.unpin({ agentId, reason: "deleted" }));
     return { id: agentId, deleted: true, response };
   });
 }

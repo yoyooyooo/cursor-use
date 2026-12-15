@@ -3,9 +3,10 @@ name: cursor-use
 description: >-
   Dispatch, follow, steer, archive, or operate lease-locked warm Cursor Cloud
   Agents and VMs with the cursor-use CLI. Triggers: cursor-use vm (up, list,
-  exec, push, pull, ssh, down), one-shot batch cloud run, Cloud Agent launch,
-  follow-up, in-flight steer, agent/run streaming, uncertain-submit reconcile,
-  environment rebuild, artifact download, or cost/usage stats.
+  exec, push, pull, ssh, down, pin, unpin, reconcile), one-shot batch cloud
+  run, Cloud Agent launch, follow-up, in-flight steer, agent/run streaming,
+  uncertain-submit reconcile, environment rebuild, artifact download, or
+  cost/usage stats.
 ---
 
 # cursor-use
@@ -15,7 +16,7 @@ Operate Cloud Agents through `cursor-use` only. Business commands return JSON (`
 ## Before a remote call
 
 1. Run `cursor-use capabilities --json`. Continue after reading `implemented`, `deferred`, and `outOfScope`.
-2. Run `cursor-use doctor --json` before any remote command. Continue only when identity checks out. If it fails, ask the user to set `CURSOR_API_KEY` in the process that runs the CLI. Keep the key in the environment. Receipts, `stats` (local), and `--dry-run` do not need a key.
+2. Run `cursor-use doctor --json` before any remote command. Continue only when identity checks out. If it fails, ask the user to set `CURSOR_API_KEY` in the process that runs the CLI. Keep the key in the environment. Receipts, `vm unpin`, `vm reconcile` (when 0 pins are active), `stats` (local), and `--dry-run` do not need a key.
 3. Call `models`, `repos`, and `envs show --name <env> --json` (or `envs list --json`) once if the task needs them. Call `repos` at most once per task.
 
 If the binary is missing, install from this repository's README.
@@ -51,25 +52,31 @@ cursor-use run \
 - Instruct the Cloud Agent to write downloadable artifacts under `/opt/cursor/artifacts/<filename>` inside the Cloud VM (exposed by the v1 API as `artifacts/<filename>`). Files written only inside the git checkout are not indexed by `artifacts list`.
 - Empty terminal replies (`emptyResult: true`) fail with `EMPTY_RESULT` and skip `--archive-on-finish` so forensics remain inspectable.
 
-## Warm Cloud VM mode (`cursor-use vm`)
+## Warm Cloud VM mode & Autonomous Keeper (`cursor-use vm`)
 
-Cursor Hosted Firecracker VMs freeze RAM + Disk strictly 15 minutes (`900s`) after a Run ends, and out-of-band SSH alone does not reset that timer. Use `cursor-use vm` when you want a lease-locked warm Cloud VM for multi-step compilation, testing, or file sync at **0 LLM tokens** over Tailscale SSH (with automatic control-plane/S3 fallback if Tailscale is absent):
+Cursor Hosted Firecracker VMs freeze RAM + Disk strictly 15 minutes (`900s`) after a Run ends, single Runs have a 24h (`86400s`) hard timeout, and out-of-band SSH alone does not reset the freeze timer. Use `cursor-use vm` for lease-locked warm Cloud VMs, persistent `--name` / `--label` identity, 4-tier freeze confidence, and autonomous multi-day keep-alive at **0 LLM tokens** over Tailscale SSH (with low-latency US East `svc:magpie-us` Tailscale Service routing or control-plane/S3 fallback if Tailscale is absent):
 
 ```sh
-cursor-use vm up --env common --ttl 1800 --request-id <req-id> --json
-cursor-use vm list --json
-cursor-use vm push ./local-dir /tmp/remote-dir --json
-cursor-use vm exec --cwd /tmp/remote-dir -- bun test
-cursor-use vm pull /tmp/remote-dir/report.json ./report.json --json
-cursor-use vm up --ttl 3600 --json
-cursor-use vm ssh --print --json
-cursor-use vm down --pull-artifacts ./out --archive --json
+cursor-use vm up --env common --name builder --label role=ci,tier=us-east --ttl 3600 --request-id <req-id> --json
+cursor-use vm list --name builder --label role=ci --json
+cursor-use vm push --name builder ./local-dir /tmp/remote-dir --json
+cursor-use vm exec --name builder --cwd /tmp/remote-dir -- bun test
+cursor-use vm pull --name builder /tmp/remote-dir/report.json ./report.json --json
+cursor-use vm pin --name builder --ttl 3600 --max-hours 72 --rollover-after 84600 --json
+cursor-use vm reconcile --json
+cursor-use vm unpin --name builder --json
+cursor-use vm ssh --name builder --print --json
+cursor-use vm down --name builder --pull-artifacts ./out --archive --json
 ```
 
-- Configure `"vm": { "tailscaleTag": "tag:cursor-cloud", "defaultTtlSeconds": 1800, "sshUser": "ubuntu" }` in `~/.cursor-use/config.json` to enable stateless cross-machine discovery: when exactly 1 tagged VM is online, `vm exec`, `vm push`, `vm pull`, `vm ssh`, `vm up` (hot-extend), and `vm down` auto-select it without `--agent-id` or `--request-id` (and fail closed with `AMBIGUOUS_VM` when `>= 2` VMs are online).
-- `vm up` defaults to `@flash` when `modelRoles.flash` is configured, extends `/tmp/cursor-use-lease.expires` over SSH in ~0.2s at 0 tokens when already leased, and automatically unarchives + sends 1 `follow-up` to thaw/re-lock an idle or frozen VM.
-- `vm exec` runs a companion sliding-lease fiber renewing `.expires` (`max(current, now + 600)`) every 120s while your command runs, preventing mid-build freezes without leaking 24h zombie VMs.
-- `vm down` removes `/tmp/cursor-use-lease.expires` over SSH so the hold Run finishes cleanly within 5s, records token/cost telemetry, optionally pulls `/opt/cursor/artifacts/*`, and archives when `--archive` is passed.
+- **Persistent Identity (`~/.cursor-use-vm.json`)**: `--name` (`[a-z0-9._-]`, 1-63 chars) and `--label key=val` persist inside `$HOME/.cursor-use-vm.json` (`0600`, symlink-guarded atomic writes) alongside `/tmp/cursor-use-lease.json`, surviving `/tmp` wipes, Firecracker thaws, and Tailscale IP changes. Duplicate live names fail closed with `DUPLICATE_VM_NAME` / `AMBIGUOUS_VM_NAME`.
+- **Zero-Extra-Turn 24h Hold (`WAITING_FOR_BACKGROUND_WORK`)**: `vm up` runs `@flash` (when `modelRoles.flash` is configured) with a foreground-once hold loop; when Cursor's terminal tool auto-backgrounds after 10m (`TIMEOUT_BEHAVIOR_BACKGROUND`), the agent replies once and holds in `WAITING_FOR_BACKGROUND_WORK` up to 24h with zero extra LLM turns.
+- **4-Tier Freeze Confidence (`vm list`)**: Every discovered VM reports `runAgeSeconds`, `pinned`, `estimatedFreezeAt`, `estimatedFreezeInSeconds`, and deterministic `freezeStage` / `freezeConfidence`: `LOCKED` (`low`, >10m effective lock left), `LEASE_EXPIRING` (`medium`, <=10m left on TTL or 24h hard cap), `HOT_IDLE` (`high`, >5m left in 15m post-run hot-idle window), and `FREEZE_IMMINENT` (`critical`, <=5m before freeze or offline).
+- **Autonomous Keeper (`vm pin / unpin / reconcile`)**:
+  - `vm pin` records an active `vm_pins` entry in SQLite (`--ttl 3600`, `--max-hours 72`, `--rollover-after 84600`) and immediately 0-token hot-extends over SSH if the VM is `LEASE_EXPIRING` (`<600s` left).
+  - `vm reconcile` short-circuits immediately with **0 network / 0 Tailscale / 0 Cursor API calls** when `activePinCount === 0`, making cron/Dagu ticks (`cursor-vm-keeper`) completely free when idle.
+  - For active pins, `vm reconcile` automatically expires pins past `--max-hours` (`expired-max-hours`), performs 0-token SSH hot-extensions (`extended`), re-locks `HOT_IDLE` or wakes offline/frozen VMs (`woken`), and executes **23.5h Seamless Epoch Rollover** (`rolled-over` when `runAgeSeconds >= rolloverAfter`: removes `.expires` + stamps `idleSinceEpoch` over SSH, waits for the old `@flash` run to exit inside the 15m hot window, dispatches 1 fresh `@flash` `follow-up`, and stamps a fresh `startedAtEpoch` without losing the live VM or IP).
+  - `vm down --archive` and `agents delete --confirm` automatically unpin the VM so the keeper never re-wakes an intentionally archived or deleted VM. For US East Cloud VMs (`iad`), route inside-VM gateway/MCP traffic over `svc:magpie-us` on the Tailnet (`tag:cursor-cloud`) for sub-25ms regional round-trips.
 
 ## Granular launch & modelRoles
 
