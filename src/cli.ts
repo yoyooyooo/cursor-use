@@ -291,7 +291,9 @@ const statsCommand = Command.make("stats", {
   Command.withDescription("Summarize local receipt token/cost telemetry and optional remote account usage."),
 );
 
+const vmLabelFlag = Flag.string("label").pipe(Flag.atLeast(0), Flag.withDescription("VM label k=v (repeatable or comma-separated)."));
 const vmSelectorFlags = {
+  name: optionalString("name").pipe(Flag.withDescription("Persistent VM name.")),
   agentId: optionalString("agent-id").pipe(Flag.withDescription("Target Cloud Agent ID (bc-...). Omit to auto-select the sole online tagged VM.")),
   requestId: optionalString("request-id").pipe(Flag.withDescription("Resolve target VM by request receipt ID across local state or live Tailnet tags.")),
   sshUser: optionalString("ssh-user").pipe(Flag.withDescription("SSH POSIX user (defaults to config vm.sshUser or ubuntu).")),
@@ -310,7 +312,7 @@ const vmCommand = Command.make("vm").pipe(
       repos: optionalString("repos-file"),
       model: optionalString("model"),
       modelParams: optionalString("model-params-file"),
-      name: optionalString("name"),
+      label: vmLabelFlag,
       autoPr: Flag.boolean("auto-pr"),
       pushToRef: Flag.boolean("push-to-ref"),
       skipReviewerRequest: Flag.boolean("skip-reviewer-request"),
@@ -335,6 +337,7 @@ const vmCommand = Command.make("vm").pipe(
         model: optional(args.model),
         modelParams,
         name: optional(args.name),
+        labels: args.label,
         autoPr: args.autoPr,
         pushToRef: args.pushToRef,
         skipReviewerRequest: args.skipReviewerRequest,
@@ -351,7 +354,9 @@ const vmCommand = Command.make("vm").pipe(
       tailscaleTag: vmSelectorFlags.tailscaleTag,
       sshUser: vmSelectorFlags.sshUser,
       all: Flag.boolean("all").pipe(Flag.withDescription("Include offline tagged peers as well as online VMs.")),
+      name: vmSelectorFlags.name, label: vmLabelFlag,
     }, (args) => respond(vmOps.listVms({
+      name: optional(args.name), labels: args.label,
       tailscaleTag: optional(args.tailscaleTag),
       sshUser: optional(args.sshUser),
       all: args.all,
@@ -366,6 +371,7 @@ const vmCommand = Command.make("vm").pipe(
       release: Flag.boolean("release").pipe(Flag.withDescription("Release the VM lease immediately after this command exits.")),
       argv: Argument.string("argv").pipe(Argument.variadic()),
     }, (args) => respond(vmOps.vmExec({
+      name: optional(args.name),
       agentId: optional(args.agentId),
       requestId: optional(args.requestId),
       command: optional(args.command),
@@ -387,6 +393,7 @@ const vmCommand = Command.make("vm").pipe(
       direction: "push",
       source: args.source,
       destination: args.destination,
+      name: optional(args.name),
       agentId: optional(args.agentId),
       requestId: optional(args.requestId),
       sshUser: optional(args.sshUser),
@@ -402,6 +409,7 @@ const vmCommand = Command.make("vm").pipe(
       direction: "pull",
       source: args.source,
       destination: args.destination,
+      name: optional(args.name),
       agentId: optional(args.agentId),
       requestId: optional(args.requestId),
       sshUser: optional(args.sshUser),
@@ -412,6 +420,7 @@ const vmCommand = Command.make("vm").pipe(
       ...vmSelectorFlags,
       print: Flag.boolean("print").pipe(Flag.withDescription("Return SSH connection metadata JSON without opening an interactive PTY.")),
     }, (args) => respond(vmOps.vmSsh({
+      name: optional(args.name),
       agentId: optional(args.agentId),
       requestId: optional(args.requestId),
       sshUser: optional(args.sshUser),
@@ -424,6 +433,7 @@ const vmCommand = Command.make("vm").pipe(
       archive: Flag.boolean("archive").pipe(Flag.withDescription("Soft-archive the Cloud Agent after the lease run finishes.")),
       waitTimeout: Flag.integer("wait-timeout").pipe(Flag.optional, Flag.withDescription("Seconds to wait for terminal run status (default 35).")),
     }, (args) => respond(vmOps.vmDown({
+      name: optional(args.name),
       agentId: optional(args.agentId),
       requestId: optional(args.requestId),
       pullArtifactsDir: optional(args.pullArtifacts),
