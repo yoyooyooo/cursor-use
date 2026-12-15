@@ -6,6 +6,16 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.5.1 - 2026-12-15
+
+- Add `cursor-use skill` (`--path`, `--install`, `--uninstall`, `--dest`, `--force`, `--json`) embedding `skills/cursor-use/SKILL.md` at compile time into both `dist/main.js` and standalone `bun build --compile` binaries, with marker-based protection (`SKILL_DEST_EXISTS` / `SKILL_NOT_MANAGED`) for unmanaged directories and external skill-manager symlinks.
+- Upgrade `skills/cursor-use/SKILL.md` to separate control-plane commands (`CURSOR_API_KEY` required) from zero-key stateless Tailnet data-plane hosts (`vm list/exec/push/pull/ssh`), document multi-VM concurrent cluster & inter-VM SSH/rsync mesh workflows, and remove private host/service identifiers from public docs.
+
+## 0.5.0 - 2026-12-15
+
+- Add persistent VM naming and metadata (`--name`, `--label key=val`) written atomically to `~/.cursor-use-vm.json` (`0600`) across all 10 `vm` subcommands (`DUPLICATE_VM_NAME` / `AMBIGUOUS_VM_NAME` fail-closed guards), plus zero-extra-turn 24h lease holding via `WAITING_FOR_BACKGROUND_WORK`.
+- Add deterministic 4-tier freeze confidence (`LOCKED`, `LEASE_EXPIRING`, `HOT_IDLE`, `FREEZE_IMMINENT`) in `vm list` and autonomous keeper commands (`vm pin`, `vm unpin`, `vm reconcile`) with 0-pin zero-network short-circuit and seamless 23.5h (`84600s`) Epoch Rollover.
+
 ## 0.4.0 - 2026-12-14
 
 - Add `cursor-use vm` command group (`up`, `list`, `exec`, `push`, `pull`, `ssh`, `down`) for lease-locked warm Cloud VMs:

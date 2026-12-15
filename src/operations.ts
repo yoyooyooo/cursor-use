@@ -45,6 +45,7 @@ export const repositories = () => request("GET", "/v1/repositories", S.Repositor
 export const capabilities = {
   provider: "Cursor Cloud Agents v1",
   implemented: [
+    "skill (print/path/install/uninstall bundled CLI agent skill)",
     "doctor",
     "models",
     "repos",
@@ -88,6 +89,7 @@ export const capabilities = {
     "envs rebuild",
     "receipts bind-run (local)",
     "artifacts download (local file)",
+    "skill --install/--uninstall (local skill directory)",
   ],
 };
 

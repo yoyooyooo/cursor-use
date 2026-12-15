@@ -239,6 +239,34 @@ for (const entrypoint of ["src/main.ts", "dist/main.js"]) {
       const receiptsFiltered = await invoke(entrypoint, ["receipts", "list", "--limit", "5", "--state", "submitted"]);
       expect(receiptsFiltered.exitCode).toBe(0);
       expect(JSON.parse(receiptsFiltered.stdout)).toEqual({ ok: true, data: [] });
+
+      const skillRaw = await invoke(entrypoint, ["skill"]);
+      expect(skillRaw.exitCode).toBe(0);
+      expect(skillRaw.stdout).toContain("name: cursor-use");
+      expect(skillRaw.stdout).toContain("Zero-Key Stateless Data-Plane");
+
+      const skillJson = await invoke(entrypoint, ["skill", "--json"]);
+      expect(skillJson.exitCode).toBe(0);
+      expect(JSON.parse(skillJson.stdout)).toMatchObject({
+        ok: true,
+        data: { name: "cursor-use", version },
+      });
+
+      const skillPath = await invoke(entrypoint, ["skill", "--path"]);
+      expect(skillPath.exitCode).toBe(0);
+      expect(skillPath.stdout.trim().endsWith("SKILL.md")).toBe(true);
+
+      const skillHome = mkdtempSync(join(tmpdir(), "cursor-use-cli-skill-"));
+      const installOut = await invoke(entrypoint, ["skill", "--install", "--json"], skillHome);
+      expect(installOut.exitCode).toBe(0);
+      expect(JSON.parse(installOut.stdout)).toMatchObject({
+        ok: true,
+        data: { action: "installed", name: "cursor-use", version },
+      });
+
+      const badFlags = await invoke(entrypoint, ["skill", "--path", "--install"]);
+      expect(badFlags.exitCode).toBe(1);
+      expect(JSON.parse(badFlags.stderr).error.code).toBe("INVALID_INPUT");
     });
   });
 }

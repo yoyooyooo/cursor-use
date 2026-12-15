@@ -1,10 +1,10 @@
 # CLI 契约
 
-适用于 cursor-use `0.4.x`。实现与参数由 [src/cli.ts](../../src/cli.ts) 和 `--help` 提供，业务行为由[产品范围](../product/scope.md)与[领域模型](../ssot/domain-model.md)约束。此处只描述已经实现的命令；早期真实验收见[0.2 证据](../evidence/2026-09-19-cloud-v02.md)。
+适用于 cursor-use `0.5.x`。实现与参数由 [src/cli.ts](../../src/cli.ts) 和 `--help` 提供，业务行为由[产品范围](../product/scope.md)与[领域模型](../ssot/domain-model.md)约束。此处只描述已经实现的命令；早期真实验收见[0.2 证据](../evidence/2026-09-19-cloud-v02.md)。
 
 ## 调用与输出
 
-构建后通过 `bun dist/main.js` 执行，本地 `bun link` 后可用 `cursor-use`。业务输出始终是 JSON，`--json` 是可选兼容标志。帮助与版本保持文本。
+构建后通过 `bun dist/main.js` 执行，本地 `bun link` 或 `bun build --compile` 后可用 `cursor-use`。业务输出始终是 JSON，`--json` 是可选兼容标志。帮助、版本以及未传 `--json` 的 `skill` / `skill --path` 保持纯文本。
 
 成功写 stdout，退出码 0。错误写 stderr，退出码 1。根据 `error.code` 判断恢复动作，不解析人类消息文本。成功 envelope 为 `{ok:true,data:...}`，错误为 `{ok:false,error:{code,message,status?,uncertain?,providerCode?,retryAfterSeconds?,providerRequestId?,nextStep?,details?}}`。`providerCode`、`retryAfterSeconds` 和 `providerRequestId` 是提供方机器错误码、建议等待秒数和 HTTP 追踪标识，不是本地 request ID。`nextStep` 是稳定的机器后续动作，例如忙碌续派的 `wait-then-new-request-id`。
 
@@ -14,16 +14,19 @@
 
 | 命令 | 主要参数 | 行为 |
 | --- | --- | --- |
+| skill | 可选 --path、--install、--uninstall、--dest、--force、--json | 输出或安装随当前 CLI 二进制内嵌的同版 `SKILL.md`（对非受管目录或外部软链默认保护不覆盖） |
 | capabilities | 无 | 离线报告本版本的实现与缺口 |
 | doctor | 无 | 只读核验 API Key 身份、运行时与能力 |
 | models / repos | 无 | 读取账号模型或可访问 GitHub 仓库 |
 | run | 目标、prompt、--request-id，可选 --pull-artifacts、--archive-on-finish | 一体式幂等发车/续等、非空结果门禁、拉取全部产物并可选完活软归档 |
-| vm up | 目标或 --agent-id/--request-id，可选 --ttl、--ssh-user、--tailscale-tag | 创建、唤醒或零 Token 热顺延租约锁定的云端 VM，自动探测 Tailscale SSH 与 rsync 可达性 |
-| vm list | 可选 --tailscale-tag、--ssh-user、--all | 基于 Tailscale Tag 与 SSH 探测跨机器发现在线云端 VM 与剩余租约秒数 |
-| vm exec | 可选 --agent-id/--request-id、--cwd、--release，`-- <cmd...>` 或 `--command` | 走 Tailscale SSH 零 Token 远程执行命令，附带 120s 滑动租约续期协程 |
-| vm push / vm pull | `<src> <dst>`，可选 --agent-id/--request-id、--delete | `vm push` 走 rsync/scp（需 SSH）；`vm pull` 走 rsync/scp，无 SSH 时支持拉取 `/opt/cursor/artifacts/*` S3 产物 |
-| vm ssh | 可选 --agent-id/--request-id、--print | 交互式接入 Tailscale SSH（带滑动续租）或输出连接元数据 JSON |
-| vm down | 可选 --agent-id/--request-id、--pull-artifacts、--archive | 删除租约锁令 Run 自然结束、回写算力遥测、可选拉取 S3 产物并归档 |
+| vm up | 目标或 --name/--agent-id/--request-id，可选 --label、--ttl、--ssh-user、--tailscale-tag | 创建、唤醒或零 Token 热顺延租约锁定的云端 VM，原子写入 `~/.cursor-use-vm.json` 持久化身份 |
+| vm list | 可选 --name、--label、--tailscale-tag、--ssh-user、--all | 基于 Tailscale Tag 与 SSH 探测零密钥跨机器发现在线云端 VM、逻辑名、标签与四档冻结置信度 |
+| vm exec | 可选 --name/--agent-id/--request-id、--cwd、--release，`-- <cmd...>` 或 `--command` | 走 Tailscale SSH 零 Token 远程执行命令，附带 120s 滑动租约续期协程 |
+| vm push / vm pull | `<src> <dst>`，可选 --name/--agent-id/--request-id、--delete | `vm push` 走 rsync/scp（需 SSH）；`vm pull` 走 rsync/scp，无 SSH 时支持拉取 `/opt/cursor/artifacts/*` S3 产物 |
+| vm ssh | 可选 --name/--agent-id/--request-id、--print | 交互式接入 Tailscale SSH（带滑动续租）或输出连接元数据 JSON |
+| vm down | 可选 --name/--agent-id/--request-id、--pull-artifacts、--archive | 删除租约锁令 Run 自然结束、回写算力遥测、可选拉取 S3 产物并归档（自动解除 pin） |
+| vm pin / vm unpin | 可选 --name/--agent-id/--request-id，pin 支持 --ttl、--max-hours、--rollover-after；unpin 支持 --all | 在本地 SQLite `vm_pins` 表登记或解除跨天托管保活策略 |
+| vm reconcile | 可选 --name/--agent-id、--rollover-after、--extend-below、--dry-run | 幂等托管巡检：0-pin 零网络短路、0-Token SSH 热续租、23.5h 无缝换班接力与意外冻结唤醒 |
 | agents list | --limit, --cursor, --all, --max-pages, --exclude-archived, --pr-url | 有界分页和提供方过滤 |
 | agents show | --agent-id | 读取 Agent，包含服务端返回的环境和查看入口 |
 | agents result | --agent-id, 可选 --run-id | 汇总 Agent、Run、usage 和 Agent 级产物；`emptyResult` 在 result 文本为 null 或空白时为 true；任一查询失败都不伪造完整结果 |

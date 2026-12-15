@@ -6,6 +6,16 @@
 
 ## Unreleased
 
+## 0.5.1 - 2026-12-15
+
+- 新增 `cursor-use skill`（`--path`、`--install`、`--uninstall`、`--dest`、`--force`、`--json`），在编译期将 `skills/cursor-use/SKILL.md` 直接内嵌进 `dist/main.js` 与 `bun build --compile` 单文件二进制中，并对非受管目录或外部技能管理器软链提供默认防覆盖保护（`SKILL_DEST_EXISTS` / `SKILL_NOT_MANAGED`）。
+- 升级 `skills/cursor-use/SKILL.md`：明确区分需 `CURSOR_API_KEY` 的控制面宿主与零密钥无状态 Tailnet 数据面宿主（`vm list/exec/push/pull/ssh`），补齐多 VM 并发命名集群与内网免参 SSH/`rsync` 协同范式，并清理公开文档中的私网服务名。
+
+## 0.5.0 - 2026-12-15
+
+- 新增跨休眠与换 IP 的持久化身份命名（`--name`、`--label key=val` 原子双写 `~/.cursor-use-vm.json` `0600`），覆盖全部 10 个 `vm` 子命令并提供 `DUPLICATE_VM_NAME` / `AMBIGUOUS_VM_NAME` fail-closed 保护，同时实现 `WAITING_FOR_BACKGROUND_WORK` 24h 零额外 Turn 守锁。
+- `vm list` 新增四档确定性冻结置信度预测（`LOCKED` / `LEASE_EXPIRING` / `HOT_IDLE` / `FREEZE_IMMINENT`），并新增 `vm pin`、`vm unpin`、`vm reconcile` 托管保活状态机（0-pin 零网络短路与 23.5h 无缝热换班接力）。
+
 ## 0.4.0 - 2026-12-14
 
 - 新增 `cursor-use vm` 命令组（`up`、`list`、`exec`、`push`、`pull`、`ssh`、`down`），提供租约保活热云主机闭环：
