@@ -19,14 +19,14 @@
 | doctor | 无 | 只读核验 API Key 身份、运行时与能力 |
 | models / repos | 无 | 读取账号模型或可访问 GitHub 仓库 |
 | run | 目标、prompt、--request-id，可选 --pull-artifacts、--archive-on-finish | 一体式幂等发车/续等、非空结果门禁、拉取全部产物并可选完活软归档 |
-| vm up | 目标或 --name/--agent-id/--request-id，可选 --label、--ttl、--ssh-user、--tailscale-tag | 创建、唤醒或零 Token 热顺延租约锁定的云端 VM，原子写入 `~/.cursor-use-vm.json` 持久化身份 |
+| vm up | 目标或 --name/--agent-id/--request-id，可选 --label、--ttl、--verify-agent、--ssh-user、--tailscale-tag | 创建、唤醒或零 Token 热顺延租约锁定的云端 VM（自动识别并修复 `IDLE` 幻影租约），原子写入 `~/.cursor-use-vm.json` 持久化身份 |
 | vm list | 可选 --name、--label、--concurrency、--tailscale-tag、--ssh-user、--all | 基于 Tailscale Tag 与有界并发 SSH 探测零密钥跨机器发现在线云端 VM、逻辑名、标签与四档冻结置信度 |
 | vm exec | 可选 --name/--agent-id/--request-id、--cwd、--release，`-- <cmd...>` 或 `--command` | 走 Tailscale SSH 零 Token 远程执行命令，附带 120s 滑动租约续期协程 |
 | vm push / vm pull | `<src> <dst>`，可选 --name/--agent-id/--request-id、--delete | `vm push` 走 rsync/scp（需 SSH）；`vm pull` 走 rsync/scp，无 SSH 时支持拉取 `/opt/cursor/artifacts/*` S3 产物 |
 | vm ssh | 可选 --name/--agent-id/--request-id、--print | 交互式接入 Tailscale SSH（带滑动续租）或输出连接元数据 JSON |
 | vm down | 可选 --name/--agent-id/--request-id、--pull-artifacts、--archive | 删除租约锁令 Run 自然结束、回写算力遥测、可选拉取 S3 产物并归档（自动解除 pin） |
 | vm pin / vm unpin | 可选 --name/--agent-id/--request-id，pin 支持 --ttl、--max-hours、--rollover-after、--rollover-jitter；unpin 支持 --all | 在本地 SQLite `vm_pins` 表登记或解除跨天托管保活策略（自动计算确定性错峰换班偏移防惊群） |
-| vm reconcile | 可选 --name/--agent-id、--rollover-after、--extend-below、--concurrency、--dry-run | 有界并发幂等托管巡检：0-pin 零网络短路、0-Token SSH 热续租、错峰 23.5h 无缝换班接力与意外冻结唤醒 |
+| vm reconcile | 可选 --name/--agent-id、--rollover-after、--extend-below、--concurrency、--verify-agent、--dry-run | 有界并发幂等托管巡检：0-pin 零网络短路、`IDLE` 幻影租约热窗口自愈、0-Token SSH 热续租、错峰 23.5h 无缝换班接力与意外冻结唤醒 |
 | vm cluster up | 目标、--prefix、--count，可选 --concurrency、--allow-partial、--pin、--label、--request-id | 有界并发批量拉起或复用 `<prefix>-01..NN` 命名集群，支持 `--allow-partial` 触及配额上限优雅收敛 |
 | vm cluster exec | --prefix 或 --label，`-- <cmd...>` 或 `--command`，可选 --concurrency、--cwd | 零密钥单次扫描并对所有分片并发执行 SSH 命令，自动注入 `CURSOR_VM_SHARD_*` 与 `CURSOR_VM_PEERS` 拓扑变量 |
 | vm cluster down | --prefix 或 --label，可选 --archive、--concurrency、--allow-partial | 并发释放集群所有分片租约、自动解除 pin 并可选软归档，确保零孤儿残留 |
