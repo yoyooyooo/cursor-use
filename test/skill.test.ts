@@ -49,6 +49,10 @@ test("the skill matches shipped CLI contract, zero-key data plane, multi-VM mesh
   expect(text).toContain("WAITING_FOR_BACKGROUND_WORK");
   expect(text).toContain("Zero-Key Stateless Data-Plane");
   expect(text).toContain("Multi-VM Clusters & Inter-VM Mesh");
+  expect(text).toContain("vm cluster up");
+  expect(text).toContain("vm cluster exec");
+  expect(text).toContain("vm cluster down");
+  expect(text).toContain("CURSOR_VM_PEERS");
   expect(text).not.toContain("magpie-us");
   expect(text).not.toContain("tail9146e0");
   expect(readme).not.toContain("magpie-us");

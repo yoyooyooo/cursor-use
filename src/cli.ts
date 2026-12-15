@@ -11,6 +11,7 @@ import { downloadArtifact } from "./artifact-download.ts";
 import { ModelParam } from "./schemas.ts";
 import { loadUserConfig } from "./config.ts";
 import * as vmOps from "./vm.ts";
+import * as vmClusterOps from "./vm-cluster.ts";
 import { getEmbeddedSkill, installBundledSkill, resolveBundledSkillPath, uninstallBundledSkill } from "./skill.ts";
 
 const optionalString = (name: string) => Flag.string(name).pipe(Flag.optional);
@@ -304,9 +305,121 @@ const vmSelectorFlags = {
   tailscaleTag: optionalString("tailscale-tag").pipe(Flag.withDescription("Tailscale peer tag for zero-ID cross-machine discovery (e.g. tag:cursor-cloud).")),
 };
 
+const vmClusterCommand = Command.make("cluster").pipe(
+  Command.withDescription("Provision, fan-out execute, and tear down multi-VM named Tailscale clusters."),
+  Command.withSubcommands([
+    Command.make("up", {
+      prefix: Flag.string("prefix").pipe(Flag.withDescription("Shard VM name prefix (<prefix>-01 .. <prefix>-NN) and automatic cluster=<prefix> label.")),
+      count: Flag.integer("count").pipe(Flag.withDescription("Target number of cluster shards to launch or reuse (1-50).")),
+      env: optionalString("env"),
+      repo: optionalString("repo"),
+      ref: optionalString("ref"),
+      pr: optionalString("pr"),
+      scratch: Flag.boolean("scratch"),
+      repos: optionalString("repos-file"),
+      model: optionalString("model"),
+      modelParams: optionalString("model-params-file"),
+      label: vmLabelFlag,
+      autoPr: Flag.boolean("auto-pr"),
+      pushToRef: Flag.boolean("push-to-ref"),
+      skipReviewerRequest: Flag.boolean("skip-reviewer-request"),
+      requestId: optionalString("request-id").pipe(Flag.withDescription("Optional request ID prefix (<request-id>-01 .. <request-id>-NN) for idempotent replay.")),
+      ttl: Flag.integer("ttl").pipe(Flag.optional, Flag.withDescription("Warm lease TTL in seconds (60-86400; default 3600).")),
+      timeout: waitTimeout,
+      concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent VM cold-boots (1-16; default 5).")),
+      allowPartial: Flag.boolean("allow-partial").pipe(Flag.withDescription("Succeed with available ready shards when account concurrency/quota ceiling is reached.")),
+      pin: Flag.boolean("pin").pipe(Flag.withDescription("Automatically pin all ready shards with staggered 23.5h rollover jitter.")),
+      maxHours: Flag.integer("max-hours").pipe(Flag.optional, Flag.withDescription("Maximum autonomous keep-alive window in hours when --pin is set (1-720; default 72).")),
+      rolloverAfter: Flag.integer("rollover-after").pipe(Flag.optional, Flag.withDescription("Base run epoch rollover threshold in seconds when --pin is set (60-85800; default 84600).")),
+      rolloverJitter: Flag.integer("rollover-jitter").pipe(Flag.optional, Flag.withDescription("Max deterministic per-agent rollover jitter window in seconds when --pin is set (0-7200; default 2700).")),
+      sshUser: vmSelectorFlags.sshUser,
+      tailscaleTag: vmSelectorFlags.tailscaleTag,
+      dryRun: Flag.boolean("dry-run"),
+    }, (args) => respond(Effect.gen(function* () {
+      const modelParams = yield* readJson(args.modelParams, Schema.Array(ModelParam));
+      const repos = yield* readJson(args.repos, Schema.Array(Schema.Struct({
+        url: Schema.String,
+        startingRef: Schema.optional(Schema.String),
+        prUrl: Schema.optional(Schema.String),
+      })));
+      return yield* vmClusterOps.vmClusterUp({
+        prefix: args.prefix,
+        count: args.count,
+        env: optional(args.env),
+        repo: optional(args.repo),
+        ref: optional(args.ref),
+        pr: optional(args.pr),
+        scratch: args.scratch,
+        repos,
+        model: optional(args.model),
+        modelParams,
+        labels: args.label,
+        autoPr: args.autoPr,
+        pushToRef: args.pushToRef,
+        skipReviewerRequest: args.skipReviewerRequest,
+        requestIdPrefix: optional(args.requestId),
+        ttlSeconds: optional(args.ttl),
+        timeoutSeconds: optional(args.timeout),
+        concurrency: optional(args.concurrency),
+        allowPartial: args.allowPartial,
+        pin: args.pin,
+        maxHours: optional(args.maxHours),
+        rolloverAfterSeconds: optional(args.rolloverAfter),
+        rolloverJitterSeconds: optional(args.rolloverJitter),
+        sshUser: optional(args.sshUser),
+        tailscaleTag: optional(args.tailscaleTag),
+        dryRun: args.dryRun,
+      });
+    }))).pipe(Command.withDescription("Provision a multi-VM named cluster (<prefix>-01..NN) with bounded concurrency and optional --allow-partial ceiling discovery.")),
+    Command.make("exec", {
+      prefix: optionalString("prefix").pipe(Flag.withDescription("Target cluster prefix (<prefix>-* or label cluster=<prefix>).")),
+      label: vmLabelFlag,
+      command: optionalString("command").pipe(Flag.withDescription("Shell command string to run via bash -lc across all matched shards.")),
+      cwd: optionalString("cwd").pipe(Flag.withDescription("Remote working directory before running the command.")),
+      timeout: waitTimeout,
+      concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent SSH executions (1-32; default 8).")),
+      allowNonZero: Flag.boolean("allow-non-zero").pipe(Flag.withDescription("Return ok:true even when one or more shards exit non-zero.")),
+      sshUser: vmSelectorFlags.sshUser,
+      tailscaleTag: vmSelectorFlags.tailscaleTag,
+      argv: Argument.string("argv").pipe(Argument.variadic()),
+    }, (args) => respond(vmClusterOps.vmClusterExec({
+      prefix: optional(args.prefix),
+      labels: args.label,
+      command: optional(args.command),
+      argv: args.argv,
+      cwd: optional(args.cwd),
+      timeoutSeconds: optional(args.timeout),
+      concurrency: optional(args.concurrency),
+      allowNonZero: args.allowNonZero,
+      sshUser: optional(args.sshUser),
+      tailscaleTag: optional(args.tailscaleTag),
+    }))).pipe(Command.withDescription("Fan-out execute a command across all cluster shards at 0 LLM tokens with CURSOR_VM_SHARD_* and CURSOR_VM_PEERS injected.")),
+    Command.make("down", {
+      prefix: optionalString("prefix").pipe(Flag.withDescription("Target cluster prefix (<prefix>-* or label cluster=<prefix>).")),
+      label: vmLabelFlag,
+      archive: Flag.boolean("archive").pipe(Flag.withDescription("Soft-archive all matched Cloud Agents and unpin them after releasing leases.")),
+      concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent VM teardowns (1-16; default 6).")),
+      waitTimeout: Flag.integer("wait-timeout").pipe(Flag.optional, Flag.withDescription("Seconds to wait per shard for terminal run status (default 35).")),
+      allowPartial: Flag.boolean("allow-partial").pipe(Flag.withDescription("Return ok:true even if individual shards fail to release.")),
+      sshUser: vmSelectorFlags.sshUser,
+      tailscaleTag: vmSelectorFlags.tailscaleTag,
+    }, (args) => respond(vmClusterOps.vmClusterDown({
+      prefix: optional(args.prefix),
+      labels: args.label,
+      archive: args.archive,
+      concurrency: optional(args.concurrency),
+      waitTimeoutSeconds: optional(args.waitTimeout),
+      allowPartial: args.allowPartial,
+      sshUser: optional(args.sshUser),
+      tailscaleTag: optional(args.tailscaleTag),
+    }))).pipe(Command.withDescription("Release leases, unpin, and optionally soft-archive all shards of a multi-VM cluster in parallel.")),
+  ]),
+);
+
 const vmCommand = Command.make("vm").pipe(
   Command.withDescription("Manage lease-locked warm Cloud VMs and zero-token Tailscale SSH execution/sync."),
   Command.withSubcommands([
+    vmClusterCommand,
     Command.make("up", {
       env: optionalString("env"),
       repo: optionalString("repo"),
@@ -360,12 +473,14 @@ const vmCommand = Command.make("vm").pipe(
       all: Flag.boolean("all").pipe(Flag.withDescription("Include offline tagged peers as well as online VMs.")),
       name: vmSelectorFlags.name,
       label: vmLabelFlag,
+      concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent SSH discovery probes (1-32; default 12).")),
     }, (args) => respond(vmOps.listVms({
       name: optional(args.name),
       labels: args.label,
       tailscaleTag: optional(args.tailscaleTag),
       sshUser: optional(args.sshUser),
       all: args.all,
+      concurrency: optional(args.concurrency),
     }))).pipe(Command.withDescription("Discover online Cloud VMs across machines via Tailscale tags and inspect live remaining lease TTLs.")),
     Command.make("exec", {
       ...vmSelectorFlags,
@@ -454,6 +569,7 @@ const vmCommand = Command.make("vm").pipe(
       ttl: Flag.integer("ttl").pipe(Flag.optional, Flag.withDescription("Pinned lease TTL in seconds (60-86400; default 3600).")),
       maxHours: Flag.integer("max-hours").pipe(Flag.optional, Flag.withDescription("Maximum autonomous keep-alive window in hours (1-720; default 72).")),
       rolloverAfter: Flag.integer("rollover-after").pipe(Flag.optional, Flag.withDescription("Seamless run epoch rollover threshold in seconds (60-85800; default 84600 = 23.5h).")),
+      rolloverJitter: Flag.integer("rollover-jitter").pipe(Flag.optional, Flag.withDescription("Max deterministic rollover jitter window in seconds to prevent 23.5h fleet thundering herds (0-7200; default 2700).")),
       connectTimeout: Flag.integer("connect-timeout").pipe(Flag.optional, Flag.withDescription("SSH connect timeout in seconds (1-30; default 8).")),
     }, (args) => respond(vmOps.vmPin({
       name: optional(args.name),
@@ -463,6 +579,7 @@ const vmCommand = Command.make("vm").pipe(
       ttlSeconds: optional(args.ttl),
       maxHours: optional(args.maxHours),
       rolloverAfterSeconds: optional(args.rolloverAfter),
+      rolloverJitterSeconds: optional(args.rolloverJitter),
       tailscaleTag: optional(args.tailscaleTag),
       sshUser: optional(args.sshUser),
       connectTimeoutSeconds: optional(args.connectTimeout),
@@ -483,6 +600,7 @@ const vmCommand = Command.make("vm").pipe(
       agentId: vmSelectorFlags.agentId,
       rolloverAfter: Flag.integer("rollover-after").pipe(Flag.optional, Flag.withDescription("Override run age threshold in seconds for seamless 23.5h epoch rollover (60-85800).")),
       extendBelow: Flag.integer("extend-below").pipe(Flag.optional, Flag.withDescription("Override remaining TTL threshold in seconds for 0-token SSH hot-extension (60-86400).")),
+      concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent pinned-VM reconciliations per tick (1-20; default 5).")),
       tailscaleTag: vmSelectorFlags.tailscaleTag,
       sshUser: vmSelectorFlags.sshUser,
       connectTimeout: Flag.integer("connect-timeout").pipe(Flag.optional, Flag.withDescription("SSH connect timeout in seconds (1-30; default 8).")),
@@ -492,6 +610,7 @@ const vmCommand = Command.make("vm").pipe(
       agentId: optional(args.agentId),
       rolloverAfterSeconds: optional(args.rolloverAfter),
       extendBelowSeconds: optional(args.extendBelow),
+      concurrency: optional(args.concurrency),
       tailscaleTag: optional(args.tailscaleTag),
       sshUser: optional(args.sshUser),
       connectTimeoutSeconds: optional(args.connectTimeout),

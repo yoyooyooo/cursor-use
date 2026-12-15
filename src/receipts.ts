@@ -78,6 +78,8 @@ export const VmPinSchema = Schema.Struct({
   ttlSeconds: Schema.Number,
   maxHours: Schema.Number,
   rolloverAfterSeconds: Schema.Number,
+  rolloverJitterSeconds: Schema.optional(Schema.Number),
+  effectiveRolloverAfterSeconds: Schema.optional(Schema.Number),
   status: Schema.Literals(["active", "unpinned", "expired"]),
   pinnedAt: Schema.String,
   pinnedAtEpoch: Schema.Number,

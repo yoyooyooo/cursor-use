@@ -6,6 +6,15 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-15
+
+- Add native multi-VM cluster orchestration (`cursor-use vm cluster up`, `vm cluster exec`, `vm cluster down`):
+  - `vm cluster up --prefix <p> --count <N>` launches or hot-extends `<p>-01 .. <p>-NN` with automatic `cluster=<p>,shard=<NN>` labels, bounded `--concurrency`, single-sweep duplicate-name checking, `--allow-partial` quota-ceiling discovery with immediate short-circuit of unstarted shards on capacity faults, and optional `--pin`.
+  - `vm cluster exec --prefix <p>` performs zero-key single-sweep discovery and bounded-parallel SSH command fan-out across all cluster shards with sliding-lease renewal and automatic `CURSOR_VM_CLUSTER_SIZE`, `CURSOR_VM_SHARD_INDEX`, `CURSOR_VM_SHARD_NUMBER`, `CURSOR_VM_NAME`, `CURSOR_VM_HOST`, `CURSOR_VM_PEERS`, and `CURSOR_VM_PEER_MAP` environment injection.
+  - `vm cluster down --prefix <p> [--archive]` tears down, unpins, and soft-archives all matched online and offline cluster shards in parallel.
+- Eliminate $O(N^2)$ cold-boot SSH probe storms in `waitForVmReady` via foreign-host memoization, newly-online peer prioritization, and bounded-parallel candidate probing, and raise `vm list` default concurrency to 12 (`--concurrency 1..32`).
+- Add deterministic per-agent rollover jitter (`--rollover-jitter`, default `2700s` spreading `23.5h` rollovers across `22h45m..23h30m`) in `vm pin` and bounded concurrency (`--concurrency`, default `5`) in `vm reconcile` to prevent 23.5h fleet thundering herds and keep 20-VM keeper ticks well inside 5-minute schedules.
+
 ## 0.5.1 - 2026-12-15
 
 - Add `cursor-use skill` (`--path`, `--install`, `--uninstall`, `--dest`, `--force`, `--json`) embedding `skills/cursor-use/SKILL.md` at compile time into both `dist/main.js` and standalone `bun build --compile` binaries, with marker-based protection (`SKILL_DEST_EXISTS` / `SKILL_NOT_MANAGED`) for unmanaged directories and external skill-manager symlinks.

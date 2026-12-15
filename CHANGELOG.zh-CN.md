@@ -6,6 +6,15 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-15
+
+- 新增多 VM 集群原生批量编排命令组（`cursor-use vm cluster up`、`vm cluster exec`、`vm cluster down`）：
+  - `vm cluster up --prefix <p> --count <N>` 以有界并发（`--concurrency`）批量拉起或热顺延 `<p>-01 .. <p>-NN`（自动注入 `cluster=<p>,shard=<NN>` 标签与单次前置重名扫描），支持 `--allow-partial` 在触及账号并发/配额上限时自动短路后续未发车分片并返回已就绪算力池，支持 `--pin` 一键托管。
+  - `vm cluster exec --prefix <p>` 支持零密钥单次 Tailnet 扫描与全分片有界并发 SSH 执行（带 120s 滑动续租），自动向各节点注入 `CURSOR_VM_CLUSTER_SIZE`、`CURSOR_VM_SHARD_INDEX`、`CURSOR_VM_SHARD_NUMBER`、`CURSOR_VM_NAME`、`CURSOR_VM_HOST`、`CURSOR_VM_PEERS` 与 `CURSOR_VM_PEER_MAP` 集群拓扑环境变量。
+  - `vm cluster down --prefix <p> [--archive]` 并发释放全部在线/离线匹配分片的租约、解除 `vm_pins` 并可选软归档，确保峰值压测后零孤儿残留。
+- 消除大规模集群冷启动 $O(N^2)$ SSH 探测风暴：`waitForVmReady` 新增异己节点（`agentId`/已有租约）记忆剔除、新上线节点优先排序与有界并发探测；`vm list` 默认并发提升至 12（支持 `--concurrency 1..32`）。
+- `vm pin` 新增基于 `agentId` 哈希的确定性错峰换班抖动（`--rollover-jitter`，默认 `2700s` 将 `23.5h` 换班均匀打散至 `22h45m..23h30m`），`vm reconcile` 升级为有界并发巡检（`--concurrency`，默认 `5`），彻底消除 15–20 台规模下的 23.5h 换班惊群与串行超时风险。
+
 ## 0.5.1 - 2026-12-15
 
 - 新增 `cursor-use skill`（`--path`、`--install`、`--uninstall`、`--dest`、`--force`、`--json`），在编译期将 `skills/cursor-use/SKILL.md` 直接内嵌进 `dist/main.js` 与 `bun build --compile` 单文件二进制中，并对非受管目录或外部技能管理器软链提供默认防覆盖保护（`SKILL_DEST_EXISTS` / `SKILL_NOT_MANAGED`）。

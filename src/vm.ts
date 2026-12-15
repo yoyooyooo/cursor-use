@@ -20,6 +20,19 @@ export const VM_HOT_IDLE_WINDOW_SECONDS = 900;
 export const VM_MAX_RUN_HARD_TIMEOUT_SECONDS = 86_400;
 export const VM_LEASE_EXPIRING_THRESHOLD_SECONDS = 600;
 export const VM_FREEZE_IMMINENT_THRESHOLD_SECONDS = 300;
+export const DEFAULT_ROLLOVER_JITTER_WINDOW_SECONDS = 2_700;
+
+export function computeRolloverJitterOffsetSeconds(
+  agentId: string,
+  baseRolloverAfterSeconds: number,
+  maxJitterSeconds = DEFAULT_ROLLOVER_JITTER_WINDOW_SECONDS,
+): number {
+  if (baseRolloverAfterSeconds < 7_200 || maxJitterSeconds <= 0) return 0;
+  const cap = Math.min(maxJitterSeconds, Math.floor(baseRolloverAfterSeconds / 4));
+  if (cap <= 0) return 0;
+  const digest = createHash("sha256").update(`rollover-jitter:${agentId}`).digest();
+  return digest.readUInt32BE(0) % (cap + 1);
+}
 
 export type VmFreezeStage = "LOCKED" | "LEASE_EXPIRING" | "HOT_IDLE" | "FREEZE_IMMINENT";
 export type VmFreezeConfidence = "low" | "medium" | "high" | "critical";
@@ -248,7 +261,7 @@ const mergeProbedMetadata = (leaseJsonText: string, persistJsonText: string, act
   return base;
 };
 
-function activeReceiptsByAgent(receipts: ReadonlyArray<Receipt>): Map<string, Receipt> {
+export function activeReceiptsByAgent(receipts: ReadonlyArray<Receipt>): Map<string, Receipt> {
   const deleted = new Set(receipts.filter((r) => r.terminalStatus === "DELETED").map((r) => r.agentId));
   const byAgent = new Map<string, Receipt>();
   for (let i = receipts.length - 1; i >= 0; i--) {
@@ -967,7 +980,7 @@ function bumpSlidingLeaseOverSsh(host: string, sshUser: string, minRemainingSeco
   });
 }
 
-function withSlidingLeaseRenewal<A, E, R>(
+export function withSlidingLeaseRenewal<A, E, R>(
   host: string,
   sshUser: string,
   connectTimeoutSeconds: number,
@@ -995,7 +1008,7 @@ function withSlidingLeaseRenewal<A, E, R>(
   }));
 }
 
-function resolveVmDefaults(config: UserConfig, overrides: {
+export function resolveVmDefaults(config: UserConfig, overrides: {
   ttlSeconds?: number | undefined;
   sshUser?: string | undefined;
   tailscaleTag?: string | undefined;
@@ -1020,16 +1033,26 @@ export type VmListOptions = {
   readonly labels?: ReadonlyArray<string> | undefined;
   readonly connectTimeoutSeconds?: number | undefined;
   readonly host?: string | undefined;
+  readonly concurrency?: number | undefined;
 };
 
 export function listVms(options: VmListOptions = {}) {
   return Effect.gen(function* () {
     const filterName = options.name !== undefined ? yield* validateVmName(options.name) : undefined;
     const filterLabels = yield* optionalVmLabels(options.labels);
+    const concurrency = options.concurrency ?? 12;
     const config = yield* loadUserConfig();
-    const { sshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
-      resolveVmDefaults(config, { sshUser: options.sshUser, tailscaleTag: options.tailscaleTag, connectTimeoutSeconds: options.connectTimeoutSeconds }),
-    );
+    const { sshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() => {
+      assertInput(
+        Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 32,
+        "--concurrency on `vm list` must be an integer between 1 and 32.",
+      );
+      return resolveVmDefaults(config, {
+        sshUser: options.sshUser,
+        tailscaleTag: options.tailscaleTag,
+        connectTimeoutSeconds: options.connectTimeoutSeconds,
+      });
+    });
     const transport = yield* VmTransport;
     const localHasRsync = yield* transport.hasLocalBinary("rsync");
     const store = yield* ReceiptStore;
@@ -1171,7 +1194,7 @@ export function listVms(options: VmListOptions = {}) {
         remoteHostname: probe.remoteHostname,
         ...mergedIdent,
       } satisfies RawDiscoveredVm;
-    }), { concurrency: 6 });
+    }), { concurrency });
 
     const probed: ReadonlyArray<DiscoveredVm> = probedRaw.map((rawVm) => {
       const pinned = activePins.some((pin) =>
@@ -1214,7 +1237,7 @@ export function listVms(options: VmListOptions = {}) {
   });
 }
 
-type ResolvedVmTarget = {
+export type ResolvedVmTarget = {
   readonly agentId?: string | undefined;
   readonly runId?: string | undefined;
   readonly requestId?: string | undefined;
@@ -1606,6 +1629,7 @@ function waitForVmReady(options: {
     );
 
     const pollWatcher = Effect.gen(function* () {
+      const excludedForeignHosts = new Set<string>();
       const deadline = (yield* Clock.currentTimeMillis) + options.timeoutSeconds * 1000;
       while ((yield* Clock.currentTimeMillis) < deadline) {
         const runRes = yield* Effect.result(operations.getRun(options.agentId, options.runId));
@@ -1621,22 +1645,44 @@ function waitForVmReady(options: {
           }
         }
         const peers = yield* transport.tailscalePeers();
-        const candidates = options.tailscaleTag
+        const rawCandidates = options.tailscaleTag
           ? peers.filter((p) => p.online && p.tags.includes(options.tailscaleTag!))
           : peers.filter((p) => p.online && !options.preExistingHosts.has(p.ip));
-        for (const peer of candidates) {
+        const candidates = rawCandidates
+          .filter((p) => !excludedForeignHosts.has(p.ip))
+          .sort((a, b) => Number(options.preExistingHosts.has(a.ip)) - Number(options.preExistingHosts.has(b.ip)));
+        yield* Effect.forEach(candidates, (peer) => Effect.gen(function* () {
+          if (yield* Deferred.isDone(found)) return;
           const probe = yield* probePeerOverSsh(peer.ip, options.sshUser, options.connectTimeoutSeconds);
-          if (!probe.reachable || probe.expiresAtEpoch === undefined || probe.expiresAtEpoch <= probe.nowEpoch) continue;
-          if (probe.lease?.nonce !== options.expectedNonce) continue;
-          const matchesAgent = !probe.lease?.agentId || probe.lease.agentId === options.agentId;
-          const matchesReq = !options.requestId || !probe.lease?.requestId || probe.lease.requestId === options.requestId;
-          const freshForThisRun = probe.lease?.runId === options.runId
-            || (probe.lease?.startedAtEpoch !== undefined && probe.lease.startedAtEpoch >= options.minStartedAtEpoch);
-          if (matchesAgent && matchesReq && freshForThisRun) {
-            yield* Deferred.succeed(found, { readyMeta: probe.lease, host: peer.ip });
+          if (!probe.reachable) return;
+          if (
+            probe.expiresAtEpoch !== undefined
+            && probe.expiresAtEpoch > probe.nowEpoch
+            && probe.lease?.nonce === options.expectedNonce
+          ) {
+            const matchesAgent = !probe.lease?.agentId || probe.lease.agentId === options.agentId;
+            const matchesReq = !options.requestId || !probe.lease?.requestId || probe.lease.requestId === options.requestId;
+            const freshForThisRun = probe.lease?.runId === options.runId
+              || (probe.lease?.startedAtEpoch !== undefined && probe.lease.startedAtEpoch >= options.minStartedAtEpoch);
+            if (matchesAgent && matchesReq && freshForThisRun) {
+              yield* Deferred.succeed(found, { readyMeta: probe.lease, host: peer.ip });
+            }
             return;
           }
-        }
+          if (
+            (probe.lease?.agentId !== undefined && probe.lease.agentId !== options.agentId)
+            || (
+              options.preExistingHosts.has(peer.ip)
+              && probe.expiresAtEpoch !== undefined
+              && probe.expiresAtEpoch > probe.nowEpoch
+              && probe.lease?.nonce !== undefined
+              && probe.lease.nonce !== options.expectedNonce
+            )
+          ) {
+            excludedForeignHosts.add(peer.ip);
+          }
+        }), { concurrency: 6 });
+        if (yield* Deferred.isDone(found)) return;
         yield* Effect.sleep(2_000);
       }
     });
@@ -1680,6 +1726,7 @@ export type VmUpLaunchOptions = {
   readonly timeoutSeconds?: number | undefined;
   readonly dryRun?: boolean | undefined;
   readonly labels?: ReadonlyArray<string> | undefined;
+  readonly skipDuplicateNameCheck?: boolean | undefined;
 };
 
 function chooseVmDefaultModel(cliModel: string | undefined, config: UserConfig): string | undefined {
@@ -1817,14 +1864,16 @@ export function vmUp(options: VmUpLaunchOptions) {
       });
       const replayReceipt = validName && options.requestId ? yield* Effect.option(store.get(options.requestId)) : undefined;
       const replayVal = replayReceipt?._tag === "Some" ? replayReceipt.value : undefined;
-      yield* checkDuplicateVmName(
-        validName,
-        tailscaleTag,
-        sshUser,
-        replayVal?.agentId || undefined,
-        replayVal?.vm?.host,
-        options.requestId,
-      );
+      if (!options.skipDuplicateNameCheck) {
+        yield* checkDuplicateVmName(
+          validName,
+          tailscaleTag,
+          sshUser,
+          replayVal?.agentId || undefined,
+          replayVal?.vm?.host,
+          options.requestId,
+        );
+      }
       upCtx.ids = nameAndLabels(validName, parsedLabels);
       const prePeers = yield* transport.tailscalePeers();
       const preExistingHosts = new Set(prePeers.filter((p) => p.online).map((p) => p.ip));
@@ -2026,7 +2075,9 @@ export function vmUp(options: VmUpLaunchOptions) {
     const effectiveName = validName ?? target.vmName;
     const effectiveLabels = mergeLabels(target.labels, parsedLabels);
     upCtx.ids = extractVmIdent({ vmName: effectiveName, labels: effectiveLabels, startedAtEpoch: target.startedAtEpoch });
-    yield* checkDuplicateVmName(effectiveName, tailscaleTag, sshUser, target.agentId, target.host);
+    if (!options.skipDuplicateNameCheck) {
+      yield* checkDuplicateVmName(effectiveName, tailscaleTag, sshUser, target.agentId, target.host);
+    }
 
     // Fast path: VM is SSH-reachable AND currently leased -> 0-token hot extension!
     if (target.sshReachable && target.host && target.leased) {
@@ -2597,6 +2648,7 @@ export type VmDownOptions = {
   readonly sshUser?: string | undefined;
   readonly tailscaleTag?: string | undefined;
   readonly waitTimeoutSeconds?: number | undefined;
+  readonly preResolvedTarget?: ResolvedVmTarget | undefined;
 };
 
 export function vmDown(options: VmDownOptions) {
@@ -2613,7 +2665,7 @@ export function vmDown(options: VmDownOptions) {
       assertInput(Number.isInteger(waitTimeoutSeconds) && waitTimeoutSeconds >= 5 && waitTimeoutSeconds <= 300, "--wait-timeout must be between 5 and 300 seconds.");
     });
 
-    const target = yield* resolveTargetVm({
+    const target = options.preResolvedTarget ?? (yield* resolveTargetVm({
       name: options.name,
       offOk: true,
       agentId: options.agentId,
@@ -2621,7 +2673,7 @@ export function vmDown(options: VmDownOptions) {
       sshUser,
       tailscaleTag,
       connectTimeoutSeconds,
-    });
+    }));
     const hasApiKey = Boolean(process.env.CURSOR_API_KEY);
     if (artifactsRoot !== undefined && (!target.agentId || !hasApiKey)) {
       return yield* Effect.fail(new Fault({
@@ -2830,9 +2882,11 @@ export type VmPinOptions = {
   readonly ttlSeconds?: number | undefined;
   readonly maxHours?: number | undefined;
   readonly rolloverAfterSeconds?: number | undefined;
+  readonly rolloverJitterSeconds?: number | undefined;
   readonly tailscaleTag?: string | undefined;
   readonly sshUser?: string | undefined;
   readonly connectTimeoutSeconds?: number | undefined;
+  readonly preResolvedTarget?: ResolvedVmTarget | undefined;
 };
 
 export function vmPin(options: VmPinOptions = {}) {
@@ -2842,6 +2896,7 @@ export function vmPin(options: VmPinOptions = {}) {
     const ttlSeconds = options.ttlSeconds ?? 3600;
     const maxHours = options.maxHours ?? 72;
     const rolloverAfterSeconds = options.rolloverAfterSeconds ?? 84_600;
+    const maxJitterSeconds = options.rolloverJitterSeconds ?? DEFAULT_ROLLOVER_JITTER_WINDOW_SECONDS;
 
     const { sshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() => {
       assertInput(
@@ -2852,6 +2907,10 @@ export function vmPin(options: VmPinOptions = {}) {
         Number.isInteger(rolloverAfterSeconds) && rolloverAfterSeconds >= 60 && rolloverAfterSeconds <= 85_800,
         "--rollover-after must be an integer between 60 and 85800 seconds.",
       );
+      assertInput(
+        Number.isInteger(maxJitterSeconds) && maxJitterSeconds >= 0 && maxJitterSeconds <= 7_200,
+        "--rollover-jitter must be an integer between 0 and 7200 seconds.",
+      );
       return resolveVmDefaults(config, {
         ttlSeconds,
         sshUser: options.sshUser,
@@ -2860,7 +2919,7 @@ export function vmPin(options: VmPinOptions = {}) {
       });
     });
 
-    const target = yield* resolveTargetVm({
+    const target = options.preResolvedTarget ?? (yield* resolveTargetVm({
       name: validName,
       host: options.host,
       agentId: options.agentId,
@@ -2869,7 +2928,7 @@ export function vmPin(options: VmPinOptions = {}) {
       tailscaleTag,
       connectTimeoutSeconds,
       offOk: true,
-    });
+    }));
 
     if (!target.agentId) {
       return yield* Effect.fail(new Fault({
@@ -2887,6 +2946,12 @@ export function vmPin(options: VmPinOptions = {}) {
     const maxExpiresAt = new Date(maxExpiresAtEpoch * 1000).toISOString();
     const vmName = validName ?? target.vmName ?? existingPin?.vmName;
     const labels = mergeLabels(existingPin?.labels, target.labels);
+    const rolloverJitterOffset = computeRolloverJitterOffsetSeconds(
+      target.agentId,
+      rolloverAfterSeconds,
+      maxJitterSeconds,
+    );
+    const effectiveRolloverAfterSeconds = Math.max(60, rolloverAfterSeconds - rolloverJitterOffset);
 
     let hotExtended = false;
     let expiresAtEpoch = target.expiresAtEpoch;
@@ -2931,6 +2996,8 @@ export function vmPin(options: VmPinOptions = {}) {
       ttlSeconds,
       maxHours,
       rolloverAfterSeconds,
+      rolloverJitterSeconds: rolloverJitterOffset,
+      effectiveRolloverAfterSeconds,
       status: "active",
       pinnedAt: nowIso,
       pinnedAtEpoch: nowEpoch,
@@ -3062,6 +3129,7 @@ export type VmReconcileOptions = {
   readonly sshUser?: string | undefined;
   readonly connectTimeoutSeconds?: number | undefined;
   readonly dryRun?: boolean | undefined;
+  readonly concurrency?: number | undefined;
   readonly rolloverPollIntervalMs?: number | undefined;
   readonly rolloverPollTimeoutMs?: number | undefined;
 };
@@ -3069,11 +3137,16 @@ export type VmReconcileOptions = {
 export function vmReconcile(options: VmReconcileOptions = {}) {
   return Effect.gen(function* () {
     const filterName = options.name !== undefined ? yield* validateVmName(options.name) : undefined;
+    const concurrency = options.concurrency ?? 5;
     const config = yield* loadUserConfig();
     const { sshUser: defaultSshUser, tailscaleTag: defaultTailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() => {
       assertInput(
         !(filterName !== undefined && options.agentId !== undefined),
         "Specify at most one selector (--name or --agent-id).",
+      );
+      assertInput(
+        Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 20,
+        "--concurrency on `vm reconcile` must be an integer between 1 and 20.",
       );
       if (options.agentId !== undefined) validateAgentId(options.agentId);
       if (options.rolloverAfterSeconds !== undefined) {
@@ -3164,13 +3237,14 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
       tailscaleTag: discoveryTag,
       sshUser: discoverySshUser,
       connectTimeoutSeconds,
+      concurrency: Math.max(6, Math.min(20, concurrency * 2)),
     });
     const receiptsByAgent = activeReceiptsByAgent(yield* store.list());
     const transport = yield* VmTransport;
     const pollIntervalMs = options.rolloverPollIntervalMs ?? 1_000;
     const pollTimeoutMs = options.rolloverPollTimeoutMs ?? 15_000;
 
-    for (const pin of livePins) {
+    const pinOutcomes = yield* Effect.forEach(livePins, (pin) => Effect.gen(function* () {
       const vm = discovered.items.find(
         (candidate) =>
           candidate.agentId === pin.agentId
@@ -3185,7 +3259,11 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
       const labels = mergeLabels(pin.labels, vm?.labels ?? cachedReceipt?.vm?.labels);
       const sshUser = options.sshUser ?? pin.sshUser ?? defaultSshUser;
       const tailscaleTag = options.tailscaleTag ?? pin.tailscaleTag ?? defaultTailscaleTag;
-      const rolloverAfter = options.rolloverAfterSeconds ?? pin.rolloverAfterSeconds ?? 84_600;
+      const baseRolloverAfter = options.rolloverAfterSeconds ?? pin.rolloverAfterSeconds ?? 84_600;
+      const jitterOffset = baseRolloverAfter >= 7_200
+        ? (pin.rolloverJitterSeconds ?? computeRolloverJitterOffsetSeconds(pin.agentId, baseRolloverAfter))
+        : 0;
+      const rolloverAfter = Math.max(60, baseRolloverAfter - jitterOffset);
       const extendBelow = options.extendBelowSeconds ?? Math.max(900, Math.min(1800, Math.floor(pin.ttlSeconds / 2)));
       const requestId = pin.requestId ?? vm?.requestId ?? cachedReceipt?.requestId;
       const environmentName = pin.environmentName ?? vm?.environmentName ?? cachedReceipt?.environmentName;
@@ -3417,25 +3495,31 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
       // Step 8: Per-pin error isolation so one failing VM never aborts sibling pins.
       const outcome = yield* Effect.result(reconcileOne);
       if (outcome._tag === "Failure") {
-        summary.failedCount++;
         if (!options.dryRun) {
           yield* Effect.ignore(savePinProgress("failed"));
         }
-        items.push({
+        return {
           agentId: pin.agentId,
           ...(vmName ? { vmName } : {}),
-          action: "failed",
+          action: "failed" as const,
           ...(vm?.freezeStage ? { freezeStage: vm.freezeStage } : {}),
           ...(vm?.runAgeSeconds !== undefined ? { runAgeSeconds: vm.runAgeSeconds } : {}),
           error: outcome.failure.message,
-        });
+        } satisfies VmReconcileItem;
+      }
+      return outcome.success;
+    }), { concurrency });
+
+    for (const item of pinOutcomes) {
+      if (item.action === "failed") {
+        summary.failedCount++;
       } else {
         summary.reconciledCount++;
-        if (outcome.success.action === "extended") summary.extendedCount++;
-        else if (outcome.success.action === "rolled-over") summary.rolledOverCount++;
-        else if (outcome.success.action === "woken") summary.wokenCount++;
-        items.push(outcome.success);
+        if (item.action === "extended") summary.extendedCount++;
+        else if (item.action === "rolled-over") summary.rolledOverCount++;
+        else if (item.action === "woken") summary.wokenCount++;
       }
+      items.push(item);
     }
 
     return summary;
