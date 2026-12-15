@@ -31,7 +31,7 @@ Cursor Cloud Agents 已经在云端跑。终端这边还缺一套办法：
 ## 主要能力
 
 - 一体式 `run`（发车、等待、拉取产物、完活归档）及细粒度创建、续派、`steer` 纠偏、归档、等待、取消、查结果
-- 租约保活热云主机集群 `cursor-use vm`（`up`/`list`/`exec`/`push`/`pull`/`ssh`/`down`/`pin`/`unpin`/`reconcile`）：`~/.cursor-use-vm.json` 跨休眠与换 IP 持久化 `--name`/`--label` 命名、24h 零额外 Turn 守锁、四档确定性冻结置信度预测、23.5h 无缝换班保活、基于 Tailscale Tag 的零密钥跨机无状态发现与多机免参 SSH/`rsync` 协同（未配 Tailscale 时自动降级至控制面与 S3 产物）
+- 租约保活热云主机与多机集群编排 `cursor-use vm`（`up`/`list`/`exec`/`push`/`pull`/`ssh`/`down`/`pin`/`unpin`/`reconcile` 及 `vm cluster up/exec/down`）：`~/.cursor-use-vm.json` 跨休眠与换 IP 持久化 `--name`/`--label` 命名、24h 零额外 Turn 守锁、四档确定性冻结置信度预测、防惊群错峰抖动（`22h45m..23h30m`）无缝换班与有界并发 `reconcile`、`--allow-partial` 弹性配额摸顶与零密钥分片广播 `CURSOR_VM_PEERS`（未配 Tailscale 时自动降级至控制面与 S3 产物）
 - 本地 SQLite 回执与 `vm_pins` 托管账本，提交结果不明时也能恢复
 - 官方权威 `envs list/show/rebuild`、PR 靶向（`--pr` 与主干保护 `--push-to-ref`）及 OMP 同构 `modelRoles`（`@worker`、`@reviewer`、`@flash`、`:high`）
 - 单轮 `runs stream` 与跨轮 `agents stream` SSE 事件流，支持断线重连与 `--after-event` / `--cursor` 续读
@@ -57,7 +57,7 @@ cursor-use --version
 cursor-use capabilities --json
 ```
 
-请安装 `0.5.1` 或更高版本（`0.2.1` 的依赖仍是 workspace `catalog:`，装不上）。
+请安装 `0.6.0` 或更高版本（`0.2.1` 的依赖仍是 workspace `catalog:`，装不上）。
 
 从源码安装：
 

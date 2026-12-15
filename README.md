@@ -31,11 +31,12 @@ Cursor Cloud Agents already run in the cloud. A terminal still needs a way to:
 ## What you get
 
 - One-shot batch `run` (launch, wait, pull artifacts, and archive-on-finish) plus granular launch, follow-up, steer, archive, wait, cancel, and result inspection
-- Lease-locked warm Cloud VMs (`cursor-use vm up/list/exec/push/pull/ssh/down/pin/unpin/reconcile`):
+- Lease-locked warm Cloud VMs and multi-VM clusters (`cursor-use vm up/list/exec/push/pull/ssh/down/pin/unpin/reconcile` and `cursor-use vm cluster up/exec/down`):
   - Persistent `--name` and `--label key=val` identity written atomically to `~/.cursor-use-vm.json` so stateless cross-machine discovery survives Firecracker thaws, `/tmp` wipes, and Tailscale IP rotations
   - Zero-extra-turn 24h lease hold via `WAITING_FOR_BACKGROUND_WORK` when Cursor auto-backgrounds the foreground hold loop after 10 minutes
   - Deterministic 4-tier freeze confidence in `vm list` (`LOCKED`, `LEASE_EXPIRING`, `HOT_IDLE`, `FREEZE_IMMINENT`) combining remaining lease TTL, the 24h single-run hard cap, and the 15-minute post-run Firecracker hot-idle window
-  - Autonomous keeper (`vm pin`, `vm unpin`, `vm reconcile`) with 0-token/0-network fast short-circuit when 0 VMs are pinned, 0-token SSH hot-extension, automatic thaw/wake, and seamless 23.5h (`84600s`) Epoch Rollover across multi-day `--max-hours` lifecycles (ready for regional Tailscale Service LLM gateway topologies)
+  - Autonomous keeper (`vm pin`, `vm unpin`, `vm reconcile --concurrency`) with 0-token/0-network fast short-circuit when 0 VMs are pinned, 0-token SSH hot-extension, automatic thaw/wake, and deterministic per-agent jittered 23.5h (`22h45m..23h30m`) Epoch Rollover to prevent fleet thundering herds across multi-day `--max-hours` lifecycles
+  - Native multi-VM cluster primitives (`vm cluster up --prefix --count --allow-partial --pin`, zero-key `vm cluster exec` injecting `CURSOR_VM_SHARD_*` and `CURSOR_VM_PEERS`, and parallel zero-orphan `vm cluster down --archive`) with $O(N)$ linear SSH discovery
   - 0-token `vm exec` and `rsync`/`scp` transfers with sliding-lease renewal, plus graceful fallback to control-plane/S3 artifacts when Tailscale is absent
 - Local SQLite receipts and `vm_pins`, including recovery when the submit result is unknown
 - Authoritative `envs list/show/rebuild`, PR targeting (`--pr`, mainline-guarded `--push-to-ref`), and OMP-style `modelRoles` (`@worker`, `@reviewer`, `@flash`, `:high`)
@@ -62,7 +63,7 @@ cursor-use --version
 cursor-use capabilities --json
 ```
 
-Use `0.5.1` or later (`0.2.1` contains workspace `catalog:` dependency references and will not install).
+Use `0.6.0` or later (`0.2.1` contains workspace `catalog:` dependency references and will not install).
 
 From source:
 
@@ -116,6 +117,11 @@ cursor-use vm pin --name builder --ttl 3600 --max-hours 72 --json
 cursor-use vm reconcile --json
 cursor-use vm unpin --name builder --json
 cursor-use vm down --name builder --archive --json
+
+# Or orchestrate an elastic multi-VM cluster (<prefix>-01..NN):
+cursor-use vm cluster up --env <env-name> --prefix swarm --count 20 --concurrency 5 --allow-partial --pin --json
+cursor-use vm cluster exec --prefix swarm --command 'echo "$CURSOR_VM_SHARD_INDEX/$CURSOR_VM_CLUSTER_SIZE: $CURSOR_VM_HOST"' --json
+cursor-use vm cluster down --prefix swarm --archive --json
 ```
 
 `FINISHED` means the run ended. It is not task acceptance. Check `emptyResult`, the result text, git snapshot, artifacts, and your own criteria. Follow-up while a run is busy is never queued; prefer `--wait`, or wait and use a new `--request-id` after a rejected receipt.

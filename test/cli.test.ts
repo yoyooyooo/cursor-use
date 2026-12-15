@@ -198,12 +198,37 @@ for (const entrypoint of ["src/main.ts", "dist/main.js"]) {
       expect(JSON.parse(localStats.stdout)).toMatchObject({ ok: true, data: { remoteSampled: false, local: { windowDays: 7, receiptCount: 0 } } });
       const vmHelp = await invoke(entrypoint, ["vm", "--help"]);
       expect(vmHelp.exitCode).toBe(0);
+      expect(vmHelp.stdout).toContain("cluster");
       expect(vmHelp.stdout).toContain("up");
       expect(vmHelp.stdout).toContain("exec");
       expect(vmHelp.stdout).toContain("down");
       expect(vmHelp.stdout).toContain("pin");
       expect(vmHelp.stdout).toContain("unpin");
       expect(vmHelp.stdout).toContain("reconcile");
+
+      const clusterDry = await invoke(entrypoint, [
+        "vm", "cluster", "up",
+        "--env", "common",
+        "--prefix", "swarm",
+        "--count", "3",
+        "--allow-partial",
+        "--pin",
+        "--request-id", "dry-swarm",
+        "--dry-run",
+        "--json",
+      ]);
+      expect(clusterDry.exitCode).toBe(0);
+      expect(JSON.parse(clusterDry.stdout)).toMatchObject({
+        ok: true,
+        data: {
+          dryRun: true,
+          remoteValidated: false,
+          prefix: "swarm",
+          requestedCount: 3,
+          allowPartial: true,
+          pin: true,
+        },
+      });
       const vmDry = await invoke(entrypoint, ["vm", "up", "--env", "common", "--name", "builder", "--label", "role=ci,region=iad", "--ttl", "2400", "--dry-run", "--json"]);
       expect(vmDry.exitCode).toBe(0);
       expect(JSON.parse(vmDry.stdout)).toMatchObject({

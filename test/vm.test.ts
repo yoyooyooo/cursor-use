@@ -5,10 +5,12 @@ import { join } from "node:path";
 import { Clock, Effect, Layer, Stream } from "effect";
 import { ArtifactDownloader } from "../src/artifact-download.ts";
 import { CursorApi } from "../src/cursor-api.ts";
+import { Fault } from "../src/errors.ts";
 import { deleteAgent, launchBody, listReceipts } from "../src/operations.ts";
 import { makeReceiptStore, ReceiptStore } from "../src/receipts.ts";
 import {
   buildVmLeasePrompt,
+  computeRolloverJitterOffsetSeconds,
   computeVmFreezePrediction,
   listVms,
   normalizeLocalSyncOperand,
@@ -33,6 +35,7 @@ import {
   type ExecResult,
   type TailscalePeer,
 } from "../src/vm.ts";
+import { formatShardName, vmClusterDown, vmClusterExec, vmClusterUp } from "../src/vm-cluster.ts";
 
 const MOCK_PERSIST_PATH = "/home/ubuntu/.cursor-use-vm.json";
 
@@ -1548,4 +1551,338 @@ test("S2+S3 Invariants: ---JSON--- probe delimiter & empty-string protection, me
   const unpinAll = await h.run(vmUnpin({ all: true }));
   expect(unpinAll.unpinnedCount).toBe(1);
   expect(unpinAll.items[0]?.agentId).toBe("bc-broken-pin");
+});
+
+test("v0.6.0: deterministic rollover jitter, foreign-host probe exclusion, and vm cluster up/exec/down with --allow-partial ceiling", async () => {
+  // 1. Deterministic rollover jitter: 0 below 7200s, staggered across [0, 2700] at 84600s
+  expect(computeRolloverJitterOffsetSeconds("bc-agent-1", 60)).toBe(0);
+  expect(computeRolloverJitterOffsetSeconds("bc-agent-1", 3600)).toBe(0);
+  const jitters = Array.from({ length: 20 }, (_, i) =>
+    computeRolloverJitterOffsetSeconds(`bc-swarm-node-${i + 1}`, 84_600, 2_700),
+  );
+  expect(jitters.every((j) => Number.isInteger(j) && j >= 0 && j <= 2_700)).toBe(true);
+  expect(new Set(jitters).size).toBeGreaterThan(10);
+  expect(formatShardName("swarm", 1, 20)).toBe("swarm-01");
+  expect(formatShardName("swarm", 20, 20)).toBe("swarm-20");
+
+  // 2. Multi-VM cluster harness supporting concurrent cold boots, quota ceiling at shard 4, and foreign-host exclusion
+  const home = mkdtempSync(join(tmpdir(), "cursor-use-cluster-home-"));
+  mkdirSync(join(home, ".cursor-use"), { recursive: true });
+  writeFileSync(
+    join(home, ".cursor-use", "config.json"),
+    JSON.stringify({
+      version: 2,
+      vm: { tailscaleTag: "tag:cursor-cloud", sshUser: "ubuntu", defaultTtlSeconds: 3600 },
+    }),
+  );
+  const stateDir = mkdtempSync(join(tmpdir(), "cursor-use-cluster-state-"));
+  const store = makeReceiptStore(stateDir);
+
+  const peers: TailscalePeer[] = [
+    // Pre-existing foreign VM that must NOT be re-probed repeatedly during cold boots
+    { ip: "100.99.0.250", hostName: "foreign-vm", online: true, tags: ["tag:cursor-cloud"] },
+  ];
+  const remoteFiles = new Map<string, Map<string, string>>();
+  const ensureFiles = (host: string) => {
+    if (!remoteFiles.has(host)) remoteFiles.set(host, new Map());
+    return remoteFiles.get(host)!;
+  };
+  let nowEpoch = 1_800_100_000;
+  const foreignPayload = JSON.stringify({
+    version: 1,
+    nonce: "ffffffff-ffff-ffff-ffff-ffffffffffff",
+    agentId: "bc-foreign-existing",
+    vmName: "foreign-existing",
+    host: "100.99.0.250",
+    hostname: "foreign-vm",
+    user: "ubuntu",
+    startedAtEpoch: nowEpoch - 100,
+    expiresAtEpoch: nowEpoch + 3600,
+    ttlSeconds: 3600,
+  });
+  ensureFiles("100.99.0.250").set(VM_LEASE_EXPIRES_PATH, String(nowEpoch + 3600));
+  ensureFiles("100.99.0.250").set(VM_LEASE_JSON_PATH, foreignPayload);
+  ensureFiles("100.99.0.250").set(MOCK_PERSIST_PATH, foreignPayload);
+
+  let launchAttempts = 0;
+  let foreignProbes = 0;
+  const maxAllowedShards = 3;
+  const agentRuns = new Map<string, { runId: string; status: string; host: string; nonce: string }>();
+  const archivedAgents = new Set<string>();
+
+  const clusterApi: typeof CursorApi.Service = {
+    request: (method, path, body) => Effect.gen(function* () {
+      if (method === "GET" && path === "/v1/me") return { userId: "42", apiKeyName: "cluster-test" };
+      if (method === "POST" && path === "/v1/agents") {
+        launchAttempts++;
+        if (launchAttempts > maxAllowedShards) {
+          return yield* Effect.fail(new Fault({
+            code: "RATE_LIMITED",
+            status: 429,
+            providerCode: "concurrency_limit_exceeded",
+            message: "Maximum concurrent Cloud Agents reached for account.",
+          }));
+        }
+        const payload = body as { agentId: string; name?: string; prompt?: { text?: string } };
+        const idx = launchAttempts;
+        const host = `100.99.1.${10 + idx}`;
+        const runId = `run-cluster-${idx}`;
+        const promptText = payload.prompt?.text ?? "";
+        const nonceMatch = promptText.match(/'"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"'/i);
+        const nonce = nonceMatch?.[1] ?? `00000000-0000-0000-0000-00000000000${idx}`;
+        const vmNameMatch = promptText.match(/,"vmName":"([^"]+)"/);
+        const labelsMatch = promptText.match(/,"labels":(\{[^']+?\})\}'/);
+        const parsedLabels = labelsMatch?.[1] ? JSON.parse(labelsMatch[1]) as Record<string, string> : undefined;
+        peers.push({ ip: host, hostName: `cursor-cloud-swarm-${idx}`, online: true, tags: ["tag:cursor-cloud"] });
+        const meta = JSON.stringify({
+          version: 1,
+          nonce,
+          agentId: payload.agentId,
+          runId,
+          host,
+          hostname: `cursor-cloud-swarm-${idx}`,
+          user: "ubuntu",
+          startedAtEpoch: nowEpoch,
+          expiresAtEpoch: nowEpoch + 3600,
+          ttlSeconds: 3600,
+          ...(vmNameMatch?.[1] ? { vmName: vmNameMatch[1] } : {}),
+          ...(parsedLabels ? { labels: parsedLabels } : {}),
+        });
+        ensureFiles(host).set(VM_LEASE_EXPIRES_PATH, String(nowEpoch + 3600));
+        ensureFiles(host).set(VM_LEASE_JSON_PATH, meta);
+        ensureFiles(host).set(MOCK_PERSIST_PATH, meta);
+        agentRuns.set(payload.agentId, { runId, status: "WAITING_FOR_BACKGROUND_WORK", host, nonce });
+        return {
+          agent: {
+            id: payload.agentId,
+            name: payload.name ?? `swarm-${idx}`,
+            status: "RUNNING",
+            latestRunId: runId,
+            env: { type: "cloud", name: "common" },
+            repos: [],
+          },
+          run: { id: runId, agentId: payload.agentId, status: "RUNNING" },
+        };
+      }
+      if (method === "GET" && path.startsWith("/v1/agents/") && !path.slice("/v1/agents/".length).includes("/")) {
+        const agId = decodeURIComponent(path.slice("/v1/agents/".length));
+        const st = agentRuns.get(agId);
+        return {
+          id: agId,
+          status: archivedAgents.has(agId) ? "ARCHIVED" : (st?.status === "FINISHED" ? "IDLE" : "RUNNING"),
+          latestRunId: st?.runId ?? "run-unknown",
+          env: { type: "cloud", name: "common" },
+          repos: [],
+        };
+      }
+      if (method === "GET" && path.includes("/runs/") && !path.endsWith("/stream")) {
+        const [, rest = ""] = path.split("/v1/agents/");
+        const [agPart = "", runPart = ""] = rest.split("/runs/");
+        const agId = decodeURIComponent(agPart);
+        const rId = decodeURIComponent(runPart);
+        const st = agentRuns.get(agId);
+        return { id: rId, agentId: agId, status: st?.status ?? "FINISHED", result: st?.status === "FINISHED" ? "done" : null };
+      }
+      if (method === "GET" && path.includes("/usage")) {
+        return { totalUsage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 }, cost: { rawCostCents: 0.05, chargedCents: 0 } };
+      }
+      if (method === "GET" && path.endsWith("/artifacts")) {
+        return { items: [] };
+      }
+      if (method === "POST" && path.endsWith("/archive")) {
+        const agId = decodeURIComponent(path.slice("/v1/agents/".length, -"/archive".length));
+        archivedAgents.add(agId);
+        return { id: agId };
+      }
+      throw new Error(`Unexpected cluster API call: ${method} ${path}`);
+    }),
+    // Hold SSE silent so pollWatcher drives host discovery & exercises foreign-host memoization!
+    events: () => Stream.never,
+  };
+
+  const clusterTransport: typeof VmTransport.Service = {
+    tailscalePeers: () => Effect.succeed([...peers]),
+    hasLocalBinary: () => Effect.succeed(true),
+    sshExec: ({ host, remoteCommand }): Effect.Effect<ExecResult> => Effect.sync(() => {
+      const files = ensureFiles(host);
+      if (remoteCommand.includes("---CURSOR_USE_PERSIST_JSON---")) {
+        if (host === "100.99.0.250") foreignProbes++;
+        const exp = files.get(VM_LEASE_EXPIRES_PATH) ?? "";
+        const j = files.get(VM_LEASE_JSON_PATH) ?? "";
+        const p = files.get(MOCK_PERSIST_PATH) ?? "";
+        return {
+          exitCode: 0,
+          stdout: `NOW=${nowEpoch}\nHOST=${host}\nRSYNC=1\nEXP=${exp}\n---JSON---\n${j}\n---CURSOR_USE_PERSIST_JSON---\n${p}\n`,
+          stderr: "",
+        };
+      }
+      if (remoteCommand.includes("STAMP=") && remoteCommand.includes("base64 -d")) {
+        const b64Match = remoteCommand.match(/printf %s ([A-Za-z0-9+/=]+) \| base64 -d/);
+        const ttlMatch = remoteCommand.match(/EXP=\$\(\(NOW \+ (\d+)\)\)/);
+        const ttl = ttlMatch?.[1] ? Number(ttlMatch[1]) : 3600;
+        if (b64Match?.[1]) {
+          const baseObj = JSON.parse(Buffer.from(b64Match[1], "base64").toString("utf8")) as Record<string, unknown>;
+          if (typeof baseObj.nonce === "string" && !(files.get(VM_LEASE_JSON_PATH) ?? "").includes(`"nonce":"${baseObj.nonce}"`)) {
+            return { exitCode: 3, stdout: "", stderr: "nonce mismatch" };
+          }
+          const prev = JSON.parse(files.get(MOCK_PERSIST_PATH) ?? "{}") as Record<string, unknown>;
+          const merged = JSON.stringify({
+            ...prev,
+            ...baseObj,
+            hostname: `cursor-cloud-${host}`,
+            startedAtEpoch: prev.startedAtEpoch ?? nowEpoch,
+            expiresAtEpoch: nowEpoch + ttl,
+          });
+          files.set(VM_LEASE_EXPIRES_PATH, String(nowEpoch + ttl));
+          files.set(VM_LEASE_JSON_PATH, merged);
+          files.set(MOCK_PERSIST_PATH, merged);
+        }
+        return { exitCode: 0, stdout: `NOW=${nowEpoch}\nEXP=${nowEpoch + ttl}\nHOST=cursor-cloud-${host}\nRSYNC=1\n`, stderr: "" };
+      }
+      if (remoteCommand.includes("CAND=$((NOW +")) {
+        return { exitCode: files.has(VM_LEASE_EXPIRES_PATH) ? 0 : 2, stdout: "", stderr: "" };
+      }
+      if (remoteCommand.includes(`rm -f ${VM_LEASE_EXPIRES_PATH}`)) {
+        files.delete(VM_LEASE_EXPIRES_PATH);
+        for (const st of agentRuns.values()) {
+          if (st.host === host) st.status = "FINISHED";
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (remoteCommand.startsWith("bash -lc ")) {
+        const inner = remoteCommand.slice("bash -lc ".length).replace(/^'|'$/g, "").replace(/'\\''/g, "'");
+        const getExport = (name: string) => {
+          const m = inner.match(new RegExp(`export ${name}='([^']*)'`));
+          return m?.[1] ?? "";
+        };
+        if (inner.includes("fail-on-shard-2") && getExport("CURSOR_VM_SHARD_NUMBER") === "2") {
+          return { exitCode: 7, stdout: "", stderr: "shard 2 boom" };
+        }
+        return {
+          exitCode: 0,
+          stdout: `${getExport("CURSOR_VM_SHARD_INDEX")}/${getExport("CURSOR_VM_CLUSTER_SIZE")}:${getExport("CURSOR_VM_NAME")}:${getExport("CURSOR_VM_PEERS")}`,
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    }),
+    sshInteractive: () => Effect.succeed(0),
+    rsyncTransfer: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+    scpTransfer: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+    isInteractiveTty: () => false,
+  };
+
+  const layer = Layer.mergeAll(
+    Layer.succeed(CursorApi, clusterApi),
+    Layer.succeed(ReceiptStore, store),
+    Layer.succeed(VmTransport, clusterTransport),
+    Layer.succeed(ArtifactDownloader, {
+      download: (_url, output) => Effect.succeed({ output, bytes: 0, sha256: "0".repeat(64) }),
+    }),
+  );
+  const prevHome = process.env.HOME;
+  const prevKey = process.env.CURSOR_API_KEY;
+  process.env.HOME = home;
+  process.env.CURSOR_API_KEY = "key_test_cluster";
+  try {
+    // Dry-run works completely offline with 0 API calls
+    const dryCluster = await Effect.runPromise(
+      vmClusterUp({ prefix: "swarm", count: 4, env: "common", dryRun: true }).pipe(Effect.provide(layer)),
+    );
+    expect(dryCluster).toMatchObject({ dryRun: true, requestedCount: 4 });
+    expect(launchAttempts).toBe(0);
+
+    // Request 6 shards with concurrency=2 and --allow-partial when account ceiling is 3:
+    // Shards 1..3 become ready & pinned; shard 4 hits 429 concurrency_limit_exceeded; shards 5..6 short-circuit as skipped-ceiling!
+    const upSummary = await Effect.runPromise(
+      vmClusterUp({
+        prefix: "swarm",
+        count: 6,
+        env: "common",
+        labels: ["suite=endgame"],
+        concurrency: 2,
+        allowPartial: true,
+        pin: true,
+        ttlSeconds: 3600,
+        maxHours: 24,
+        requestIdPrefix: "batch-swarm",
+      }).pipe(Effect.provide(layer)),
+    );
+    if ("dryRun" in upSummary) throw new Error("Expected live cluster up result");
+    expect(upSummary.readyCount).toBe(3);
+    expect(upSummary.partial).toBe(true);
+    expect(upSummary.ceilingReached).toBe(true);
+    expect(upSummary.ceilingReason).toBe("concurrency_limit_exceeded");
+    expect(upSummary.pinnedCount).toBe(3);
+    expect(upSummary.skippedCeilingCount).toBeGreaterThanOrEqual(1);
+    // Foreign pre-existing host was only probed during initial listVms + at most once per active cold-boot fiber!
+    expect(foreignProbes).toBeLessThanOrEqual(5);
+
+    // Verify active pins have deterministic staggered effectiveRolloverAfterSeconds in [81900, 84600]
+    const pins = await Effect.runPromise(store.listPins({ activeOnly: true }));
+    expect(pins.length).toBe(3);
+    for (const p of pins) {
+      expect(p.effectiveRolloverAfterSeconds).toBeGreaterThanOrEqual(81_900);
+      expect(p.effectiveRolloverAfterSeconds).toBeLessThanOrEqual(84_600);
+    }
+
+    // Bounded-parallel vmReconcile respects per-pin jittered threshold even when Dagu passes rolloverAfterSeconds: 84600!
+    const reconcileHealthy = await Effect.runPromise(
+      vmReconcile({ rolloverAfterSeconds: 84_600, concurrency: 3 }).pipe(Effect.provide(layer)),
+    );
+    expect(reconcileHealthy).toMatchObject({ activePinCount: 3, reconciledCount: 3, failedCount: 0 });
+
+    // Zero-key stateless data-plane vmClusterExec (delete CURSOR_API_KEY!) injects CURSOR_VM_SHARD_* and CURSOR_VM_PEERS
+    delete process.env.CURSOR_API_KEY;
+    const execSummary = await Effect.runPromise(
+      vmClusterExec({
+        prefix: "swarm",
+        concurrency: 3,
+        command: 'echo "$CURSOR_VM_SHARD_INDEX/$CURSOR_VM_CLUSTER_SIZE:$CURSOR_VM_NAME:$CURSOR_VM_PEERS"',
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(execSummary.shardCount).toBe(3);
+    expect(execSummary.succeededCount).toBe(3);
+    const expectedPeersCsv = execSummary.peers.map((p) => p.host).join(",");
+    expect(execSummary.items[0]?.stdout).toBe(`0/3:swarm-01:${expectedPeersCsv}`);
+    expect(execSummary.items[2]?.stdout).toBe(`2/3:swarm-03:${expectedPeersCsv}`);
+
+    // Non-zero exit fails closed with CLUSTER_COMMAND_FAILED unless allowNonZero is true
+    let clusterCmdErr: unknown;
+    try {
+      await Effect.runPromise(
+        vmClusterExec({ prefix: "swarm", command: "fail-on-shard-2" }).pipe(Effect.provide(layer)),
+      );
+    } catch (e) {
+      clusterCmdErr = e;
+    }
+    expect(clusterCmdErr).toMatchObject({ code: "CLUSTER_COMMAND_FAILED" });
+    const allowedNonZero = await Effect.runPromise(
+      vmClusterExec({ prefix: "swarm", command: "fail-on-shard-2", allowNonZero: true }).pipe(Effect.provide(layer)),
+    );
+    expect(allowedNonZero).toMatchObject({ shardCount: 3, succeededCount: 2, failedCount: 1 });
+
+    // Restore CURSOR_API_KEY and tear down entire cluster with --archive (verifying 0 active pins & all 3 archived!)
+    process.env.CURSOR_API_KEY = "key_test_cluster";
+    const downSummary = await Effect.runPromise(
+      vmClusterDown({ prefix: "swarm", archive: true, concurrency: 3 }).pipe(Effect.provide(layer)),
+    );
+    expect(downSummary).toMatchObject({
+      prefix: "swarm",
+      matchedCount: 3,
+      releasedCount: 3,
+      archivedCount: 3,
+      unpinnedCount: 3,
+      failedCount: 0,
+    });
+    expect((await Effect.runPromise(store.listPins({ activeOnly: true }))).length).toBe(0);
+    expect(archivedAgents.size).toBe(3);
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevKey === undefined) delete process.env.CURSOR_API_KEY;
+    else process.env.CURSOR_API_KEY = prevKey;
+    rmSync(home, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  }
 });
