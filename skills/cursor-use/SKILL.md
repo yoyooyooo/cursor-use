@@ -2,22 +2,33 @@
 name: cursor-use
 description: >-
   Dispatch, follow, steer, archive, or operate lease-locked warm Cursor Cloud
-  Agents and VMs with the cursor-use CLI. Triggers: cursor-use vm (up, list,
-  exec, push, pull, ssh, down, pin, unpin, reconcile), one-shot batch cloud
-  run, Cloud Agent launch, follow-up, in-flight steer, agent/run streaming,
-  uncertain-submit reconcile, environment rebuild, artifact download, or
-  cost/usage stats.
+  Agents and multi-VM Tailscale clusters with the cursor-use CLI. Triggers:
+  cursor-use skill, cursor-use vm (up, list, exec, push, pull, ssh, down, pin,
+  unpin, reconcile), zero-key stateless VM discovery/exec, multi-VM mesh
+  orchestration, one-shot batch cloud run, Cloud Agent launch, follow-up,
+  in-flight steer, agent/run streaming, uncertain-submit reconcile, environment
+  rebuild, artifact download, or cost/usage stats.
 ---
 
 # cursor-use
 
-Operate Cloud Agents through `cursor-use` only. Business commands return JSON (`--json` is optional). Help and version stay text.
+Operate Cloud Agents through `cursor-use` only. Business commands return JSON (`--json` is optional). Help, version, and `cursor-use skill` (unless `--json` or `--install`/`--uninstall` is passed) output plain text.
+
+The CLI binary embeds its own version-locked copy of this skill (including standalone `bun build --compile` binaries):
+
+```sh
+cursor-use skill
+cursor-use skill --path
+cursor-use skill --install --dest ~/.agents/skills --json
+```
 
 ## Before a remote call
 
 1. Run `cursor-use capabilities --json`. Continue after reading `implemented`, `deferred`, and `outOfScope`.
-2. Run `cursor-use doctor --json` before any remote command. Continue only when identity checks out. If it fails, ask the user to set `CURSOR_API_KEY` in the process that runs the CLI. Keep the key in the environment. Receipts, `vm unpin`, `vm reconcile` (when 0 pins are active), `stats` (local), and `--dry-run` do not need a key.
-3. Call `models`, `repos`, and `envs show --name <env> --json` (or `envs list --json`) once if the task needs them. Call `repos` at most once per task.
+2. Separate **Control-Plane** vs. **Zero-Key Data-Plane** hosts before requiring `CURSOR_API_KEY`:
+   - **Control-Plane commands (require `CURSOR_API_KEY`)**: `doctor`, `models`, `repos`, `envs *`, `run`, `agents *`, `runs *`, `artifacts *`, `usage`, `stats --remote`, `vm up` (cold launch or wake), `vm down`, `vm pin`, and `vm reconcile` (when waking or rolling over active pins). Run `cursor-use doctor --json` first; if `AUTH_REQUIRED` is returned, ask the user to set `CURSOR_API_KEY` in the calling environment (never write it to config files or prompts).
+   - **Zero-Key Stateless Data-Plane & local commands (no `CURSOR_API_KEY` needed)**: `skill`, `capabilities`, `receipts *`, `stats` (local), `--dry-run`, `vm unpin`, `vm reconcile` (when `activePinCount === 0`), and — on any Tailnet host configured with `vm.tailscaleTag` in `~/.cursor-use/config.json` — `vm list`, `vm exec`, `vm push`, `vm pull` (over SSH), and `vm ssh` against already-leased (`leased: true`) warm Cloud VMs. On a zero-key data-plane host, skip `doctor` and run `cursor-use vm list --json` directly.
+3. On control-plane tasks, call `models`, `repos`, and `envs show --name <env> --json` (or `envs list --json`) once if the task needs them. Call `repos` at most once per task.
 
 If the binary is missing, install from this repository's README.
 
@@ -38,7 +49,7 @@ For unattended Dagu steps, CI helpers, or ephemeral sandbox jobs that should lau
 
 ```sh
 cursor-use run \
-  --env common \
+  --env <env-name> \
   --model @worker \
   --prompt-file <task-file> \
   --request-id <request-id> \
@@ -54,10 +65,10 @@ cursor-use run \
 
 ## Warm Cloud VM mode & Autonomous Keeper (`cursor-use vm`)
 
-Cursor Hosted Firecracker VMs freeze RAM + Disk strictly 15 minutes (`900s`) after a Run ends, single Runs have a 24h (`86400s`) hard timeout, and out-of-band SSH alone does not reset the freeze timer. Use `cursor-use vm` for lease-locked warm Cloud VMs, persistent `--name` / `--label` identity, 4-tier freeze confidence, and autonomous multi-day keep-alive at **0 LLM tokens** over Tailscale SSH (with low-latency US East `svc:magpie-us` Tailscale Service routing or control-plane/S3 fallback if Tailscale is absent):
+Cursor Hosted Firecracker VMs freeze RAM + Disk strictly 15 minutes (`900s`) after a Run ends, single Runs have a 24h (`86400s`) hard timeout, and out-of-band SSH alone does not reset the freeze timer. Use `cursor-use vm` for lease-locked warm Cloud VMs, persistent `--name` / `--label` identity, multi-VM Tailscale clusters, 4-tier freeze confidence, and autonomous multi-day keep-alive at **0 LLM tokens** over Tailscale SSH (with graceful fallback to `control-plane-only` / S3 artifacts if Tailscale is absent):
 
 ```sh
-cursor-use vm up --env common --name builder --label role=ci,tier=us-east --ttl 3600 --request-id <req-id> --json
+cursor-use vm up --env <env-name> --name builder --label role=ci,cluster=build --ttl 3600 --request-id <req-id> --json
 cursor-use vm list --name builder --label role=ci --json
 cursor-use vm push --name builder ./local-dir /tmp/remote-dir --json
 cursor-use vm exec --name builder --cwd /tmp/remote-dir -- bun test
@@ -70,13 +81,14 @@ cursor-use vm down --name builder --pull-artifacts ./out --archive --json
 ```
 
 - **Persistent Identity (`~/.cursor-use-vm.json`)**: `--name` (`[a-z0-9._-]`, 1-63 chars) and `--label key=val` persist inside `$HOME/.cursor-use-vm.json` (`0600`, symlink-guarded atomic writes) alongside `/tmp/cursor-use-lease.json`, surviving `/tmp` wipes, Firecracker thaws, and Tailscale IP changes. Duplicate live names fail closed with `DUPLICATE_VM_NAME` / `AMBIGUOUS_VM_NAME`.
-- **Zero-Extra-Turn 24h Hold (`WAITING_FOR_BACKGROUND_WORK`)**: `vm up` runs `@flash` (when `modelRoles.flash` is configured) with a foreground-once hold loop; when Cursor's terminal tool auto-backgrounds after 10m (`TIMEOUT_BEHAVIOR_BACKGROUND`), the agent replies once and holds in `WAITING_FOR_BACKGROUND_WORK` up to 24h with zero extra LLM turns.
+- **Zero-Extra-Turn 24h Hold & Dual-Track Discipline (`WAITING_FOR_BACKGROUND_WORK`)**: `vm up` runs `@flash` (when `modelRoles.flash` is configured) with a foreground-once hold loop; when Cursor's terminal tool auto-backgrounds after 10m (`TIMEOUT_BEHAVIOR_BACKGROUND`), the agent replies once and holds in `WAITING_FOR_BACKGROUND_WORK` up to 24h with zero extra LLM turns. While leased, **do not converse with the internal `@flash` placeholder session** — drive all compilation, distributed jobs, and external coding agents over Tailscale SSH / `rsync`. If you later want a Cursor coding model to take over the same Agent, run `cursor-use vm down --name <vm-name> --json` (without `--archive`) to release the lock in seconds, then send `cursor-use agents follow-up`.
+- **Multi-VM Clusters & Inter-VM Mesh**: Launch multiple independent named VMs concurrently with distinct `--name`, `--label`, and `--request-id` values (cryptographic `leaseNonce` verification prevents cross-talk during parallel cold boots, and omitting `--name`/`--agent-id` when multiple VMs are online fails closed with `AMBIGUOUS_VM`). When the environment snapshot configures Tailscale SSH (`ProxyCommand tailscale nc %h %p`) and Tailnet ACLs allow peer traffic on the cloud tag, leased VMs can `ssh` and `rsync` directly between each other by Tailscale IP or MagicDNS name and route outbound model/API traffic through a regional Tailscale Service gateway via local SOCKS5.
 - **4-Tier Freeze Confidence (`vm list`)**: Every discovered VM reports `runAgeSeconds`, `pinned`, `estimatedFreezeAt`, `estimatedFreezeInSeconds`, and deterministic `freezeStage` / `freezeConfidence`: `LOCKED` (`low`, >10m effective lock left), `LEASE_EXPIRING` (`medium`, <=10m left on TTL or 24h hard cap), `HOT_IDLE` (`high`, >5m left in 15m post-run hot-idle window), and `FREEZE_IMMINENT` (`critical`, <=5m before freeze or offline).
 - **Autonomous Keeper (`vm pin / unpin / reconcile`)**:
   - `vm pin` records an active `vm_pins` entry in SQLite (`--ttl 3600`, `--max-hours 72`, `--rollover-after 84600`) and immediately 0-token hot-extends over SSH if the VM is `LEASE_EXPIRING` (`<600s` left).
-  - `vm reconcile` short-circuits immediately with **0 network / 0 Tailscale / 0 Cursor API calls** when `activePinCount === 0`, making cron/Dagu ticks (`cursor-vm-keeper`) completely free when idle.
+  - `vm reconcile` short-circuits immediately with **0 network / 0 Tailscale / 0 Cursor API calls** when `activePinCount === 0`, making 5-minute cron/scheduler ticks completely free when idle.
   - For active pins, `vm reconcile` automatically expires pins past `--max-hours` (`expired-max-hours`), performs 0-token SSH hot-extensions (`extended`), re-locks `HOT_IDLE` or wakes offline/frozen VMs (`woken`), and executes **23.5h Seamless Epoch Rollover** (`rolled-over` when `runAgeSeconds >= rolloverAfter`: removes `.expires` + stamps `idleSinceEpoch` over SSH, waits for the old `@flash` run to exit inside the 15m hot window, dispatches 1 fresh `@flash` `follow-up`, and stamps a fresh `startedAtEpoch` without losing the live VM or IP).
-  - `vm down --archive` and `agents delete --confirm` automatically unpin the VM so the keeper never re-wakes an intentionally archived or deleted VM. For US East Cloud VMs (`iad`), route inside-VM gateway/MCP traffic over `svc:magpie-us` on the Tailnet (`tag:cursor-cloud`) for sub-25ms regional round-trips.
+  - `vm down --archive` and `agents delete --confirm` automatically unpin the VM so the keeper never re-wakes an intentionally archived or deleted VM.
 
 ## Granular launch & modelRoles
 
@@ -113,8 +125,8 @@ Follow-up returns a new `runId`. Follow-up while busy is never queued (`409` `pr
 
 ```sh
 cursor-use envs list --json
-cursor-use envs show --name common --json
-cursor-use envs rebuild --name common --wait --json
+cursor-use envs show --name <env-name> --json
+cursor-use envs rebuild --name <env-name> --wait --json
 cursor-use artifacts download --agent-id <bc-id> --path <artifact-path> --output <new-file> --json
 cursor-use stats --days 30 --remote --json
 ```

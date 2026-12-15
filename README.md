@@ -35,13 +35,13 @@ Cursor Cloud Agents already run in the cloud. A terminal still needs a way to:
   - Persistent `--name` and `--label key=val` identity written atomically to `~/.cursor-use-vm.json` so stateless cross-machine discovery survives Firecracker thaws, `/tmp` wipes, and Tailscale IP rotations
   - Zero-extra-turn 24h lease hold via `WAITING_FOR_BACKGROUND_WORK` when Cursor auto-backgrounds the foreground hold loop after 10 minutes
   - Deterministic 4-tier freeze confidence in `vm list` (`LOCKED`, `LEASE_EXPIRING`, `HOT_IDLE`, `FREEZE_IMMINENT`) combining remaining lease TTL, the 24h single-run hard cap, and the 15-minute post-run Firecracker hot-idle window
-  - Autonomous keeper (`vm pin`, `vm unpin`, `vm reconcile`) with 0-token/0-network fast short-circuit when 0 VMs are pinned, 0-token SSH hot-extension, automatic thaw/wake, and seamless 23.5h (`84600s`) Epoch Rollover across multi-day `--max-hours` lifecycles (ready for US East `svc:magpie-us` Tailscale Service topologies)
+  - Autonomous keeper (`vm pin`, `vm unpin`, `vm reconcile`) with 0-token/0-network fast short-circuit when 0 VMs are pinned, 0-token SSH hot-extension, automatic thaw/wake, and seamless 23.5h (`84600s`) Epoch Rollover across multi-day `--max-hours` lifecycles (ready for regional Tailscale Service LLM gateway topologies)
   - 0-token `vm exec` and `rsync`/`scp` transfers with sliding-lease renewal, plus graceful fallback to control-plane/S3 artifacts when Tailscale is absent
 - Local SQLite receipts and `vm_pins`, including recovery when the submit result is unknown
 - Authoritative `envs list/show/rebuild`, PR targeting (`--pr`, mainline-guarded `--push-to-ref`), and OMP-style `modelRoles` (`@worker`, `@reviewer`, `@flash`, `:high`)
 - Per-run (`runs stream`) and cross-run (`agents stream`) SSE event streaming with bounded reconnects and `--after-event` / `--cursor` resume
 - Usage, cost `stats`, artifact listing, and artifact downloads that check size and SHA-256
-- A skill file that tells another agent how to call this CLI
+- A built-in CLI skill (`cursor-use skill` / `cursor-use skill --install`) locked to the installed binary version
 
 ## How it works
 
@@ -62,7 +62,7 @@ cursor-use --version
 cursor-use capabilities --json
 ```
 
-Use `0.5.0` or later (`0.2.1` contains workspace `catalog:` dependency references and will not install).
+Use `0.5.1` or later (`0.2.1` contains workspace `catalog:` dependency references and will not install).
 
 From source:
 
@@ -109,7 +109,7 @@ cursor-use agents follow-up --agent-id <bc-id> --prompt "Add the missing edge ca
 For persistent named warm Cloud VMs and multi-day keeper lifecycles:
 
 ```sh
-cursor-use vm up --env common --name builder --label role=ci,region=us-east --ttl 3600 --request-id vm-builder-01 --json
+cursor-use vm up --env <env-name> --name builder --label role=ci,region=us-east --ttl 3600 --request-id vm-builder-01 --json
 cursor-use vm list --label role=ci --json
 cursor-use vm exec --name builder -- bun test
 cursor-use vm pin --name builder --ttl 3600 --max-hours 72 --json
@@ -132,7 +132,15 @@ Local receipts and `vm_pins` default to `~/.local/state/cursor-use/state.sqlite`
 
 ## Agent skill
 
-To let another coding agent operate this CLI, install or link [skills/cursor-use/SKILL.md](skills/cursor-use/SKILL.md) with that host's own rules. Cursor, Claude, and other hosts will not find this skill by themselves.
+`cursor-use` embeds [skills/cursor-use/SKILL.md](skills/cursor-use/SKILL.md) directly inside the built CLI and standalone compiled binaries so agents always read instructions matching the exact installed CLI version:
+
+```sh
+cursor-use skill
+cursor-use skill --path
+cursor-use skill --install --dest ~/.agents/skills --json
+```
+
+`--install` refuses to overwrite an unmanaged directory or external skill-manager symlink unless `--force` is passed.
 
 ## Safety
 

@@ -2,7 +2,7 @@ import { Cause, Console, Effect, Exit, FileSystem, Option, Schema } from "effect
 import { Argument, CliConfig, Command, Flag, GlobalFlag } from "effect/unstable/cli";
 import { name, version } from "../package.json";
 import { Fault } from "./errors.ts";
-import { respond, writeJson } from "./output.ts";
+import { respond, writeJson, writeText } from "./output.ts";
 import { ReceiptStore } from "./receipts.ts";
 import * as operations from "./operations.ts";
 import { previewRunTask, runTask } from "./run-task.ts";
@@ -11,6 +11,7 @@ import { downloadArtifact } from "./artifact-download.ts";
 import { ModelParam } from "./schemas.ts";
 import { loadUserConfig } from "./config.ts";
 import * as vmOps from "./vm.ts";
+import { getEmbeddedSkill, installBundledSkill, resolveBundledSkillPath, uninstallBundledSkill } from "./skill.ts";
 
 const optionalString = (name: string) => Flag.string(name).pipe(Flag.optional);
 const id = Flag.string("agent-id");
@@ -499,10 +500,43 @@ const vmCommand = Command.make("vm").pipe(
   ]),
 );
 
-const command = Command.make(name).pipe(
+const rootCommand = Command.make(name).pipe(
   Command.withDescription("Control Cursor Cloud Agents with recoverable requests and JSON results."),
   Command.withSharedFlags({ json: Flag.boolean("json").pipe(Flag.withDescription("JSON is the default for business commands.")) }),
+);
+
+const skillCommand = Command.make("skill", {
+  path: Flag.boolean("path").pipe(Flag.withDescription("Print filesystem path to bundled SKILL.md (materializing a read-only cache copy for standalone compiled binaries).")),
+  install: Flag.boolean("install").pipe(Flag.withDescription("Install bundled cursor-use skill into host skills directory.")),
+  uninstall: Flag.boolean("uninstall").pipe(Flag.withDescription("Remove cursor-use-managed skill directory from host skills directory.")),
+  dest: optionalString("dest").pipe(Flag.withDescription("Target skills directory for --install/--uninstall (default: ~/.agents/skills).")),
+  force: Flag.boolean("force").pipe(Flag.withDescription("Replace or remove an existing unmanaged or symlinked skill entry on --install/--uninstall.")),
+}, (args) => Effect.gen(function* () {
+  const { json } = yield* rootCommand;
+  const modeCount = Number(args.path) + Number(args.install) + Number(args.uninstall);
+  if (modeCount > 1) {
+    return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "Pass at most one of --path, --install, or --uninstall." }));
+  }
+  if (!args.install && !args.uninstall && (Option.isSome(args.dest) || args.force)) {
+    return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "--dest and --force apply only with --install or --uninstall." }));
+  }
+  if (args.install) {
+    return yield* respond(installBundledSkill({ dest: optional(args.dest), force: args.force }));
+  }
+  if (args.uninstall) {
+    return yield* respond(uninstallBundledSkill({ dest: optional(args.dest), force: args.force }));
+  }
+  if (args.path) {
+    const info = yield* resolveBundledSkillPath();
+    return yield* json ? writeJson({ ok: true, data: info }) : writeText(info.path);
+  }
+  const info = getEmbeddedSkill();
+  return yield* json ? writeJson({ ok: true, data: info }) : writeText(info.content);
+})).pipe(Command.withDescription("Print or install the built-in cursor-use agent skill shipped with this CLI binary."));
+
+const command = rootCommand.pipe(
   Command.withSubcommands([
+    skillCommand,
     Command.make("capabilities", {}, () => respond(Effect.succeed(operations.capabilities))),
     Command.make("doctor", {}, () => respond(Effect.gen(function* () { return { identity: yield* operations.whoami(), runtime: { bun: Bun.version, version }, capabilities: operations.capabilities }; }))),
     Command.make("models", {}, () => respond(operations.models())),

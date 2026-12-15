@@ -1,4 +1,16 @@
 import { expect, test } from "bun:test";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Effect } from "effect";
+import { version } from "../package.json";
+import {
+  getEmbeddedSkill,
+  installBundledSkill,
+  resolveBundledSkillPath,
+  SKILL_MARKER_FILENAME,
+  uninstallBundledSkill,
+} from "../src/skill.ts";
 
 test("the shipped skill has parseable discovery metadata", async () => {
   const text = await Bun.file(new URL("../skills/cursor-use/SKILL.md", import.meta.url)).text();
@@ -11,8 +23,12 @@ test("the shipped skill has parseable discovery metadata", async () => {
   expect(metadata.description.length).toBeGreaterThan(80);
 });
 
-test("the skill matches shipped busy follow-up, env git, empty-result, and v0.5.0 VM keeper behavior", async () => {
+test("the skill matches shipped CLI contract, zero-key data plane, multi-VM mesh, and public sanitization rules", async () => {
   const text = await Bun.file(new URL("../skills/cursor-use/SKILL.md", import.meta.url)).text();
+  const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
+  expect(getEmbeddedSkill().content).toBe(text);
+  expect(getEmbeddedSkill().version).toBe(version);
+  expect(text).toContain("cursor-use skill");
   expect(text).toContain("cursor-use run");
   expect(text).toContain("agents follow-up");
   expect(text).toContain("--wait");
@@ -31,5 +47,106 @@ test("the skill matches shipped busy follow-up, env git, empty-result, and v0.5.
   expect(text).toContain("vm reconcile");
   expect(text).toContain("~/.cursor-use-vm.json");
   expect(text).toContain("WAITING_FOR_BACKGROUND_WORK");
-  expect(text).toContain("svc:magpie-us");
+  expect(text).toContain("Zero-Key Stateless Data-Plane");
+  expect(text).toContain("Multi-VM Clusters & Inter-VM Mesh");
+  expect(text).not.toContain("magpie-us");
+  expect(text).not.toContain("tail9146e0");
+  expect(readme).not.toContain("magpie-us");
+  expect(readme).not.toContain("tail9146e0");
+});
+
+test("installBundledSkill and uninstallBundledSkill protect unmanaged dirs and external symlinks unless --force is passed", async () => {
+  const sandbox = mkdtempSync(join(tmpdir(), "cursor-use-skill-unit-"));
+  try {
+    const dest = join(sandbox, "skills");
+
+    const pathInfo = await Effect.runPromise(resolveBundledSkillPath());
+    expect(existsSync(pathInfo.path)).toBe(true);
+    expect(readFileSync(pathInfo.path, "utf8")).toBe(getEmbeddedSkill().content);
+
+    const first = await Effect.runPromise(installBundledSkill({ dest }));
+    expect(first.action).toBe("installed");
+    expect(readFileSync(first.skillFile, "utf8")).toBe(getEmbeddedSkill().content);
+    expect(existsSync(join(first.targetDir, SKILL_MARKER_FILENAME))).toBe(true);
+
+    const second = await Effect.runPromise(installBundledSkill({ dest }));
+    expect(second.action).toBe("updated");
+
+    const removed = await Effect.runPromise(uninstallBundledSkill({ dest }));
+    expect(removed.action).toBe("uninstalled");
+    expect(removed.removed).toBe(true);
+    expect(existsSync(first.targetDir)).toBe(false);
+
+    const noop = await Effect.runPromise(uninstallBundledSkill({ dest }));
+    expect(noop.action).toBe("noop");
+    expect(noop.removed).toBe(false);
+
+    // Foreign symlink (e.g. managed by external skill manager) must not be clobbered without --force.
+    const externalStoreDir = join(sandbox, "external-store");
+    mkdirSync(externalStoreDir, { recursive: true });
+    const externalSkillMd = join(externalStoreDir, "SKILL.md");
+    writeFileSync(externalSkillMd, "# external managed\n");
+    symlinkSync(externalStoreDir, join(dest, "cursor-use"));
+
+    await expect(Effect.runPromise(installBundledSkill({ dest }))).rejects.toMatchObject({ code: "SKILL_DEST_EXISTS" });
+    await expect(Effect.runPromise(uninstallBundledSkill({ dest }))).rejects.toMatchObject({ code: "SKILL_NOT_MANAGED" });
+    expect(readFileSync(externalSkillMd, "utf8")).toBe("# external managed\n");
+
+    // --force replaces only the symlink itself without mutating the external store target!
+    const forced = await Effect.runPromise(installBundledSkill({ dest, force: true }));
+    expect(forced.action).toBe("installed");
+    expect(forced.forced).toBe(true);
+    expect(lstatSync(forced.targetDir).isSymbolicLink()).toBe(false);
+    expect(readFileSync(externalSkillMd, "utf8")).toBe("# external managed\n");
+    expect(readFileSync(forced.skillFile, "utf8")).toBe(getEmbeddedSkill().content);
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("standalone bun build --compile binary embeds SKILL.md and materializes a real filesystem --path outside /$bunfs", () => {
+  const sandbox = mkdtempSync(join(tmpdir(), "cursor-use-compiled-skill-"));
+  try {
+    const binPath = join(sandbox, "cursor-use-standalone");
+    const homeDir = join(sandbox, "home");
+    mkdirSync(homeDir, { recursive: true });
+
+    const compile = Bun.spawnSync([
+      process.execPath,
+      "build",
+      "--compile",
+      new URL("../src/main.ts", import.meta.url).pathname,
+      "--outfile",
+      binPath,
+    ], { stdout: "pipe", stderr: "pipe" });
+    expect(compile.exitCode).toBe(0);
+
+    const showRun = Bun.spawnSync([binPath, "skill"], {
+      cwd: sandbox,
+      env: { HOME: homeDir, PATH: "/usr/bin:/bin", NO_COLOR: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(showRun.exitCode).toBe(0);
+    expect(new TextDecoder().decode(showRun.stdout)).toBe(getEmbeddedSkill().content);
+
+    const pathRun = Bun.spawnSync([binPath, "skill", "--path", "--json"], {
+      cwd: sandbox,
+      env: { HOME: homeDir, PATH: "/usr/bin:/bin", NO_COLOR: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(pathRun.exitCode).toBe(0);
+    const parsed = JSON.parse(new TextDecoder().decode(pathRun.stdout)) as {
+      ok: boolean;
+      data: { path: string; source: string; version: string };
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.data.source).toBe("materialized-cache");
+    expect(parsed.data.path.includes("/$bunfs/")).toBe(false);
+    expect(existsSync(parsed.data.path)).toBe(true);
+    expect(readFileSync(parsed.data.path, "utf8")).toBe(getEmbeddedSkill().content);
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
 });

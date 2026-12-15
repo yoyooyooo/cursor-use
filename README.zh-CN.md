@@ -31,12 +31,12 @@ Cursor Cloud Agents 已经在云端跑。终端这边还缺一套办法：
 ## 主要能力
 
 - 一体式 `run`（发车、等待、拉取产物、完活归档）及细粒度创建、续派、`steer` 纠偏、归档、等待、取消、查结果
-- 租约保活热云主机 `cursor-use vm`（`up`/`list`/`exec`/`push`/`pull`/`ssh`/`down`）：锁定云端 VM 跨过 15 分钟 Firecracker 休眠窗口，基于 Tailscale Tag 跨机器零 ID 自动发现，走原生 Tailscale SSH 零 Token 跑命令与 `rsync`/`scp` 传文件（未配 Tailscale 时自动降级至控制面与 S3 产物）
-- 本地 SQLite 回执，提交结果不明时也能恢复
+- 租约保活热云主机集群 `cursor-use vm`（`up`/`list`/`exec`/`push`/`pull`/`ssh`/`down`/`pin`/`unpin`/`reconcile`）：`~/.cursor-use-vm.json` 跨休眠与换 IP 持久化 `--name`/`--label` 命名、24h 零额外 Turn 守锁、四档确定性冻结置信度预测、23.5h 无缝换班保活、基于 Tailscale Tag 的零密钥跨机无状态发现与多机免参 SSH/`rsync` 协同（未配 Tailscale 时自动降级至控制面与 S3 产物）
+- 本地 SQLite 回执与 `vm_pins` 托管账本，提交结果不明时也能恢复
 - 官方权威 `envs list/show/rebuild`、PR 靶向（`--pr` 与主干保护 `--push-to-ref`）及 OMP 同构 `modelRoles`（`@worker`、`@reviewer`、`@flash`、`:high`）
 - 单轮 `runs stream` 与跨轮 `agents stream` SSE 事件流，支持断线重连与 `--after-event` / `--cursor` 续读
 - 用量、`stats` 算力统计、产物列表，以及按大小和 SHA-256 校验的下载
-- 一份 skill，告诉外部 Agent 怎么调用这套 CLI
+- 编译期内嵌于 CLI 与单文件二进制的同版 Agent Skill（`cursor-use skill` / `cursor-use skill --install`）
 
 ## 工作原理
 
@@ -57,7 +57,7 @@ cursor-use --version
 cursor-use capabilities --json
 ```
 
-请安装 `0.4.0` 或更高版本（`0.2.1` 的依赖仍是 workspace `catalog:`，装不上）。
+请安装 `0.5.1` 或更高版本（`0.2.1` 的依赖仍是 workspace `catalog:`，装不上）。
 
 从源码安装：
 
@@ -115,7 +115,15 @@ cursor-use agents follow-up --agent-id <bc-id> --prompt "Add the missing edge ca
 
 ## Agent skill
 
-要让另一个 Coding Agent 操作这套 CLI，按那个宿主自己的规则安装或链接 [skills/cursor-use/SKILL.md](skills/cursor-use/SKILL.md)。Cursor、Claude 和其他宿主不会自己找到这份 skill。
+`cursor-use` 将 [skills/cursor-use/SKILL.md](skills/cursor-use/SKILL.md) 在编译期直接内嵌进 CLI 与单文件可执行二进制中，确保外部 Agent 读取的说明书与本机二进制版本严格锁死：
+
+```sh
+cursor-use skill
+cursor-use skill --path
+cursor-use skill --install --dest ~/.agents/skills --json
+```
+
+若目标路径已存在非 `cursor-use` 管理的目录或外部技能管理器软链，`--install` 与 `--uninstall` 默认拒绝覆盖（显式传 `--force` 才会替换）。
 
 ## 安全
 
