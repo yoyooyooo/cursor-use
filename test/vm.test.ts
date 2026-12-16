@@ -761,8 +761,8 @@ test("S2: validateVmName, parseVmLabels, persistent ~/.cursor-use-vm.json across
     expect(err).toMatchObject({ code: "INVALID_INPUT" });
   }
 
-  const parsedLabels = await Effect.runPromise(parseVmLabels(["role=ci,region=us-east", "svc=svc:magpie-us/@prod"]));
-  expect(parsedLabels).toEqual({ role: "ci", region: "us-east", svc: "svc:magpie-us/@prod" });
+  const parsedLabels = await Effect.runPromise(parseVmLabels(["role=ci,region=us-east", "svc=svc:llm-gateway/@prod"]));
+  expect(parsedLabels).toEqual({ role: "ci", region: "us-east", svc: "svc:llm-gateway/@prod" });
   for (const badLabels of [[""], ["noequals"], ["BadKey=val"], ["key="], ["key=space bad"]]) {
     let err: unknown;
     try { await Effect.runPromise(parseVmLabels(badLabels)); } catch (e) { err = e; }
@@ -772,14 +772,14 @@ test("S2: validateVmName, parseVmLabels, persistent ~/.cursor-use-vm.json across
   const prompt = buildVmLeasePrompt({
     ttlSeconds: 3600,
     nonce: "11111111-2222-3333-4444-555555555555",
-    vmName: "magpie-builder",
+    vmName: "pool-builder",
     labels: { tier: "us-east", role: "keeper" },
   });
   expect(prompt).toContain("WAITING_FOR_BACKGROUND_WORK");
   expect(prompt).toContain("TIMEOUT_BEHAVIOR_BACKGROUND");
   expect(prompt).toContain("is_background: false");
   expect(prompt).toContain("timeout: 84600000");
-  expect(prompt).toContain('"vmName":"magpie-builder"');
+  expect(prompt).toContain('"vmName":"pool-builder"');
 
   const home = mkdtempSync(join(tmpdir(), "cursor-use-s2-home-"));
   mkdirSync(join(home, ".cursor-use"));
@@ -924,7 +924,7 @@ test("S2 real /bin/sh (dash) execution: generated lease init, probe, stamp, idle
       environmentName: "common",
       target: "common",
       vmName: "dash-vm",
-      labels: { role: "ci", svc: "svc:magpie-us" },
+      labels: { role: "ci", svc: "svc:llm-gateway" },
     });
     const initBlock = prompt.match(/```bash\n([\s\S]*?)\n```/)?.[1];
     expect(initBlock).toBeDefined();
@@ -955,7 +955,7 @@ test("S2 real /bin/sh (dash) execution: generated lease init, probe, stamp, idle
       version: 1,
       agentId: "bc-dash-test",
       vmName: "dash-vm",
-      labels: { role: "ci", svc: "svc:magpie-us" },
+      labels: { role: "ci", svc: "svc:llm-gateway" },
       ttlSeconds: 1800,
     });
     const originalStartedAt = parsedPersist.startedAtEpoch as number;
@@ -1009,7 +1009,7 @@ test("S2 real /bin/sh (dash) execution: generated lease init, probe, stamp, idle
     expect(listed1.items[0]).toMatchObject({
       agentId: "bc-dash-test",
       vmName: "dash-vm",
-      labels: { role: "ci", svc: "svc:magpie-us" },
+      labels: { role: "ci", svc: "svc:llm-gateway" },
       leased: true,
       freezeStage: "LOCKED",
     });
@@ -1020,11 +1020,11 @@ test("S2 real /bin/sh (dash) execution: generated lease init, probe, stamp, idle
       mode: "extended",
       ttlSeconds: 3600,
       vmName: "dash-vm",
-      labels: { role: "ci", svc: "svc:magpie-us", extra: "ok" },
+      labels: { role: "ci", svc: "svc:llm-gateway", extra: "ok" },
     });
     const afterStampPersist = JSON.parse(readFileSync(persistFile, "utf8")) as Record<string, unknown>;
     expect(afterStampPersist.startedAtEpoch).toBe(originalStartedAt);
-    expect(afterStampPersist.labels).toEqual({ role: "ci", svc: "svc:magpie-us", extra: "ok" });
+    expect(afterStampPersist.labels).toEqual({ role: "ci", svc: "svc:llm-gateway", extra: "ok" });
 
     // Real /bin/sh buildIdleReleaseRemoteCommand via vmDown removes .expires and stamps idleSinceEpoch!
     const downed = await runWithRealSh(vmDown({ name: "dash-vm" }));
@@ -1207,7 +1207,7 @@ test("S3 US-09 & US-10: vm pin/unpin, 0-pin fast short-circuit, 0-token hot exte
   const up = await h.run(vmUp({
     env: "common",
     name: "keeper-main",
-    labels: ["tier=us-east", "gateway=svc:magpie-us"],
+    labels: ["tier=us-east", "gateway=svc:llm-gateway"],
     ttlSeconds: 1800,
     requestId: "req-keeper-1",
   }));
@@ -2052,9 +2052,9 @@ test("v0.6.2: 60s cold-boot Tailscale readiness window, requestId live fallback 
   const agentId = launched.agentId;
 
   // Tailscale peer finishes OAuth join a few seconds later with requestId in /tmp/cursor-use-lease.json and empty agentId
-  h.peers.push({ ip: "100.126.6.125", hostName: "cursor-cloud-late", online: true, tags: ["tag:cursor-cloud"] });
-  h.ensureHostFiles("100.126.6.125").set(VM_LEASE_EXPIRES_PATH, String(t0 + 3600));
-  h.ensureHostFiles("100.126.6.125").set(
+  h.peers.push({ ip: "100.64.0.125", hostName: "cursor-cloud-late", online: true, tags: ["tag:cursor-cloud"] });
+  h.ensureHostFiles("100.64.0.125").set(VM_LEASE_EXPIRES_PATH, String(t0 + 3600));
+  h.ensureHostFiles("100.64.0.125").set(
     VM_LEASE_JSON_PATH,
     JSON.stringify({
       version: 1,
@@ -2075,17 +2075,17 @@ test("v0.6.2: 60s cold-boot Tailscale readiness window, requestId live fallback 
 
   // 1. --agent-id resolves the live Tailscale VM via requestId correlation even before reconcile!
   const execRes = await h.run(vmExec({ agentId, argv: ["echo", "ok"] }));
-  expect(execRes).toMatchObject({ agentId, host: "100.126.6.125", exitCode: 0 });
+  expect(execRes).toMatchObject({ agentId, host: "100.64.0.125", exitCode: 0 });
 
   // 2. Pinning + healthy reconcile backfills agentId onto disk and host into SQLite receipts + vm_pins!
   await h.run(vmPin({ agentId, ttlSeconds: 3600, maxHours: 25 }));
   const rec = await h.run(vmReconcile());
   expect(rec.items[0]).toMatchObject({ agentId, vmName: "canary-24h", action: "healthy" });
-  const diskJson = JSON.parse(h.ensureHostFiles("100.126.6.125").get(VM_LEASE_JSON_PATH) ?? "{}") as Record<string, unknown>;
+  const diskJson = JSON.parse(h.ensureHostFiles("100.64.0.125").get(VM_LEASE_JSON_PATH) ?? "{}") as Record<string, unknown>;
   expect(diskJson.agentId).toBe(agentId);
-  expect(diskJson.host).toBe("100.126.6.125");
+  expect(diskJson.host).toBe("100.64.0.125");
   const savedPin = await Effect.runPromise(h.store.getPin(agentId));
-  expect(savedPin?.host).toBe("100.126.6.125");
+  expect(savedPin?.host).toBe("100.64.0.125");
   rmSync(home, { recursive: true, force: true });
 });
 
