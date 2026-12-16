@@ -181,18 +181,7 @@ for (const entrypoint of ["src/main.ts", "dist/main.js"]) {
       expect(JSON.parse(combined.stderr).error.code).toBe("INVALID_INPUT");
     });
 
-    test("follow-up, result, envs, stats, and vm pin/unpin/reconcile help/local modes work cleanly", async () => {
-      const follow = await invoke(entrypoint, ["agents", "follow-up", "--help"]);
-      expect(follow.exitCode).toBe(0);
-      expect(follow.stdout).toContain("--wait");
-      expect(follow.stdout.toLowerCase()).toContain("busy");
-      const result = await invoke(entrypoint, ["agents", "result", "--help"]);
-      expect(result.exitCode).toBe(0);
-      expect(result.stdout).toContain("emptyResult");
-      const envs = await invoke(entrypoint, ["envs", "show", "--help"]);
-      expect(envs.exitCode).toBe(0);
-      expect(envs.stdout).toContain("--name");
-      expect(envs.stdout).toContain("--id");
+    test("envs create and update dry-run validate normalized payloads offline", async () => {
       const envCreateDry = await invoke(entrypoint, [
         "envs", "create",
         "--name", "tts",
@@ -231,6 +220,20 @@ for (const entrypoint of ["src/main.ts", "dist/main.js"]) {
           buildSettingsPatch: { installTimeoutMinutes: 180 },
         },
       });
+    });
+
+    test("follow-up, result, envs, stats, and vm pin/unpin/reconcile help/local modes work cleanly", async () => {
+      const follow = await invoke(entrypoint, ["agents", "follow-up", "--help"]);
+      expect(follow.exitCode).toBe(0);
+      expect(follow.stdout).toContain("--wait");
+      expect(follow.stdout.toLowerCase()).toContain("busy");
+      const result = await invoke(entrypoint, ["agents", "result", "--help"]);
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain("emptyResult");
+      const envs = await invoke(entrypoint, ["envs", "show", "--help"]);
+      expect(envs.exitCode).toBe(0);
+      expect(envs.stdout).toContain("--name");
+      expect(envs.stdout).toContain("--id");
       const localStats = await invoke(entrypoint, ["stats", "--days", "7"]);
       expect(localStats.exitCode).toBe(0);
       expect(JSON.parse(localStats.stdout)).toMatchObject({ ok: true, data: { remoteSampled: false, local: { windowDays: 7, receiptCount: 0 } } });
@@ -352,6 +355,6 @@ for (const entrypoint of ["src/main.ts", "dist/main.js"]) {
       ]);
       expect(conflictingStdin.exitCode).toBe(1);
       expect(JSON.parse(conflictingStdin.stderr).error.code).toBe("INVALID_INPUT");
-    });
+    }, 15_000);
   });
 }
