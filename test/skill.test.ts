@@ -25,7 +25,6 @@ test("the shipped skill has parseable discovery metadata", async () => {
 
 test("the skill matches shipped CLI contract, zero-key data plane, multi-VM mesh, and public sanitization rules", async () => {
   const text = await Bun.file(new URL("../skills/cursor-use/SKILL.md", import.meta.url)).text();
-  const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
   expect(getEmbeddedSkill().content).toBe(text);
   expect(getEmbeddedSkill().version).toBe(version);
   expect(text).toContain("cursor-use skill");
@@ -56,12 +55,28 @@ test("the skill matches shipped CLI contract, zero-key data plane, multi-VM mesh
   expect(text).toContain("Data-plane routing & swarm topologies");
   expect(text).toContain("East-West vs. North-South Data Plane");
   expect(text).toContain("Autonomous Cloud Master + Pure-Compute Peer Swarm");
-  expect(text).not.toContain("magpie-us");
-  expect(text).not.toContain("tail9146e0");
-  expect(text).not.toContain("devSpace");
-  expect(text).not.toContain("ntn-skills");
-  expect(readme).not.toContain("magpie-us");
-  expect(readme).not.toContain("tail9146e0");
+
+  // Full tracked-repository public desensitization gate across src/, test/, skills/, docs/, and root manifests
+  const repoRoot = new URL("../", import.meta.url).pathname;
+  const ls = Bun.spawnSync(["git", "ls-files"], { cwd: repoRoot, stdout: "pipe", stderr: "pipe" });
+  expect(ls.exitCode).toBe(0);
+  const trackedFiles = new TextDecoder().decode(ls.stdout).split("\n").map((s) => s.trim()).filter(Boolean);
+  expect(trackedFiles.length).toBeGreaterThan(20);
+  const forbiddenTokens = [
+    ["mag", "pie"].join(""),
+    ["tail", "9146e0"].join(""),
+    ["dev", "Space"].join(""),
+    ["ntn-", "skills"].join(""),
+    ["phy", "jjy"].join(""),
+    ["imi", "le"].join(""),
+    ["100.126", ".6.125"].join(""),
+  ];
+  for (const relPath of trackedFiles) {
+    const fileText = readFileSync(join(repoRoot, relPath), "utf8");
+    for (const tok of forbiddenTokens) {
+      expect(fileText.toLowerCase().includes(tok.toLowerCase())).toBe(false);
+    }
+  }
 });
 
 test("installBundledSkill and uninstallBundledSkill protect unmanaged dirs and external symlinks unless --force is passed", async () => {
