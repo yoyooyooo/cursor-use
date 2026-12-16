@@ -6,6 +6,12 @@
 
 ## Unreleased
 
+## 0.6.4 - 2026-12-16
+
+- 新增陈旧 OpenSSH `ControlPersist` 复用套接字自愈：当幂等租约与发现探测（`probePeerOverSsh`、`stampVmLeaseOverSsh`、`bumpSlidingLeaseOverSsh`）遭遇挂起超时或复用断连时，自动执行 `ssh -O exit` 拆除僵死主连接并以 `-o ControlMaster=no -o ControlPath=none`（`disableMux: true`）单次无复用重试，消除跨洋 Tailscale 链路切换引发的假断连重锁。
+- `vm up` 与 `vm reconcile` 新增 `dead-ssh-active-run` 活锁二次保护：当重锁仅由前期 SSH 探测失败触发、且二次无复用 SSH 探测确认远端租约与云端活跃 Run 均健康在线时，直接走 0-Token SSH 热续租（`action: "extended"`），严禁误删 `.expires` 或误杀存活守锁进程。
+- `cursor-use vm exec` 与 `cursor-use vm cluster exec` 新增 `--stdin` 与 `--stdin-file <path>`（上限 16 MiB）标准输入透传，支持通过 SSH 管道向单机或全集群分片并发广播补丁、配置载荷或瞬态凭证，无需落盘或暴露于命令行参数。
+
 ## 0.6.3 - 2026-12-16
 
 - 修复跨数小时休眠唤醒后 `buildVmLeasePrompt` 的 Tailscale 就绪误判：改用 `tailscale status --peers=false --json` 校验本机 `BackendState == "Running"` 与 `Self.Online == true`（避免被 Tailnet 内其他在线节点的 `"Online": true` 误导而锁死已被控制面 GC 回收的旧临时 IP），并在唤醒后本机持续离线时自动调用 `ops/hosts/cursor-cloud/start/tailscale.sh`（含 `t+12s` 清理陈旧 `tailscaled.state` 重新申请 OAuth 临时节点）。
