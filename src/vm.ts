@@ -22,6 +22,7 @@ export const VM_LEASE_EXPIRING_THRESHOLD_SECONDS = 600;
 export const VM_FREEZE_IMMINENT_THRESHOLD_SECONDS = 300;
 export const DEFAULT_ROLLOVER_JITTER_WINDOW_SECONDS = 2_700;
 export const VM_PHANTOM_LEASE_CHECK_WINDOW_SECONDS = 1_800;
+export const VM_DEAD_SSH_RUN_GRACE_SECONDS = 120;
 export const VM_FOREGROUND_HOLD_TIMEOUT_MS = 84_600_000;
 
 export function computeRolloverJitterOffsetSeconds(
@@ -723,10 +724,27 @@ export function buildVmLeasePrompt(options: {
     "set -eu",
     "mkdir -p /opt/cursor/artifacts",
     "TS_IP=''",
+    "_ts_tries=0",
     "if command -v tailscale >/dev/null 2>&1; then",
     "  for _ in $(seq 1 60); do",
+    "    _ts_tries=$((_ts_tries + 1))",
     "    TS_IP=$(tailscale ip -4 2>/dev/null | head -n1 || true)",
-    "    if [ -n \"$TS_IP\" ] && tailscale status --json 2>/dev/null | grep -q '\"Online\": *true'; then break; fi",
+    "    _ts_self=$(tailscale status --peers=false --json 2>/dev/null || sudo -n tailscale --socket=/run/cursor-tailscale/tailscaled.sock status --peers=false --json 2>/dev/null || true)",
+    "    if [ -n \"$TS_IP\" ] && printf '%s' \"$_ts_self\" | grep -q '\"BackendState\": *\"Running\"' && printf '%s' \"$_ts_self\" | grep -q '\"Online\": *true'; then break; fi",
+    "    TS_IP=''",
+    "    if [ \"$_ts_tries\" = \"3\" ] || [ \"$_ts_tries\" = \"12\" ]; then",
+    "      for _ts_script in /agent/repos/agent-kit/ops/hosts/cursor-cloud/start/tailscale.sh /workspace/agent-kit/ops/hosts/cursor-cloud/start/tailscale.sh; do",
+    "        if [ -f \"$_ts_script\" ]; then",
+    "          if [ \"$_ts_tries\" = \"12\" ]; then",
+    "            sudo -n timeout 5 tailscale --socket=/run/cursor-tailscale/tailscaled.sock logout >/dev/null 2>&1 || true",
+    "            sudo -n pkill -f '/run/cursor-tailscale/tailscaled' >/dev/null 2>&1 || true",
+    "            sudo -n rm -f /run/cursor-tailscale/tailscaled.state /run/cursor-tailscale/tailscaled.sock >/dev/null 2>&1 || true",
+    "          fi",
+    "          bash \"$_ts_script\" >/dev/null 2>&1 || true",
+    "          break",
+    "        fi",
+    "      done",
+    "    fi",
     "    sleep 1",
     "  done",
     "fi",
@@ -2215,12 +2233,22 @@ export function vmUp(options: VmUpLaunchOptions) {
     if (agent.latestRunId) {
       const currentRun = yield* Effect.result(operations.getRun(agent.id, agent.latestRunId));
       if (currentRun._tag === "Success" && operations.activeRunStatuses.has(currentRun.success.status)) {
-        return yield* Effect.fail(new Fault({
-          code: "CONFLICT",
-          providerCode: "agent_busy",
-          message: "Agent has an active run without a live SSH lease file; cannot hot-extend without SSH or queue a follow-up while busy.",
-          details: { agentId: target.agentId, runId: currentRun.success.id, status: currentRun.success.status },
-        }));
+        if (options.forceRelock && !target.sshReachable) {
+          yield* operations.cancelRun(agent.id, currentRun.success.id);
+          const cancelDeadline = (yield* Clock.currentTimeMillis) + 15_000;
+          while ((yield* Clock.currentTimeMillis) < cancelDeadline) {
+            const polled = yield* Effect.option(operations.getRun(agent.id, currentRun.success.id));
+            if (polled._tag === "None" || !operations.activeRunStatuses.has(polled.value.status)) break;
+            yield* Effect.sleep(1_000);
+          }
+        } else {
+          return yield* Effect.fail(new Fault({
+            code: "CONFLICT",
+            providerCode: "agent_busy",
+            message: "Agent has an active run without a live SSH lease file; cannot hot-extend without SSH or queue a follow-up while busy.",
+            details: { agentId: target.agentId, runId: currentRun.success.id, status: currentRun.success.status },
+          }));
+        }
       }
     }
     // Waking via follow-up starts a brand-new run epoch; reset startedAtEpoch to the new run's start.
@@ -3189,7 +3217,7 @@ export type VmReconcileItem = {
   readonly agentId: string;
   readonly vmName?: string | undefined;
   readonly action: VmReconcileAction;
-  readonly reason?: "phantom-lease-idle" | undefined;
+  readonly reason?: "phantom-lease-idle" | "dead-ssh-active-run" | undefined;
   readonly freezeStage?: VmFreezeStage | undefined;
   readonly runAgeSeconds?: number | undefined;
   readonly expiresAtEpoch?: number | undefined;
@@ -3400,17 +3428,37 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
         });
 
       const reconcileOne: Effect.Effect<VmReconcileItem, Fault, CursorApi | ReceiptStore | VmTransport> = Effect.gen(function* () {
-        const shouldVerifyCloudRun = Boolean(sshVm && process.env.CURSOR_API_KEY)
+        const shouldVerifyCloudRun = Boolean(process.env.CURSOR_API_KEY)
           && (
-            !sshVm!.leased
-            || options.verifyAgent === true
-            || sshVm!.runAgeSeconds === undefined
-            || sshVm!.runAgeSeconds < VM_PHANTOM_LEASE_CHECK_WINDOW_SECONDS
+            (!sshVm && Boolean(pin.host))
+            || Boolean(
+              sshVm
+                && (
+                  !sshVm.leased
+                  || options.verifyAgent === true
+                  || sshVm.runAgeSeconds === undefined
+                  || sshVm.runAgeSeconds < VM_PHANTOM_LEASE_CHECK_WINDOW_SECONDS
+                ),
+            )
           );
         const cloudActivity = shouldVerifyCloudRun
           ? yield* inspectCloudRunActivity(pin.agentId)
           : { checked: false as const, active: true as const };
         const phantomLease = Boolean(sshVm && sshVm.leased && cloudActivity.checked && !cloudActivity.active);
+        const activeRunCreatedMs = "run" in cloudActivity && cloudActivity.run?.createdAt
+          ? Date.parse(cloudActivity.run.createdAt)
+          : Number.NaN;
+        const activeRunAgeSeconds = Number.isFinite(activeRunCreatedMs)
+          ? Math.max(0, nowEpoch - Math.floor(activeRunCreatedMs / 1000))
+          : undefined;
+        const deadSshActiveRun = Boolean(
+          !sshVm
+            && Boolean(pin.host)
+            && cloudActivity.checked
+            && cloudActivity.active
+            && activeRunAgeSeconds !== undefined
+            && activeRunAgeSeconds >= VM_DEAD_SSH_RUN_GRACE_SECONDS,
+        );
 
         // Step 4: Seamless 23.5h Epoch Rollover before Cursor's 24h single-run hard timeout.
         if (sshVm && !phantomLease && sshVm.runAgeSeconds !== undefined && sshVm.runAgeSeconds >= rolloverAfter) {
@@ -3573,11 +3621,18 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
           };
         }
 
-        // Step 6: Phantom-lease self-heal (disk .expires active while Cloud Agent is IDLE), HOT_IDLE, or offline/frozen recovery.
+        // Step 6: Phantom-lease self-heal (disk .expires active while Cloud Agent is IDLE), dead-SSH active-run self-heal, HOT_IDLE, or offline/frozen recovery.
+        const relockReason = phantomLease
+          ? ("phantom-lease-idle" as const)
+          : deadSshActiveRun
+            ? ("dead-ssh-active-run" as const)
+            : undefined;
         if (options.dryRun) {
           return phantomLease
             ? { ...makeDryRunItem(), freezeStage: "HOT_IDLE", reason: "phantom-lease-idle" }
-            : makeDryRunItem();
+            : deadSshActiveRun
+              ? { ...makeDryRunItem(), freezeStage: "FREEZE_IMMINENT", reason: "dead-ssh-active-run" }
+              : makeDryRunItem();
         }
         if (sshVm && !sshVm.leased) {
           if (cloudActivity.active) {
@@ -3597,7 +3652,7 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
           tailscaleTag,
           sshUser,
           skipDuplicateNameCheck: true,
-          ...(phantomLease ? { forceRelock: true } : {}),
+          ...(relockReason ? { forceRelock: true } : {}),
         });
         if (!("expiresAtEpoch" in woken)) {
           return yield* Effect.fail(new Fault({
@@ -3610,7 +3665,7 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
           agentId: pin.agentId,
           ...(vmName ? { vmName } : {}),
           action: "woken",
-          ...(phantomLease ? { reason: "phantom-lease-idle" as const } : {}),
+          ...(relockReason ? { reason: relockReason } : {}),
           freezeStage: "LOCKED",
           runAgeSeconds: 0,
           expiresAtEpoch: woken.expiresAtEpoch,

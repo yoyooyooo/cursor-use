@@ -70,6 +70,9 @@ function makeMockVmHarness(options: {
   let tailscalePeerCalls = 0;
 
   let activeRunStatus = "RUNNING";
+  let activeRunCreatedAt: string | undefined;
+  let nextWakeHostOverride: string | undefined;
+  let latestSeededHost: string | undefined;
   let agentStatus = options.initialAgentStatus ?? "ACTIVE";
   let latestAgentId = "bc-existing-vm";
   let latestRunId = "run-existing-1";
@@ -88,6 +91,7 @@ function makeMockVmHarness(options: {
     const ttl = ttlMatch?.[1] ? Number(ttlMatch[1]) : 1800;
 
     const actualHost = targetHostOverride ?? options.vmActualHost ?? (options.sshReachable === false ? "" : "100.88.1.9");
+    latestSeededHost = actualHost;
     if (actualHost) {
       const files = ensureHostFiles(actualHost);
       files.set(VM_LEASE_EXPIRES_PATH, String(nowEpoch + ttl));
@@ -181,7 +185,14 @@ function makeMockVmHarness(options: {
           const idx = peers.indexOf(matchingPeer);
           peers[idx] = { ...matchingPeer, online: true };
         }
-        extractNonceAndSeedVm(payload.prompt?.text ?? "", existingHost);
+        const chosenHost = nextWakeHostOverride ?? existingHost;
+        if (nextWakeHostOverride) {
+          if (!peers.some((p) => p.ip === nextWakeHostOverride)) {
+            peers.push({ ip: nextWakeHostOverride, hostName: "cursor-cloud-rejoined", online: true, tags: ["tag:cursor-cloud"] });
+          }
+          nextWakeHostOverride = undefined;
+        }
+        extractNonceAndSeedVm(payload.prompt?.text ?? "", chosenHost);
         return { run: { id: latestRunId, agentId: latestAgentId, status: activeRunStatus } };
       }
       if (method === "GET" && path.startsWith("/v1/agents/") && !path.slice("/v1/agents/".length).includes("/")) {
@@ -203,6 +214,7 @@ function makeMockVmHarness(options: {
           id: rId,
           agentId: agId,
           status: activeRunStatus,
+          ...(activeRunCreatedAt ? { createdAt: activeRunCreatedAt } : {}),
           result: activeRunStatus === "FINISHED" ? "VM lease released." : null,
         };
       }
@@ -230,7 +242,7 @@ function makeMockVmHarness(options: {
     events: () => {
       const hostIp = options.sseReadyHostOverride !== undefined
         ? options.sseReadyHostOverride
-        : (options.sshReachable === false ? "" : "100.88.1.9");
+        : (latestSeededHost ?? (options.sshReachable === false ? "" : "100.88.1.9"));
       const readyLine = `CURSOR_USE_VM_READY ${JSON.stringify({
         version: 1,
         nonce: latestNonce,
@@ -426,6 +438,8 @@ function makeMockVmHarness(options: {
       anchorWallMs = Date.now();
     },
     setActiveRunStatus: (s: string) => { activeRunStatus = s; },
+    setActiveRunCreatedAt: (iso: string | undefined) => { activeRunCreatedAt = iso; },
+    setNextWakeHostOverride: (ip: string | undefined) => { nextWakeHostOverride = ip; },
     setAgentStatus: (s: string) => { agentStatus = s; },
     getLatestIds: () => ({ agentId: latestAgentId, runId: latestRunId }),
     run,
@@ -2046,5 +2060,79 @@ test("v0.6.2: 60s cold-boot Tailscale readiness window, requestId live fallback 
   expect(diskJson.host).toBe("100.126.6.125");
   const savedPin = await Effect.runPromise(h.store.getPin(agentId));
   expect(savedPin?.host).toBe("100.126.6.125");
+  rmSync(home, { recursive: true, force: true });
+});
+
+
+test("v0.6.3: self-only Tailscale --peers=false check + post-thaw re-auth script and dead-SSH active-run reconcile self-healing", async () => {
+  const prompt = buildVmLeasePrompt({
+    ttlSeconds: 3600,
+    nonce: "33333333-4444-5555-6666-777777777777",
+    vmName: "canary-24h",
+  });
+  expect(prompt).toContain("tailscale status --peers=false --json");
+  expect(prompt).toContain("/agent/repos/agent-kit/ops/hosts/cursor-cloud/start/tailscale.sh");
+
+  const home = mkdtempSync(join(tmpdir(), "cursor-use-v063-home-"));
+  mkdirSync(join(home, ".cursor-use"), { recursive: true });
+  writeFileSync(
+    join(home, ".cursor-use", "config.json"),
+    JSON.stringify({ version: 2, vm: { tailscaleTag: "tag:cursor-cloud", sshUser: "ubuntu" } }),
+  );
+  const h = makeMockVmHarness({
+    home,
+    peers: [{ ip: "100.88.1.9", hostName: "canary-old", online: true, tags: ["tag:cursor-cloud"] }],
+  });
+  const t0 = h.getNowEpoch();
+  const launched = await h.run(vmUp({ env: "common", name: "canary-24h", ttlSeconds: 3600, requestId: "req-v063-1" }));
+  if ("dryRun" in launched || !("agentId" in launched) || typeof launched.agentId !== "string") {
+    throw new Error("Expected live launch");
+  }
+  const agentId = launched.agentId;
+  await h.run(vmPin({ name: "canary-24h", ttlSeconds: 3600, maxHours: 25 }));
+
+  // Simulate post-hibernation GC'd ephemeral Tailscale node: old IP disappears from tailnet while wake Run is RUNNING
+  h.peers.splice(0, h.peers.length);
+  h.remoteFiles.delete("100.88.1.9");
+  h.setAgentStatus("ACTIVE");
+  h.setActiveRunStatus("RUNNING");
+
+  // 1. Within 120s boot grace window (e.g. 45s old), reconcile does NOT cancel an actively booting wake run
+  h.setNowEpoch(t0 + 45);
+  h.setActiveRunCreatedAt(new Date(t0 * 1000).toISOString());
+  const bootingTick = await h.run(vmReconcile());
+  expect(bootingTick.failedCount).toBe(1);
+  expect(bootingTick.items[0]?.action).toBe("failed");
+
+  // 2. Past 120s grace window (e.g. 300s old) with pin.host recorded and SSH dead, dry-run reports reason="dead-ssh-active-run"
+  h.setNowEpoch(t0 + 300);
+  const dryDeadSsh = await h.run(vmReconcile({ dryRun: true }));
+  expect(dryDeadSsh.items[0]).toMatchObject({
+    agentId,
+    vmName: "canary-24h",
+    action: "dry-run",
+    freezeStage: "FREEZE_IMMINENT",
+    reason: "dead-ssh-active-run",
+  });
+
+  // 3. Live reconcile cancels the wedged dead-IP run, re-wakes onto fresh ephemeral IP 100.88.9.99, and updates vm_pins.host!
+  h.setNextWakeHostOverride("100.88.9.99");
+  const healed = await h.run(vmReconcile());
+  expect(healed).toMatchObject({
+    activePinCount: 1,
+    reconciledCount: 1,
+    wokenCount: 1,
+    failedCount: 0,
+  });
+  expect(healed.items[0]).toMatchObject({
+    agentId,
+    vmName: "canary-24h",
+    action: "woken",
+    reason: "dead-ssh-active-run",
+    freezeStage: "LOCKED",
+  });
+  expect(h.apiCalls.some((c) => c.method === "POST" && c.path.endsWith("/cancel"))).toBe(true);
+  const updatedPin = await Effect.runPromise(h.store.getPin(agentId));
+  expect(updatedPin?.host).toBe("100.88.9.99");
   rmSync(home, { recursive: true, force: true });
 });

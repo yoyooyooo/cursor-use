@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+## 0.6.3 - 2026-12-16
+
+- 修复跨数小时休眠唤醒后 `buildVmLeasePrompt` 的 Tailscale 就绪误判：改用 `tailscale status --peers=false --json` 校验本机 `BackendState == "Running"` 与 `Self.Online == true`（避免被 Tailnet 内其他在线节点的 `"Online": true` 误导而锁死已被控制面 GC 回收的旧临时 IP），并在唤醒后本机持续离线时自动调用 `ops/hosts/cursor-cloud/start/tailscale.sh`（含 `t+12s` 清理陈旧 `tailscaled.state` 重新申请 OAuth 临时节点）。
+- `vm reconcile` 与 `vm up` 新增断链僵尸 Run 自愈（`reason: "dead-ssh-active-run"`）：当已登记 `pin.host` 的受管 VM 在 Tailscale SSH 不可达且当前活跃 Cloud Run 已超过 120 秒启动宽限期时，自动取消失联旧 Run 并补发 `follow-up` 重新入网锁租、回写最新 `vm_pins.host`。
+
 ## 0.6.1 - 2026-12-15
 
 - 合并 `buildVmLeasePrompt` 初始化与租约守锁为单次前台 `run_terminal_cmd` 脚本（显式约束 `is_background: false` 与 `timeout: 84600000` = 23.5h，严禁 `is_background: true` 及在 `/tmp/cursor-use-lease.expires` 尚存时提前结束回复），从根源消除 `@flash` 随机后台化第二段脚本引发的 15 分钟幻影租约休眠。
