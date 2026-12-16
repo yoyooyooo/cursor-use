@@ -53,8 +53,13 @@ test("the skill matches shipped CLI contract, zero-key data plane, multi-VM mesh
   expect(text).toContain("vm cluster exec");
   expect(text).toContain("vm cluster down");
   expect(text).toContain("CURSOR_VM_PEERS");
+  expect(text).toContain("Data-plane routing & swarm topologies");
+  expect(text).toContain("East-West vs. North-South Data Plane");
+  expect(text).toContain("Autonomous Cloud Master + Pure-Compute Peer Swarm");
   expect(text).not.toContain("magpie-us");
   expect(text).not.toContain("tail9146e0");
+  expect(text).not.toContain("devSpace");
+  expect(text).not.toContain("ntn-skills");
   expect(readme).not.toContain("magpie-us");
   expect(readme).not.toContain("tail9146e0");
 });
