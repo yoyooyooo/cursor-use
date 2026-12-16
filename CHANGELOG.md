@@ -6,6 +6,12 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.6.4 - 2026-12-16
+
+- Tear down poisoned OpenSSH `ControlPersist` mux sockets (`ssh -O exit`) and retry idempotent SSH lease/discovery probes (`probePeerOverSsh`, `stampVmLeaseOverSsh`, `bumpSlidingLeaseOverSsh`) once with `-o ControlMaster=no -o ControlPath=none` (`disableMux: true`), eliminating false `dead-ssh-active-run` relocks across long-haul Tailscale path shifts.
+- Add live-lease secondary protection in `vm up` and `vm reconcile`: when `forceRelock` is triggered by `dead-ssh-active-run` and the fresh no-mux SSH probe recovers an active leased VM, preserve `.expires` and take the 0-token SSH hot-extension path (`action: "extended"`) instead of cancelling a healthy foreground lease run.
+- Add `--stdin` and `--stdin-file <path>` (up to 16 MiB) on `cursor-use vm exec` and `cursor-use vm cluster exec` to pipe standard input (or broadcast a payload across all cluster shards) over SSH without writing temporary remote files or exposing payloads in CLI arguments.
+
 ## 0.6.3 - 2026-12-16
 
 - Fix post-hibernation Tailscale readiness false-positive in `buildVmLeasePrompt`: query `tailscale status --peers=false --json` (`BackendState == "Running"` and `Self.Online == true`) so online tailnet peers never mask a GC-deleted ephemeral VM node, and automatically invoke `ops/hosts/cursor-cloud/start/tailscale.sh` (including stale `tailscaled.state` wipe + fresh OAuth ephemeral re-join at `t+12s`) when `Self.Online` stays false after Firecracker thaw.

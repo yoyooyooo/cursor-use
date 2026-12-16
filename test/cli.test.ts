@@ -292,6 +292,28 @@ for (const entrypoint of ["src/main.ts", "dist/main.js"]) {
       const badFlags = await invoke(entrypoint, ["skill", "--path", "--install"]);
       expect(badFlags.exitCode).toBe(1);
       expect(JSON.parse(badFlags.stderr).error.code).toBe("INVALID_INPUT");
+
+      const execHelp = await invoke(entrypoint, ["vm", "exec", "--help"]);
+      expect(execHelp.exitCode).toBe(0);
+      expect(execHelp.stdout).toContain("--stdin");
+      expect(execHelp.stdout).toContain("--stdin-file");
+
+      const clusterExecHelp = await invoke(entrypoint, ["vm", "cluster", "exec", "--help"]);
+      expect(clusterExecHelp.exitCode).toBe(0);
+      expect(clusterExecHelp.stdout).toContain("--stdin");
+      expect(clusterExecHelp.stdout).toContain("--stdin-file");
+
+      const conflictingStdin = await invoke(entrypoint, [
+        "vm",
+        "exec",
+        "--stdin",
+        "--stdin-file",
+        "/tmp/nonexistent",
+        "--command",
+        "cat",
+      ]);
+      expect(conflictingStdin.exitCode).toBe(1);
+      expect(JSON.parse(conflictingStdin.stderr).error.code).toBe("INVALID_INPUT");
     });
   });
 }

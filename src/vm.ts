@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { Clock, Context, Deferred, Effect, Fiber, Layer, Stream } from "effect";
@@ -24,6 +24,7 @@ export const DEFAULT_ROLLOVER_JITTER_WINDOW_SECONDS = 2_700;
 export const VM_PHANTOM_LEASE_CHECK_WINDOW_SECONDS = 1_800;
 export const VM_DEAD_SSH_RUN_GRACE_SECONDS = 120;
 export const VM_FOREGROUND_HOLD_TIMEOUT_MS = 84_600_000;
+export const MAX_VM_EXEC_STDIN_BYTES = 16 * 1024 * 1024;
 
 export function computeRolloverJitterOffsetSeconds(
   agentId: string,
@@ -404,6 +405,8 @@ export class VmTransport extends Context.Service<VmTransport, {
     readonly connectTimeoutSeconds?: number | undefined;
     readonly timeoutSeconds?: number | undefined;
     readonly streamRaw?: boolean | undefined;
+    readonly disableMux?: boolean | undefined;
+    readonly stdin?: Uint8Array | undefined;
   }) => Effect.Effect<ExecResult, Fault>;
   readonly sshInteractive: (options: {
     readonly host: string;
@@ -489,22 +492,110 @@ export function resolveSafeSshMuxArgs(): string[] {
   }
 }
 
-function sshBaseArgs(connectTimeoutSeconds = 8): string[] {
+export function sshBaseArgs(
+  connectTimeoutSeconds = 8,
+  options: { readonly disableMux?: boolean | undefined } = {},
+): string[] {
   return [
     "-o", "BatchMode=yes",
     "-o", "StrictHostKeyChecking=accept-new",
     "-o", "LogLevel=ERROR",
     "-o", `ConnectTimeout=${connectTimeoutSeconds}`,
-    ...resolveSafeSshMuxArgs(),
+    ...(options.disableMux
+      ? ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
+      : resolveSafeSshMuxArgs()),
   ];
+}
+
+export function resolveVmExecStdin(options: {
+  readonly stdin?: boolean | Uint8Array | string | undefined;
+  readonly stdinFile?: string | undefined;
+  readonly isStdinTty?: boolean | undefined;
+}): Effect.Effect<Uint8Array | undefined, Fault> {
+  return Effect.gen(function* () {
+    const hasStdin = options.stdin !== undefined && options.stdin !== false;
+    const hasStdinFile = options.stdinFile !== undefined;
+    yield* operations.validate(() => {
+      assertInput(!(hasStdin && hasStdinFile), "Pass either --stdin or --stdin-file, not both.");
+    });
+    if (hasStdinFile) {
+      const rawPath = options.stdinFile!;
+      return yield* operations.validate(() => {
+        assertInput(rawPath.trim().length > 0 && !rawPath.includes("\0"), "Invalid --stdin-file path.");
+        const st = statSync(rawPath, { throwIfNoEntry: false });
+        assertInput(Boolean(st && st.isFile()), `--stdin-file must reference an existing regular file: ${rawPath}`);
+        assertInput(
+          st!.size <= MAX_VM_EXEC_STDIN_BYTES,
+          `--stdin-file exceeds maximum allowed size (${MAX_VM_EXEC_STDIN_BYTES} bytes).`,
+        );
+        const buf = readFileSync(rawPath);
+        assertInput(
+          buf.byteLength <= MAX_VM_EXEC_STDIN_BYTES,
+          `--stdin-file exceeds maximum allowed size (${MAX_VM_EXEC_STDIN_BYTES} bytes).`,
+        );
+        return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+      });
+    }
+    if (!hasStdin) return undefined;
+    if (typeof options.stdin === "string") {
+      return yield* operations.validate(() => {
+        const encoded = Buffer.from(options.stdin as string, "utf8");
+        assertInput(
+          encoded.byteLength <= MAX_VM_EXEC_STDIN_BYTES,
+          `Standard input exceeds maximum allowed size (${MAX_VM_EXEC_STDIN_BYTES} bytes).`,
+        );
+        return new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+      });
+    }
+    if (options.stdin instanceof Uint8Array) {
+      const bytes = options.stdin;
+      return yield* operations.validate(() => {
+        assertInput(
+          bytes.byteLength <= MAX_VM_EXEC_STDIN_BYTES,
+          `Standard input exceeds maximum allowed size (${MAX_VM_EXEC_STDIN_BYTES} bytes).`,
+        );
+        return bytes;
+      });
+    }
+    const stdinIsTty = options.isStdinTty ?? Boolean(process.stdin.isTTY);
+    yield* operations.validate(() => {
+      assertInput(!stdinIsTty, "--stdin requires piped or redirected standard input (stdin is a TTY).");
+    });
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        for await (const chunk of process.stdin) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          total += buf.byteLength;
+          if (total > MAX_VM_EXEC_STDIN_BYTES) {
+            throw new Fault({
+              code: "INVALID_INPUT",
+              message: `Standard input exceeds maximum allowed size (${MAX_VM_EXEC_STDIN_BYTES} bytes).`,
+            });
+          }
+          chunks.push(buf);
+        }
+        const merged = Buffer.concat(chunks, total);
+        return new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength);
+      },
+      catch: (err) => err instanceof Fault
+        ? err
+        : new Fault({ code: "INVALID_INPUT", message: "Failed to read standard input." }),
+    });
+  });
 }
 
 async function runSubprocess(
   argv: ReadonlyArray<string>,
-  options: { timeoutMs?: number | undefined; streamRaw?: boolean | undefined } = {},
+  options: {
+    timeoutMs?: number | undefined;
+    streamRaw?: boolean | undefined;
+    stdin?: Uint8Array | undefined;
+  } = {},
 ): Promise<ExecResult> {
   const child = Bun.spawn([...argv], {
-    stdin: "ignore",
+    stdin: options.stdin ?? "ignore",
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -613,17 +704,50 @@ export function makeVmTransport(): typeof VmTransport.Service {
 
     hasLocalBinary: (binary) => Effect.sync(() => Boolean(Bun.which(binary))),
 
-    sshExec: ({ host, user, remoteCommand, connectTimeoutSeconds = 4, timeoutSeconds = 600, streamRaw = false }) =>
+    sshExec: ({
+      host,
+      user,
+      remoteCommand,
+      connectTimeoutSeconds = 4,
+      timeoutSeconds = 600,
+      streamRaw = false,
+      disableMux = false,
+      stdin,
+    }) =>
       Effect.gen(function* () {
         yield* operations.validate(() => {
           validateVmHost(host);
           validateSshUser(user);
         });
         return yield* Effect.tryPromise({
-          try: () => runSubprocess(
-            ["ssh", ...sshBaseArgs(connectTimeoutSeconds), `${user}@${host}`, remoteCommand],
-            { timeoutMs: timeoutSeconds * 1000, streamRaw },
-          ),
+          try: async () => {
+            const muxArgs = resolveSafeSshMuxArgs();
+            const tearDownStaleMux = async () => {
+              if (muxArgs.length === 0) return;
+              await runSubprocess(["ssh", ...muxArgs, "-O", "exit", `${user}@${host}`], { timeoutMs: 1_500 }).catch(
+                () => undefined,
+              );
+            };
+            if (disableMux) {
+              await tearDownStaleMux();
+              return await runSubprocess(
+                ["ssh", ...sshBaseArgs(connectTimeoutSeconds, { disableMux: true }), `${user}@${host}`, remoteCommand],
+                { timeoutMs: timeoutSeconds * 1000, streamRaw, stdin },
+              );
+            }
+            const first = await runSubprocess(
+              ["ssh", ...sshBaseArgs(connectTimeoutSeconds), `${user}@${host}`, remoteCommand],
+              { timeoutMs: timeoutSeconds * 1000, streamRaw, stdin },
+            );
+            if (muxArgs.length > 0 && first.exitCode === 255 && /ControlSocket|mux_client|ControlPath/i.test(first.stderr)) {
+              await tearDownStaleMux();
+              return await runSubprocess(
+                ["ssh", ...sshBaseArgs(connectTimeoutSeconds, { disableMux: true }), `${user}@${host}`, remoteCommand],
+                { timeoutMs: timeoutSeconds * 1000, streamRaw, stdin },
+              );
+            }
+            return first;
+          },
           catch: (error) => error instanceof Fault
             ? error
             : new Fault({ code: "VM_SSH_ERROR", message: "Failed to execute SSH command." }),
@@ -848,16 +972,54 @@ type SshProbeResult = {
   readonly reachable: false;
 };
 
+function sshExecIdempotentWithNoMuxRetry(
+  transport: typeof VmTransport.Service,
+  request: {
+    readonly host: string;
+    readonly user: string;
+    readonly remoteCommand: string;
+    readonly connectTimeoutSeconds: number;
+    readonly initialTimeoutSeconds: number;
+    readonly retryTimeoutSeconds: number;
+  },
+  terminalRemoteExitCodes: ReadonlyArray<number> = [],
+) {
+  return Effect.gen(function* () {
+    const first = yield* Effect.result(transport.sshExec({
+      host: request.host,
+      user: request.user,
+      remoteCommand: request.remoteCommand,
+      connectTimeoutSeconds: request.connectTimeoutSeconds,
+      timeoutSeconds: request.initialTimeoutSeconds,
+    }));
+    if (
+      first._tag === "Success"
+      && (first.success.exitCode === 0 || terminalRemoteExitCodes.includes(first.success.exitCode))
+    ) {
+      return first;
+    }
+    return yield* Effect.result(transport.sshExec({
+      host: request.host,
+      user: request.user,
+      remoteCommand: request.remoteCommand,
+      connectTimeoutSeconds: request.connectTimeoutSeconds,
+      timeoutSeconds: request.retryTimeoutSeconds,
+      disableMux: true,
+    }));
+  });
+}
+
 function probePeerOverSsh(host: string, sshUser: string, connectTimeoutSeconds: number) {
   return Effect.gen(function* () {
     const transport = yield* VmTransport;
-    const res = yield* Effect.result(transport.sshExec({
+    const res = yield* sshExecIdempotentWithNoMuxRetry(transport, {
       host,
       user: sshUser,
       remoteCommand: `sh -c ${shellQuote(PROBE_REMOTE_SCRIPT)}`,
       connectTimeoutSeconds,
-      timeoutSeconds: Math.max(connectTimeoutSeconds + 10, 18),
-    }));
+      initialTimeoutSeconds: Math.max(connectTimeoutSeconds + 6, 10),
+      retryTimeoutSeconds: Math.max(connectTimeoutSeconds + 10, 18),
+    });
     if (res._tag === "Failure" || res.success.exitCode !== 0) {
       return { reachable: false as const } satisfies SshProbeResult;
     }
@@ -956,13 +1118,18 @@ function stampVmLeaseOverSsh(options: {
       `if [ ! -L ${VM_ARTIFACT_LEASE_PATH} ]; then cp -f ${VM_LEASE_JSON_PATH} ${VM_ARTIFACT_LEASE_PATH} 2>/dev/null || true; fi`,
       "printf 'NOW=%s\\nEXP=%s\\nHOST=%s\\nRSYNC=%s\\n' \"$NOW\" \"$EXP\" \"$HOST_NAME\" \"$HAS_RSYNC\"",
     ].join("\n");
-    const res = yield* Effect.result(transport.sshExec({
-      host: options.host,
-      user: options.sshUser,
-      remoteCommand: `sh -c ${shellQuote(script)}`,
-      connectTimeoutSeconds: options.connectTimeoutSeconds,
-      timeoutSeconds: Math.max(options.connectTimeoutSeconds + 12, 20),
-    }));
+    const res = yield* sshExecIdempotentWithNoMuxRetry(
+      transport,
+      {
+        host: options.host,
+        user: options.sshUser,
+        remoteCommand: `sh -c ${shellQuote(script)}`,
+        connectTimeoutSeconds: options.connectTimeoutSeconds,
+        initialTimeoutSeconds: Math.max(options.connectTimeoutSeconds + 8, 12),
+        retryTimeoutSeconds: Math.max(options.connectTimeoutSeconds + 12, 20),
+      },
+      [3],
+    );
     if (res._tag === "Failure" || res.success.exitCode !== 0) {
       return { reachable: false as const };
     }
@@ -1002,13 +1169,18 @@ function bumpSlidingLeaseOverSsh(host: string, sshUser: string, minRemainingSeco
       `  mv ${VM_LEASE_EXPIRES_PATH}.tmp ${VM_LEASE_EXPIRES_PATH}`,
       "fi",
     ].join("\n");
-    const res = yield* Effect.result(transport.sshExec({
-      host,
-      user: sshUser,
-      remoteCommand: `sh -c ${shellQuote(script)}`,
-      connectTimeoutSeconds,
-      timeoutSeconds: Math.max(connectTimeoutSeconds + 4, 8),
-    }));
+    const res = yield* sshExecIdempotentWithNoMuxRetry(
+      transport,
+      {
+        host,
+        user: sshUser,
+        remoteCommand: `sh -c ${shellQuote(script)}`,
+        connectTimeoutSeconds,
+        initialTimeoutSeconds: Math.max(connectTimeoutSeconds + 4, 8),
+        retryTimeoutSeconds: Math.max(connectTimeoutSeconds + 6, 10),
+      },
+      [2],
+    );
     return res._tag === "Success" && res.success.exitCode === 0;
   });
 }
@@ -1765,6 +1937,7 @@ export type VmUpLaunchOptions = {
   readonly labels?: ReadonlyArray<string> | undefined;
   readonly skipDuplicateNameCheck?: boolean | undefined;
   readonly forceRelock?: boolean | undefined;
+  readonly relockReason?: "phantom-lease-idle" | "dead-ssh-active-run" | undefined;
   readonly verifyAgent?: boolean | undefined;
 };
 
@@ -2157,14 +2330,20 @@ export function vmUp(options: VmUpLaunchOptions) {
     const targetRunAge = target.startedAtEpoch !== undefined
       ? Math.max(0, sampleNowForTarget - target.startedAtEpoch)
       : undefined;
-    const shouldCheckUpAgent = !options.forceRelock
+    const allowFastHotExtend = !options.forceRelock || options.relockReason === "dead-ssh-active-run";
+    const shouldCheckUpAgent = allowFastHotExtend
       && Boolean(target.agentId && process.env.CURSOR_API_KEY)
-      && (options.verifyAgent === true || targetRunAge === undefined || targetRunAge < VM_PHANTOM_LEASE_CHECK_WINDOW_SECONDS);
+      && (
+        options.forceRelock === true
+        || options.verifyAgent === true
+        || targetRunAge === undefined
+        || targetRunAge < VM_PHANTOM_LEASE_CHECK_WINDOW_SECONDS
+      );
     const upCloudActivity = target.sshReachable && target.host && target.leased && shouldCheckUpAgent
       ? yield* inspectCloudRunActivity(target.agentId!)
       : { checked: false as const, active: true as const };
 
-    if (!options.forceRelock && target.sshReachable && target.host && target.leased && upCloudActivity.active) {
+    if (allowFastHotExtend && target.sshReachable && target.host && target.leased && upCloudActivity.active) {
       const agentIdForStamp = target.agentId ?? "unknown";
       const stamped = yield* stampVmLeaseOverSsh({
         host: target.host,
@@ -2210,7 +2389,8 @@ export function vmUp(options: VmUpLaunchOptions) {
 
     // Slow path: VM is IDLE or frozen -> unarchive if needed and send 1 follow-up to wake & lock!
     // If a phantom SSH lease file still exists on an online IDLE VM, remove .expires first so any detached shell exits cleanly.
-    if (target.sshReachable && target.host && target.leased) {
+    const shouldReleasePhantomLease = !upCloudActivity.active || (options.forceRelock && options.relockReason !== "dead-ssh-active-run");
+    if (target.sshReachable && target.host && target.leased && shouldReleasePhantomLease) {
       yield* Effect.ignore(transport.sshExec({
         host: target.host,
         user: sshUser,
@@ -2434,6 +2614,8 @@ export type VmExecOptions = {
   readonly raw?: boolean | undefined;
   readonly allowNonZero?: boolean | undefined;
   readonly release?: boolean | undefined;
+  readonly stdin?: boolean | Uint8Array | string | undefined;
+  readonly stdinFile?: string | undefined;
 };
 
 export function vmExec(options: VmExecOptions) {
@@ -2454,6 +2636,7 @@ export function vmExec(options: VmExecOptions) {
       const baseExpr = hasCmd ? options.command! : options.argv!.map(shellQuote).join(" ");
       return options.cwd ? `cd -- ${shellQuote(options.cwd)} && ${baseExpr}` : baseExpr;
     });
+    const stdinBytes = yield* resolveVmExecStdin({ stdin: options.stdin, stdinFile: options.stdinFile });
 
     const { target, woken } = yield* ensureSshTargetReady({
       name: options.name,
@@ -2485,6 +2668,7 @@ export function vmExec(options: VmExecOptions) {
         connectTimeoutSeconds,
         timeoutSeconds,
         streamRaw: options.raw,
+        stdin: stdinBytes,
       }),
     );
     const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
@@ -2519,6 +2703,7 @@ export function vmExec(options: VmExecOptions) {
       stdout: execResult.stdout,
       stderr: execResult.stderr,
       durationMs,
+      ...(stdinBytes !== undefined ? { stdinBytes: stdinBytes.byteLength } : {}),
       woken,
       ...(!woken ? { tokensBurned: 0 } : {}),
       released,
@@ -3652,13 +3837,26 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
           tailscaleTag,
           sshUser,
           skipDuplicateNameCheck: true,
-          ...(relockReason ? { forceRelock: true } : {}),
+          ...(relockReason ? { forceRelock: true, relockReason } : {}),
         });
         if (!("expiresAtEpoch" in woken)) {
           return yield* Effect.fail(new Fault({
             code: "INTERNAL_ERROR",
             message: "Unexpected dry-run preview result during vmReconcile wake.",
           }));
+        }
+        if (woken.mode === "extended") {
+          const recoveredHost = "host" in woken && typeof woken.host === "string" ? woken.host : pin.host;
+          yield* savePinProgress("extended", recoveredHost ? { host: recoveredHost } : {});
+          return {
+            agentId: pin.agentId,
+            ...(vmName ? { vmName } : {}),
+            action: "extended" as const,
+            ...(relockReason ? { reason: relockReason } : {}),
+            freezeStage: "LOCKED" as const,
+            expiresAtEpoch: woken.expiresAtEpoch,
+            ...(woken.runId ? { leaseRunId: woken.runId } : {}),
+          } satisfies VmReconcileItem;
         }
         yield* savePinProgress("woken", "host" in woken && typeof woken.host === "string" ? { host: woken.host } : {});
         return {

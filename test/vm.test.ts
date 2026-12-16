@@ -16,6 +16,8 @@ import {
   normalizeLocalSyncOperand,
   parseVmLabels,
   resolveSafeSshMuxArgs,
+  resolveVmExecStdin,
+  sshBaseArgs,
   validateVmName,
   VM_FREEZE_IMMINENT_THRESHOLD_SECONDS,
   VM_HOT_IDLE_WINDOW_SECONDS,
@@ -64,10 +66,18 @@ function makeMockVmHarness(options: {
 
   const peers: TailscalePeer[] = [...(options.peers ?? [])];
   const apiCalls: Array<{ method: string; path: string; body?: unknown }> = [];
-  const sshCalls: Array<{ host: string; user: string; remoteCommand: string }> = [];
+  const sshCalls: Array<{
+    host: string;
+    user: string;
+    remoteCommand: string;
+    disableMux?: boolean | undefined;
+    stdin?: Uint8Array | undefined;
+  }> = [];
   const rsyncCalls: Array<{ source: string; destination: string; deleteExtraneous?: boolean | undefined }> = [];
   const scpCalls: Array<{ source: string; destination: string }> = [];
   let tailscalePeerCalls = 0;
+  let staleMuxMode: "off" | "exit255" | "timeout" = "off";
+  let transientBlackoutProbesRemaining = 0;
 
   let activeRunStatus = "RUNNING";
   let activeRunCreatedAt: string | undefined;
@@ -266,8 +276,18 @@ function makeMockVmHarness(options: {
       return peers;
     }),
     hasLocalBinary: (bin) => Effect.succeed(bin === "rsync" ? (options.localHasRsync ?? true) : true),
-    sshExec: ({ host, user, remoteCommand }) => Effect.sync((): ExecResult => {
-      sshCalls.push({ host, user, remoteCommand });
+    sshExec: ({ host, user, remoteCommand, disableMux, stdin }) => Effect.gen(function* () {
+      sshCalls.push({ host, user, remoteCommand, disableMux, stdin });
+      if (transientBlackoutProbesRemaining > 0) {
+        transientBlackoutProbesRemaining--;
+        return { exitCode: 255, stdout: "", stderr: "Transient path drop" };
+      }
+      if (!disableMux && staleMuxMode === "exit255") {
+        return { exitCode: 255, stdout: "", stderr: "mux_client_request_session: read from master failed: Broken pipe" };
+      }
+      if (!disableMux && staleMuxMode === "timeout") {
+        return yield* Effect.fail(new Fault({ code: "WAIT_TIMEOUT", message: "Local command execution timed out." }));
+      }
       if (options.sshReachable === false || options.unreachableHosts?.includes(host)) {
         return { exitCode: 255, stdout: "", stderr: "Connection timed out" };
       }
@@ -362,6 +382,10 @@ function makeMockVmHarness(options: {
       if (remoteCommand.includes("exit 7")) {
         return { exitCode: 7, stdout: "partial", stderr: "boom" };
       }
+      if (remoteCommand.includes("cat-stdin")) {
+        const stdinText = stdin ? new TextDecoder().decode(stdin) : "";
+        return { exitCode: 0, stdout: `stdin[${stdin?.byteLength ?? 0}]:${stdinText}`, stderr: "" };
+      }
       return { exitCode: 0, stdout: `ran:${remoteCommand}\n`, stderr: "" };
     }),
     sshInteractive: () => Effect.succeed(0),
@@ -441,6 +465,8 @@ function makeMockVmHarness(options: {
     setActiveRunCreatedAt: (iso: string | undefined) => { activeRunCreatedAt = iso; },
     setNextWakeHostOverride: (ip: string | undefined) => { nextWakeHostOverride = ip; },
     setAgentStatus: (s: string) => { agentStatus = s; },
+    setStaleMuxMode: (m: "off" | "exit255" | "timeout") => { staleMuxMode = m; },
+    setTransientBlackoutProbes: (n: number) => { transientBlackoutProbesRemaining = n; },
     getLatestIds: () => ({ agentId: latestAgentId, runId: latestRunId }),
     run,
   };
@@ -2134,5 +2160,161 @@ test("v0.6.3: self-only Tailscale --peers=false check + post-thaw re-auth script
   expect(h.apiCalls.some((c) => c.method === "POST" && c.path.endsWith("/cancel"))).toBe(true);
   const updatedPin = await Effect.runPromise(h.store.getPin(agentId));
   expect(updatedPin?.host).toBe("100.88.9.99");
+  rmSync(home, { recursive: true, force: true });
+});
+
+test("v0.6.4: stale SSH mux no-mux retry, forceRelock live-lease protection on dead-ssh-active-run, and stdin/stdinFile passthrough", async () => {
+  // 1. sshBaseArgs disables ControlMaster/ControlPath when disableMux is true
+  const noMuxArgs = sshBaseArgs(5, { disableMux: true });
+  expect(noMuxArgs).toContain("ControlMaster=no");
+  expect(noMuxArgs).toContain("ControlPath=none");
+  expect(noMuxArgs.some((a) => a.startsWith("ControlPersist="))).toBe(false);
+
+  const home = mkdtempSync(join(tmpdir(), "cursor-use-v064-home-"));
+  mkdirSync(join(home, ".cursor-use"), { recursive: true });
+  writeFileSync(
+    join(home, ".cursor-use", "config.json"),
+    JSON.stringify({ version: 2, vm: { tailscaleTag: "tag:cursor-cloud", sshUser: "ubuntu" } }),
+  );
+  const h = makeMockVmHarness({
+    home,
+    peers: [
+      { ip: "100.88.1.9", hostName: "canary-24h-peer", online: true, tags: ["tag:cursor-cloud"] },
+      { ip: "100.88.1.10", hostName: "shard-02-peer", online: true, tags: ["tag:cursor-cloud"] },
+    ],
+  });
+  const t0 = h.getNowEpoch();
+  const launched = await h.run(
+    vmUp({ env: "common", name: "canary-24h", labels: ["cluster=pool"], ttlSeconds: 3600, requestId: "req-v064-1" }),
+  );
+  if (
+    "dryRun" in launched
+    || !("agentId" in launched)
+    || typeof launched.agentId !== "string"
+    || !("runId" in launched)
+    || typeof launched.runId !== "string"
+  ) {
+    throw new Error("Expected live launch");
+  }
+  const agentId = launched.agentId;
+  const originalRunId = launched.runId;
+  await h.run(vmPin({ name: "canary-24h", ttlSeconds: 3600, maxHours: 25 }));
+  h.setActiveRunCreatedAt(new Date(t0 * 1000).toISOString());
+
+  // 2. Poisoned ControlPersist mux (both WAIT_TIMEOUT and exit 255): probePeerOverSsh + bumpSlidingLeaseOverSsh
+  //    transparently retry with disableMux: true without triggering a false dead-ssh-active-run relock!
+  h.setNowEpoch(t0 + 600);
+  for (const mode of ["timeout", "exit255"] as const) {
+    h.setStaleMuxMode(mode);
+    const beforeCalls = h.sshCalls.length;
+    const tick = await h.run(vmReconcile());
+    expect(tick).toMatchObject({
+      activePinCount: 1,
+      reconciledCount: 1,
+      wokenCount: 0,
+      failedCount: 0,
+    });
+    expect(tick.items[0]).toMatchObject({
+      agentId,
+      vmName: "canary-24h",
+      action: "healthy",
+      freezeStage: "LOCKED",
+    });
+    const recentCalls = h.sshCalls.slice(beforeCalls);
+    expect(recentCalls.some((c) => c.disableMux === true)).toBe(true);
+    expect(h.apiCalls.some((c) => c.method === "POST" && c.path.endsWith("/cancel"))).toBe(false);
+  }
+  h.setStaleMuxMode("off");
+
+  // 3. Secondary guard on dead-ssh-active-run forceRelock:
+  //    Simulate initial listVms failing all 4 probes (2 hosts x 2 attempts) during a brief Tailscale DERP switch,
+  //    so vmReconcile enters dead-ssh-active-run -> vmUp({ forceRelock: true, relockReason: "dead-ssh-active-run" }),
+  //    and SSH recovers right as vmUp re-probes! Verify .expires is NEVER deleted, run is NEVER cancelled, and action is "extended"!
+  h.setNowEpoch(t0 + 900);
+  const apiCountBefore = h.apiCalls.length;
+  h.setTransientBlackoutProbes(4);
+  const recoveredTick = await h.run(vmReconcile());
+  expect(recoveredTick).toMatchObject({
+    activePinCount: 1,
+    reconciledCount: 1,
+    extendedCount: 1,
+    wokenCount: 0,
+    failedCount: 0,
+  });
+  expect(recoveredTick.items[0]).toMatchObject({
+    agentId,
+    vmName: "canary-24h",
+    action: "extended",
+    reason: "dead-ssh-active-run",
+    freezeStage: "LOCKED",
+  });
+  expect(h.ensureHostFiles("100.88.1.9").has(VM_LEASE_EXPIRES_PATH)).toBe(true);
+  const newApiCalls = h.apiCalls.slice(apiCountBefore);
+  expect(newApiCalls.some((c) => c.method === "POST" && (c.path.endsWith("/cancel") || c.path.endsWith("/runs")))).toBe(false);
+  expect(h.getLatestIds().runId).toBe(originalRunId);
+
+  // 4. Generic stdin / stdinFile passthrough on vmExec & vmClusterExec (plus validation guards)
+  await expect(
+    Effect.runPromise(resolveVmExecStdin({ stdin: "abc", stdinFile: "/tmp/x" })),
+  ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  await expect(
+    Effect.runPromise(resolveVmExecStdin({ stdin: true, isStdinTty: true })),
+  ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  await expect(
+    Effect.runPromise(resolveVmExecStdin({ stdinFile: home })),
+  ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+  const payloadFile = join(home, "patch.diff");
+  writeFileSync(payloadFile, "diff --git a/x b/x\n+ephemeral-payload\n", "utf8");
+
+  const singleStdin = await h.run(
+    vmExec({
+      name: "canary-24h",
+      command: "cat-stdin",
+      stdinFile: payloadFile,
+    }),
+  );
+  expect(singleStdin).toMatchObject({
+    host: "100.88.1.9",
+    exitCode: 0,
+    stdinBytes: 38,
+    stdout: "stdin[38]:diff --git a/x b/x\n+ephemeral-payload\n",
+  });
+
+  // Seed second shard on 100.88.1.10 and verify vmClusterExec broadcasts stdin bytes to every shard cleanly
+  h.ensureHostFiles("100.88.1.10").set(VM_LEASE_EXPIRES_PATH, String(t0 + 4500));
+  h.ensureHostFiles("100.88.1.10").set(
+    VM_LEASE_JSON_PATH,
+    JSON.stringify({
+      version: 1,
+      agentId: "bc-shard-2",
+      host: "100.88.1.10",
+      hostname: "shard-02",
+      user: "ubuntu",
+      startedAtEpoch: t0,
+      expiresAtEpoch: t0 + 4500,
+      ttlSeconds: 3600,
+      vmName: "shard-02",
+      labels: { cluster: "pool" },
+    }),
+  );
+  const clusterStdin = await h.run(
+    vmClusterExec({
+      labels: ["cluster=pool"],
+      command: "cat-stdin",
+      stdin: "broadcast-secret-via-pipe",
+    }),
+  );
+  expect(clusterStdin).toMatchObject({
+    shardCount: 2,
+    succeededCount: 2,
+    failedCount: 0,
+    stdinBytes: 25,
+  });
+  expect(clusterStdin.items.map((i) => i.stdout)).toEqual([
+    "stdin[25]:broadcast-secret-via-pipe",
+    "stdin[25]:broadcast-secret-via-pipe",
+  ]);
+
   rmSync(home, { recursive: true, force: true });
 });

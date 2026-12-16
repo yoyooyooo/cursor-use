@@ -10,6 +10,7 @@ import {
   parseVmLabels,
   previewVmUp,
   resolveVmDefaults,
+  resolveVmExecStdin,
   shellQuote,
   vmDown,
   vmPin,
@@ -497,6 +498,8 @@ export type VmClusterExecOptions = {
   readonly timeoutSeconds?: number | undefined;
   readonly concurrency?: number | undefined;
   readonly allowNonZero?: boolean | undefined;
+  readonly stdin?: boolean | Uint8Array | string | undefined;
+  readonly stdinFile?: string | undefined;
 };
 
 export function vmClusterExec(options: VmClusterExecOptions) {
@@ -538,6 +541,7 @@ export function vmClusterExec(options: VmClusterExecOptions) {
       });
       return { validPrefix: p, baseExpr: expr, ...defaults };
     });
+    const stdinBytes = yield* resolveVmExecStdin({ stdin: options.stdin, stdinFile: options.stdinFile });
 
     const startMs = yield* Clock.currentTimeMillis;
     const discovered = yield* listVms({
@@ -631,6 +635,7 @@ export function vmClusterExec(options: VmClusterExecOptions) {
             remoteCommand: `bash -lc ${shellQuote(fullShellExpr)}`,
             connectTimeoutSeconds,
             timeoutSeconds,
+            stdin: stdinBytes,
           }),
         ),
       );
@@ -651,6 +656,7 @@ export function vmClusterExec(options: VmClusterExecOptions) {
           stderr: execOutcome.failure.message,
           errorCode: execOutcome.failure.code,
           durationMs,
+          ...(stdinBytes !== undefined ? { stdinBytes: stdinBytes.byteLength } : {}),
           woken: shard.woken,
           ...(!shard.woken ? { tokensBurned: 0 } : {}),
         };
@@ -669,6 +675,7 @@ export function vmClusterExec(options: VmClusterExecOptions) {
         stdout: execOutcome.success.stdout,
         stderr: execOutcome.success.stderr,
         durationMs,
+        ...(stdinBytes !== undefined ? { stdinBytes: stdinBytes.byteLength } : {}),
         woken: shard.woken,
         ...(!shard.woken ? { tokensBurned: 0 } : {}),
       };
@@ -684,6 +691,7 @@ export function vmClusterExec(options: VmClusterExecOptions) {
       succeededCount,
       failedCount,
       wallDurationMs,
+      ...(stdinBytes !== undefined ? { stdinBytes: stdinBytes.byteLength } : {}),
       peers: readyShards.map((s, idx) => ({
         shardIndex: idx,
         shardNumber: idx + 1,
