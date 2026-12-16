@@ -50,7 +50,15 @@
 | receipts bind-run | --request-id, --run-id, --confirm | 人工确认未知提交的 Run 归属；只修改本地回执 |
 | envs list | --limit, --cursor, --all, --max-pages, --query, --owner, --named, --repo | 从官方权威 `/v1/environments` 分页读取保存环境 |
 | envs show | --name 或 --id | 读取权威环境配置、snapshot `repos` 与当前 `activeBuild` 状态 |
+| envs create | --name，可选 --owner，(`--repo` / `--repos-file` / `--no-repos`)，(`--config` / `--config-file` / `--empty-config`)，可选 --dry-run | 通过 `POST /v1/environments` 创建命名环境（同一仓库可挂载多个不同配置的命名环境） |
+| envs update | --name 或 --id，可选 --rename、--config/--config-file、--repo/--repos-file、--pull-latest-code、--staleness-hours、--install-timeout-minutes、--dry-run | 通过 `PATCH /v1/environments/{id}` 原子更新配置、多仓列表或 `buildSettings`（同时传入配置与构建参数时自动拆分为两次有序 PATCH） |
+| envs delete | --name 或 --id，--confirm | 永久删除保存环境（必须显式传 `--confirm`） |
+| envs history | --name 或 --id，可选 --limit、--cursor、--all、--max-pages | 分页读取环境配置变更审计历史 |
+| envs builds | --name 或 --id，可选 --cursor、--all、--max-pages | 分页读取环境快照构建记录 |
 | envs rebuild | --name 或 --id，可选 --draft、--wait | 触发环境快照重建并可选轮询至构建完成 |
+| envs secrets list | --name 或 --id | 读取环境级密钥与环境变量元数据（绝不返回明文值） |
+| envs secrets set | --name 或 --id，--secret-name，(`--value-stdin` 或 `--from-env`)，可选 --raw-stdin、--type、--repo、--version-id | 通过标准输入或进程环境变量零命令行参数写入 `runtime_secret` 或 `environment_variable` |
+| envs secrets delete | --name 或 --id，--secret-name，可选 --version-id，--confirm | 删除环境密钥或指定版本（必须显式传 `--confirm`） |
 | usage | --agent-id, 可选 --run-id | 查询服务端提供的用量及费用信息 |
 | stats | --days, 可选 --remote, --limit | 聚合本地回执或远端近期 Agent 的 Token 与费用遥测（含 `overageDetected`） |
 | artifacts list / url | --agent-id，url 另需 --path | 列出 Agent 产物或获取临时下载 URL |

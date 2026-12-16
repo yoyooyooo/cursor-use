@@ -130,6 +130,34 @@ export const BuildDetail = Schema.Struct({
   updatedAt: Schema.optional(Schema.String),
   completedAt: Schema.optional(Schema.String),
 });
+export const EnvironmentBuildsPage = Schema.Struct({
+  items: Schema.Array(BuildDetail),
+  nextCursor: Schema.optional(Schema.NullOr(Schema.String)),
+});
+export const EnvironmentHistoryItem = Schema.Struct({
+  id: Schema.String,
+  kind: Schema.optional(Schema.String),
+  source: Schema.optional(Schema.String),
+  current: Schema.optional(Schema.Boolean),
+  environmentJson: Schema.optional(Schema.String),
+  createdAt: Schema.optional(Schema.String),
+});
+export const EnvironmentHistoryPage = Schema.Struct({
+  items: Schema.Array(EnvironmentHistoryItem),
+  nextCursor: Schema.optional(Schema.NullOr(Schema.String)),
+});
+export const EnvironmentSecretItem = Schema.Struct({
+  id: Schema.optional(Schema.String),
+  name: Schema.String,
+  type: Schema.optional(Schema.String),
+  repos: Schema.optional(Schema.Array(Schema.Unknown)),
+  createdAt: Schema.optional(Schema.String),
+  updatedAt: Schema.optional(Schema.String),
+});
+export const EnvironmentSecretPage = Schema.Struct({
+  items: Schema.Array(EnvironmentSecretItem),
+  nextCursor: Schema.optional(Schema.NullOr(Schema.String)),
+});
 
 export const TokenCounts = Schema.Struct({
   inputTokens: Schema.optional(Schema.Number),

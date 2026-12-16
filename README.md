@@ -39,7 +39,7 @@ Cursor Cloud Agents already run in the cloud. A terminal still needs a way to:
   - Native multi-VM cluster primitives (`vm cluster up --prefix --count --allow-partial --pin`, zero-key `vm cluster exec` injecting `CURSOR_VM_SHARD_*` and `CURSOR_VM_PEERS`, and parallel zero-orphan `vm cluster down --archive`) with $O(N)$ linear SSH discovery
   - 0-token `vm exec` and `rsync`/`scp` transfers with sliding-lease renewal, plus graceful fallback to control-plane/S3 artifacts when Tailscale is absent
 - Local SQLite receipts and `vm_pins`, including recovery when the submit result is unknown
-- Authoritative `envs list/show/rebuild`, PR targeting (`--pr`, mainline-guarded `--push-to-ref`), and OMP-style `modelRoles` (`@worker`, `@reviewer`, `@flash`, `:high`)
+- Full Cloud Environment & secret lifecycle (`envs list/show/create/update/delete/history/builds/rebuild` and zero-argv `envs secrets list/set/delete`), PR targeting (`--pr`, mainline-guarded `--push-to-ref`), and OMP-style `modelRoles` (`@worker`, `@reviewer`, `@flash`, `:high`)
 - Per-run (`runs stream`) and cross-run (`agents stream`) SSE event streaming with bounded reconnects and `--after-event` / `--cursor` resume
 - Usage, cost `stats`, artifact listing, and artifact downloads that check size and SHA-256
 - A built-in CLI skill (`cursor-use skill` / `cursor-use skill --install`) locked to the installed binary version

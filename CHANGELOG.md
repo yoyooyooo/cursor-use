@@ -6,6 +6,14 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.6.5 - 2026-12-16
+
+- Add full Cloud Agent Environment lifecycle management under `cursor-use envs`:
+  - `envs create` (`POST /v1/environments`) with `--name`, `--owner personal|team`, `--repo` / `--repos-file` / `--no-repos`, `--config` / `--config-file` / `--empty-config`, and offline `--dry-run`.
+  - `envs update` (`PATCH /v1/environments/{id}`) supporting `--rename`, `--config` / `--config-file`, multi-repo `--repo` / `--repos-file` (carrying forward existing `environmentJson` when omitted), and `buildSettings` (`--pull-latest-code`, `--staleness-hours`, `--install-timeout-minutes`, sequenced automatically as a separate `PATCH` when combined with config edits), plus offline `--dry-run`.
+  - `envs delete --confirm`, `envs history`, and `envs builds`.
+- Add zero-argv environment secret management (`cursor-use envs secrets list`, `envs secrets set --value-stdin | --from-env`, `envs secrets delete --confirm`) with reserved secret name guards and automatic secret-value error redaction.
+
 ## 0.6.4 - 2026-12-16
 
 - Tear down poisoned OpenSSH `ControlPersist` mux sockets (`ssh -O exit`) and retry idempotent SSH lease/discovery probes (`probePeerOverSsh`, `stampVmLeaseOverSsh`, `bumpSlidingLeaseOverSsh`) once with `-o ControlMaster=no -o ControlPath=none` (`disableMux: true`), eliminating false `dead-ssh-active-run` relocks across long-haul Tailscale path shifts.
