@@ -6,6 +6,11 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.6.3 - 2026-12-16
+
+- Fix post-hibernation Tailscale readiness false-positive in `buildVmLeasePrompt`: query `tailscale status --peers=false --json` (`BackendState == "Running"` and `Self.Online == true`) so online tailnet peers never mask a GC-deleted ephemeral VM node, and automatically invoke `ops/hosts/cursor-cloud/start/tailscale.sh` (including stale `tailscaled.state` wipe + fresh OAuth ephemeral re-join at `t+12s`) when `Self.Online` stays false after Firecracker thaw.
+- Add dead-SSH active-run self-healing in `vm reconcile` and `vm up` (`reason: "dead-ssh-active-run"`): when a previously SSH-pinned VM (`pin.host` recorded) is unreachable over Tailscale SSH while its active Cloud Run has exceeded the 120-second boot grace window, cancel the wedged lease run and re-lock via `follow-up` to mint a fresh Tailscale IP and update `vm_pins.host`.
+
 ## 0.6.1 - 2026-12-15
 
 - Unify `buildVmLeasePrompt` initialization and lease holding into a single foreground `run_terminal_cmd` script (`is_background: false`, `timeout: 84600000` = 23.5h, explicitly forbidding `is_background: true` and premature final replies while `/tmp/cursor-use-lease.expires` exists) to eliminate stochastic 15-minute Firecracker freezes caused by `@flash` backgrounding a second shell command.
