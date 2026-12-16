@@ -693,9 +693,16 @@ export function listEnvironmentSecrets(selector: EnvSelector) {
   return Effect.gen(function* () {
     const envId = yield* resolveEnvironmentId(selector);
     const page = yield* request("GET", `${envPath(envId)}/secrets`, S.EnvironmentSecretPage);
+    const sanitizedItems = page.items.map((item) => {
+      const clean: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(item)) {
+        if (k !== "value") clean[k] = v;
+      }
+      return clean;
+    });
     return {
       environmentId: envId,
-      items: page.items,
+      items: sanitizedItems,
       valuesExposed: false as const,
       source: "authoritative" as const,
     };
