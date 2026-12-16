@@ -6,6 +6,14 @@
 
 ## Unreleased
 
+## 0.6.5 - 2026-12-16
+
+- 补齐 `cursor-use envs` 云端命名环境全生命周期管理：
+  - `envs create`（`POST /v1/environments`）：支持 `--name`、`--owner personal|team`、`--repo` / `--repos-file` / `--no-repos`、`--config` / `--config-file` / `--empty-config` 以及离线零密钥 `--dry-run` 校验，支持同一仓库挂载多个不同 `environmentJson` 的命名环境。
+  - `envs update`（`PATCH /v1/environments/{id}`）：支持 `--rename`、`--config` / `--config-file`、多仓列表替换（未传新配置时自动读取并保留原 `environmentJson`）以及 `buildSettings`（`--pull-latest-code`、`--staleness-hours`、`--install-timeout-minutes`，与配置更新同传时自动拆分为两次有序 `PATCH`），支持 `--dry-run`。
+  - `envs delete --confirm`、`envs history` 与 `envs builds`。
+- 新增环境级密钥安全管理命令组（`cursor-use envs secrets list`、`envs secrets set --value-stdin | --from-env`、`envs secrets delete --confirm`），强制禁止明文命令行参数传值，内置保留变量名拦截与错误消息敏感值自动脱敏。
+
 ## 0.6.4 - 2026-12-16
 
 - 新增陈旧 OpenSSH `ControlPersist` 复用套接字自愈：当幂等租约与发现探测（`probePeerOverSsh`、`stampVmLeaseOverSsh`、`bumpSlidingLeaseOverSsh`）遭遇挂起超时或复用断连时，自动执行 `ssh -O exit` 拆除僵死主连接并以 `-o ControlMaster=no -o ControlPath=none`（`disableMux: true`）单次无复用重试，消除跨洋 Tailscale 链路切换引发的假断连重锁。

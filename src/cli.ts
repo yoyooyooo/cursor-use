@@ -239,6 +239,86 @@ const receipts = Command.make("receipts").pipe(Command.withSubcommands([
   Command.make("bind-run", { requestId: Flag.string("request-id"), runId, confirm: Flag.boolean("confirm") }, args => respond(operations.bindRun(args.requestId, args.runId, args.confirm))),
 ]));
 
+const EnvRepoListSchema = Schema.Array(Schema.Union([
+  Schema.String,
+  Schema.Struct({ url: Schema.String }),
+]));
+
+function readEnvConfigInput(args: { config: Option.Option<string>; configFile: Option.Option<string> }) {
+  return Effect.gen(function* () {
+    if (Option.isSome(args.config) && Option.isSome(args.configFile)) {
+      return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "Pass at most one of --config or --config-file." }));
+    }
+    if (Option.isSome(args.config)) return args.config.value;
+    if (Option.isSome(args.configFile)) return yield* readInputFile(args.configFile.value, 64 * 1024);
+    return undefined;
+  });
+}
+
+function readEnvReposInput(args: { repo: ReadonlyArray<string>; reposFile: Option.Option<string> }) {
+  return Effect.gen(function* () {
+    if (args.repo.length > 0 && Option.isSome(args.reposFile)) {
+      return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "Pass either --repo or --repos-file, not both." }));
+    }
+    if (Option.isSome(args.reposFile)) {
+      return yield* readJson(args.reposFile, EnvRepoListSchema);
+    }
+    return args.repo.length > 0 ? args.repo : undefined;
+  });
+}
+
+const envSecretsCommand = Command.make("secrets").pipe(
+  Command.withDescription("Manage environment-scoped runtime secrets and environment variables without exposing secret values."),
+  Command.withSubcommands([
+    Command.make("list", {
+      name: optionalString("name"),
+      id: optionalString("id"),
+    }, (args) => respond(operations.listEnvironmentSecrets({
+      name: optional(args.name),
+      id: optional(args.id),
+    }))).pipe(Command.withDescription("List secret version metadata on a saved environment (values are never returned).")),
+    Command.make("set", {
+      name: optionalString("name"),
+      id: optionalString("id"),
+      secretName: Flag.string("secret-name").pipe(Flag.withDescription("Environment variable / secret name (1-255 ASCII letters, digits, underscores).")),
+      valueStdin: Flag.boolean("value-stdin").pipe(Flag.withDescription("Read secret value from piped/redirected standard input (strips one trailing newline unless --raw-stdin).")),
+      rawStdin: Flag.boolean("raw-stdin").pipe(Flag.withDescription("Preserve exact trailing newline bytes when reading --value-stdin.")),
+      fromEnv: optionalString("from-env").pipe(Flag.withDescription("Read secret value directly from this caller environment variable name without exposing it in CLI argv.")),
+      type: optionalString("type").pipe(Flag.withDescription("Secret type: runtime_secret (default) or environment_variable.")),
+      repo: Flag.string("repo").pipe(Flag.atLeast(0), Flag.withDescription("Optional HTTPS GitHub repository URL scope (repeatable).")),
+      versionId: optionalString("version-id").pipe(Flag.withDescription("Optional existing secret version ID to update.")),
+    }, (args) => respond(Effect.gen(function* () {
+      const value = yield* operations.resolveSecretValueInput({
+        valueStdin: args.valueStdin,
+        rawStdin: args.rawStdin,
+        fromEnv: optional(args.fromEnv),
+      });
+      return yield* operations.setEnvironmentSecret({
+        name: optional(args.name),
+        id: optional(args.id),
+        secretName: args.secretName,
+        value,
+        type: optional(args.type),
+        repos: args.repo.length > 0 ? args.repo : undefined,
+        versionId: optional(args.versionId),
+      });
+    }))).pipe(Command.withDescription("Create or update a runtime secret or environment variable safely via --value-stdin or --from-env.")),
+    Command.make("delete", {
+      name: optionalString("name"),
+      id: optionalString("id"),
+      secretName: Flag.string("secret-name"),
+      versionId: optionalString("version-id"),
+      confirm: Flag.boolean("confirm"),
+    }, (args) => respond(operations.deleteEnvironmentSecret({
+      name: optional(args.name),
+      id: optional(args.id),
+      secretName: args.secretName,
+      versionId: optional(args.versionId),
+      confirm: args.confirm,
+    }))).pipe(Command.withDescription("Delete an environment secret or specific secret version (requires --confirm).")),
+  ]),
+);
+
 const environments = Command.make("envs").pipe(Command.withSubcommands([
   Command.make("list", {
     limit,
@@ -259,6 +339,89 @@ const environments = Command.make("envs").pipe(Command.withSubcommands([
     name: optionalString("name"),
     id: optionalString("id"),
   }, (args) => respond(operations.showEnvironment({ name: optional(args.name), id: optional(args.id) }))).pipe(Command.withDescription("Show authoritative environment configuration, snapshot repositories, and active Build status by --name or --id.")),
+  Command.make("create", {
+    name: Flag.string("name").pipe(Flag.withDescription("Saved environment name (1-255 characters; unique per owner).")),
+    owner: optionalString("owner").pipe(Flag.withDescription("Environment owner scope: personal (default) or team.")),
+    repo: Flag.string("repo").pipe(Flag.atLeast(0), Flag.withDescription("HTTPS GitHub repository URL attached to the environment (repeatable, up to 300).")),
+    reposFile: optionalString("repos-file").pipe(Flag.withDescription("JSON file listing repository URLs or {url} objects.")),
+    noRepos: Flag.boolean("no-repos").pipe(Flag.withDescription("Explicitly create a repository-free environment (repos: []).")),
+    config: optionalString("config").pipe(Flag.withDescription("Inline environment.json configuration object string.")),
+    configFile: optionalString("config-file").pipe(Flag.withDescription("Path to a declarative environment.json file (<= 64 KiB).")),
+    emptyConfig: Flag.boolean("empty-config").pipe(Flag.withDescription("Explicitly create with an empty {} environmentJson configuration.")),
+    dryRun: Flag.boolean("dry-run").pipe(Flag.withDescription("Validate normalized environment payload offline without reading CURSOR_API_KEY.")),
+  }, (args) => respond(Effect.gen(function* () {
+    const repos = yield* readEnvReposInput({ repo: args.repo, reposFile: args.reposFile });
+    const configJson = yield* readEnvConfigInput({ config: args.config, configFile: args.configFile });
+    const input: operations.CreateEnvironmentInput = {
+      owner: optional(args.owner),
+      name: args.name,
+      repos,
+      noRepos: args.noRepos,
+      configJson,
+      emptyConfig: args.emptyConfig,
+    };
+    return yield* args.dryRun ? operations.validate(() => operations.previewCreateEnvironment(input)) : operations.createEnvironment(input);
+  }))).pipe(Command.withDescription("Create a new named Cloud Agent environment from declarative environment.json config and repositories.")),
+  Command.make("update", {
+    name: optionalString("name"),
+    id: optionalString("id"),
+    rename: optionalString("rename").pipe(Flag.withDescription("Rename the saved environment.")),
+    config: optionalString("config").pipe(Flag.withDescription("Replacement inline environment.json configuration object string.")),
+    configFile: optionalString("config-file").pipe(Flag.withDescription("Path to replacement declarative environment.json file (<= 64 KiB).")),
+    repo: Flag.string("repo").pipe(Flag.atLeast(0), Flag.withDescription("Replacement repository URL list for multi-repo environments (>= 2 repos; repeatable).")),
+    reposFile: optionalString("repos-file").pipe(Flag.withDescription("JSON file with replacement repository URL list (>= 2 repos).")),
+    pullLatestCode: optionalString("pull-latest-code").pipe(Flag.withDescription("Build setting pullLatestCode: when_stale, never, or default.")),
+    stalenessHours: optionalString("staleness-hours").pipe(Flag.withDescription("Build setting stalenessThresholdHours: 0-8760, or default.")),
+    installTimeoutMinutes: optionalString("install-timeout-minutes").pipe(Flag.withDescription("Build setting installTimeoutMinutes: 5-300, or default.")),
+    dryRun: Flag.boolean("dry-run").pipe(Flag.withDescription("Validate normalized PATCH payload(s) offline without network requests.")),
+  }, (args) => respond(Effect.gen(function* () {
+    const repos = yield* readEnvReposInput({ repo: args.repo, reposFile: args.reposFile });
+    const configJson = yield* readEnvConfigInput({ config: args.config, configFile: args.configFile });
+    const input: operations.UpdateEnvironmentInput = {
+      name: optional(args.name),
+      id: optional(args.id),
+      rename: optional(args.rename),
+      configJson,
+      repos,
+      buildSettings: {
+        pullLatestCode: optional(args.pullLatestCode),
+        stalenessThresholdHours: optional(args.stalenessHours),
+        installTimeoutMinutes: optional(args.installTimeoutMinutes),
+      },
+    };
+    return yield* args.dryRun ? operations.validate(() => operations.previewUpdateEnvironment(input)) : operations.updateEnvironment(input);
+  }))).pipe(Command.withDescription("Update environment configuration, name, multi-repo list, or buildSettings (--install-timeout-minutes, etc.).")),
+  Command.make("delete", {
+    name: optionalString("name"),
+    id: optionalString("id"),
+    confirm: Flag.boolean("confirm"),
+  }, (args) => respond(operations.deleteEnvironment({
+    name: optional(args.name),
+    id: optional(args.id),
+    confirm: args.confirm,
+  }))).pipe(Command.withDescription("Permanently delete a saved Cloud Agent environment (requires --confirm).")),
+  Command.make("history", {
+    name: optionalString("name"),
+    id: optionalString("id"),
+    limit,
+    cursor,
+    ...pageFlags,
+  }, (args) => respond(operations.listEnvironmentHistory(
+    { name: optional(args.name), id: optional(args.id) },
+    args.limit,
+    optional(args.cursor),
+    args,
+  ))).pipe(Command.withDescription("List configuration change history for a saved environment.")),
+  Command.make("builds", {
+    name: optionalString("name"),
+    id: optionalString("id"),
+    cursor,
+    ...pageFlags,
+  }, (args) => respond(operations.listEnvironmentBuilds(
+    { name: optional(args.name), id: optional(args.id) },
+    optional(args.cursor),
+    args,
+  ))).pipe(Command.withDescription("List snapshot Builds for a saved environment.")),
   Command.make("rebuild", {
     name: optionalString("name"),
     id: optionalString("id"),
@@ -277,6 +440,7 @@ const environments = Command.make("envs").pipe(Command.withSubcommands([
       intervalSeconds: optional(args.interval) ?? config.wait?.intervalSeconds ?? 5,
     });
   }))).pipe(Command.withDescription("Trigger a fresh snapshot Build for a saved environment (--name or --id) and optionally --wait.")),
+  envSecretsCommand,
 ]));
 
 const artifacts = Command.make("artifacts").pipe(Command.withSubcommands([

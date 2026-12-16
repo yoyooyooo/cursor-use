@@ -193,6 +193,44 @@ for (const entrypoint of ["src/main.ts", "dist/main.js"]) {
       expect(envs.exitCode).toBe(0);
       expect(envs.stdout).toContain("--name");
       expect(envs.stdout).toContain("--id");
+      const envCreateDry = await invoke(entrypoint, [
+        "envs", "create",
+        "--name", "tts",
+        "--repo", "https://github.com/example/agent-kit",
+        "--config", `{"install":"bash install.sh","start":"bash start.sh"}`,
+        "--dry-run",
+        "--json",
+      ]);
+      expect(envCreateDry.exitCode).toBe(0);
+      expect(JSON.parse(envCreateDry.stdout)).toMatchObject({
+        ok: true,
+        data: {
+          dryRun: true,
+          remoteValidated: false,
+          request: {
+            owner: "personal",
+            name: "tts",
+            repos: [{ url: "https://github.com/example/agent-kit" }],
+            parsedConfiguration: { install: "bash install.sh", start: "bash start.sh" },
+          },
+        },
+      });
+      const envUpdateDry = await invoke(entrypoint, [
+        "envs", "update",
+        "--name", "tts",
+        "--install-timeout-minutes", "180",
+        "--dry-run",
+        "--json",
+      ]);
+      expect(envUpdateDry.exitCode).toBe(0);
+      expect(JSON.parse(envUpdateDry.stdout)).toMatchObject({
+        ok: true,
+        data: {
+          dryRun: true,
+          selector: { name: "tts" },
+          buildSettingsPatch: { installTimeoutMinutes: 180 },
+        },
+      });
       const localStats = await invoke(entrypoint, ["stats", "--days", "7"]);
       expect(localStats.exitCode).toBe(0);
       expect(JSON.parse(localStats.stdout)).toMatchObject({ ok: true, data: { remoteSampled: false, local: { windowDays: 7, receiptCount: 0 } } });

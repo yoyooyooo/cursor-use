@@ -13,6 +13,30 @@ import {
   type LaunchInput,
 } from "./launch-input.ts";
 export { launchBody, previewLaunch, resolveLaunchPlan, type LaunchInput } from "./launch-input.ts";
+export {
+  createEnvironment,
+  deleteEnvironment,
+  deleteEnvironmentSecret,
+  listEnvironmentBuilds,
+  listEnvironmentHistory,
+  listEnvironments,
+  listEnvironmentSecrets,
+  previewCreateEnvironment,
+  previewUpdateEnvironment,
+  rebuildEnvironment,
+  resolveEnvironmentId,
+  resolveSecretValueInput,
+  setEnvironmentSecret,
+  showEnvironment,
+  updateEnvironment,
+  type BuildSettingsPatchInput,
+  type CreateEnvironmentInput,
+  type EnvPageOptions,
+  type EnvSelector,
+  type RebuildEnvironmentInput,
+  type SetEnvironmentSecretInput,
+  type UpdateEnvironmentInput,
+} from "./environments.ts";
 
 export const activeRunStatuses = new Set(["CREATING", "RUNNING", "WAITING_FOR_BACKGROUND_WORK"]);
 export const terminalRunStatuses = new Set(["FINISHED", "ERROR", "CANCELLED", "EXPIRED"]);
@@ -31,12 +55,6 @@ function request<A>(method: Method, path: string, schema: Schema.Codec<A>, body?
 
 const agentPath = (id: string) => `/v1/agents/${encodeURIComponent(id)}`;
 const runPath = (agentId: string, runId: string) => `${agentPath(agentId)}/runs/${encodeURIComponent(runId)}`;
-const envPath = (id: string) => `/v1/environments/${encodeURIComponent(id)}`;
-
-function validateEnvironmentId(id: string): string {
-  assertInput(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id), "Expected a valid environment ID.");
-  return id;
-}
 
 export const whoami = () => request("GET", "/v1/me", S.Me);
 export const models = () => request("GET", "/v1/models", S.Models).pipe(Effect.map(data => ({ ...data, source: "authoritative", observedAt: new Date().toISOString(), complete: true })));
@@ -55,7 +73,8 @@ export const capabilities = {
     "agents list/show/result/launch/follow-up/steer/archive/unarchive/delete/stream/usage/reconcile",
     "runs list/show/wait/stream/cancel",
     "receipts list (--limit/--state/--operation)/show/bind-run",
-    "envs list/show/rebuild",
+    "envs list/show/create/update/delete/history/builds/rebuild",
+    "envs secrets list/set/delete (zero-argv secret writes via --value-stdin or --from-env)",
     "usage",
     "stats (local receipt + remote usage telemetry)",
     "artifacts list/url/download",
@@ -90,7 +109,12 @@ export const capabilities = {
     "agents unarchive",
     "agents delete (--confirm)",
     "runs cancel",
+    "envs create",
+    "envs update",
+    "envs delete (--confirm)",
     "envs rebuild",
+    "envs secrets set",
+    "envs secrets delete (--confirm)",
     "receipts bind-run (local)",
     "artifacts download (local file)",
     "skill --install/--uninstall (local skill directory)",
@@ -746,173 +770,6 @@ export function artifacts(agentId: string): Effect.Effect<typeof S.ArtifactPage.
 export function artifacts(agentId: string, path: string): Effect.Effect<typeof S.ArtifactUrl.Type, Fault, CursorApi>;
 export function artifacts(agentId: string, path?: string): Effect.Effect<typeof S.ArtifactPage.Type | typeof S.ArtifactUrl.Type, Fault, CursorApi> {
   return path !== undefined ? artifactUrl(agentId, path) : listArtifacts(agentId);
-}
-
-export type EnvPageOptions = {
-  all?: boolean | undefined;
-  maxPages?: number | undefined;
-  query?: string | undefined;
-  owner?: string | undefined;
-  named?: boolean | undefined;
-  repo?: string | undefined;
-};
-
-export function listEnvironments(limit = 20, cursor?: string, options: EnvPageOptions = {}) {
-  return collectPages(next => Effect.gen(function* () {
-    const query = yield* validate(() => {
-      const params = new URLSearchParams(pagination(limit, next));
-      if (options.query !== undefined) {
-        assertInput(options.query.trim().length > 0 && options.query.length <= 255, "Environment query must be 1 to 255 non-blank characters.");
-        params.set("query", options.query);
-      }
-      if (options.owner !== undefined) {
-        assertInput(options.owner === "personal" || options.owner === "team", "Environment owner filter must be personal or team.");
-        params.set("owner", options.owner);
-      }
-      if (options.named !== undefined) params.set("named", String(options.named));
-      if (options.repo !== undefined) {
-        assertInput(options.repo.trim().length > 0, "Environment repo filter must be non-empty.");
-        params.set("repo", options.repo);
-      }
-      return params;
-    });
-    return yield* request("GET", `/v1/environments?${query}`, S.EnvironmentPage);
-  }), cursor, options).pipe(
-    Effect.map((page) => ({ ...page, catalogAvailable: true })),
-  );
-}
-
-function resolveEnvironmentId(selector: { id?: string | undefined; name?: string | undefined }) {
-  return Effect.gen(function* () {
-    yield* validate(() => {
-      assertInput((selector.id !== undefined) !== (selector.name !== undefined), "Provide exactly one of --id or --name.");
-      if (selector.id !== undefined) validateEnvironmentId(selector.id);
-      if (selector.name !== undefined) assertInput(selector.name.trim() === selector.name && selector.name.length > 0 && selector.name.length <= 255, "Use a non-empty exact environment name.");
-    });
-    if (selector.id !== undefined) return selector.id;
-    const name = selector.name!;
-    const listing = yield* listEnvironments(100, undefined, { all: true, maxPages: 10, query: name });
-    const matches = listing.items.filter((item) => item.name === name);
-    if (matches.length > 1) {
-      return yield* Effect.fail(new Fault({
-        code: "CONFLICT",
-        message: `Multiple saved environments match "${name}". Disambiguate with --id.`,
-        details: { name, matchingIds: matches.map((m) => m.id) },
-      }));
-    }
-    if (!listing.complete) {
-      return yield* Effect.fail(new Fault({
-        code: "INCOMPLETE_CATALOG",
-        message: `Environment catalog was truncated before "${name}" could be uniquely verified. Pass --id explicitly.`,
-        details: { name, matchCountSoFar: matches.length, pages: listing.pages, truncated: listing.truncated },
-      }));
-    }
-    if (matches.length === 0) {
-      return yield* Effect.fail(new Fault({ code: "NOT_FOUND", message: `Saved environment "${name}" was not found.`, details: { name } }));
-    }
-    return matches[0]!.id;
-  });
-}
-
-export function showEnvironment(selector: { id?: string | undefined; name?: string | undefined }) {
-  return Effect.gen(function* () {
-    const envId = yield* resolveEnvironmentId(selector);
-    const { environment, activeBuild } = yield* Effect.all({
-      environment: request("GET", envPath(envId), S.EnvironmentItem),
-      activeBuild: request("GET", `${envPath(envId)}/builds/active`, S.ActiveBuild),
-    }, { concurrency: 2 });
-    let buildDetail: typeof S.BuildDetail.Type | undefined;
-    if (activeBuild.buildId) {
-      const detailResult = yield* Effect.result(request("GET", `${envPath(envId)}/builds/${encodeURIComponent(activeBuild.buildId)}`, S.BuildDetail));
-      if (detailResult._tag === "Success") buildDetail = detailResult.success;
-    }
-    let parsedConfiguration: unknown;
-    if (environment.environmentJson) {
-      try { parsedConfiguration = JSON.parse(environment.environmentJson); } catch { /* leave raw string */ }
-    }
-    return {
-      ...environment,
-      ...(parsedConfiguration !== undefined ? { parsedConfiguration } : {}),
-      activeBuild,
-      ...(buildDetail ? { activeBuildDetail: buildDetail } : {}),
-      catalogAvailable: true,
-      source: "authoritative" as const,
-      git: {
-        source: "named-environment-snapshot" as const,
-        promptDoesNotReplaceSnapshotRepos: true,
-        envExclusiveOfRepoAndRef: true,
-        authoritativeAfterLaunch: "agent.repos",
-      },
-    };
-  });
-}
-
-export type RebuildEnvironmentInput = {
-  id?: string | undefined;
-  name?: string | undefined;
-  draft?: boolean | undefined;
-  wait?: boolean | undefined;
-  timeoutSeconds?: number | undefined;
-  intervalSeconds?: number | undefined;
-};
-
-export function rebuildEnvironment(input: RebuildEnvironmentInput) {
-  return Effect.gen(function* () {
-    const envId = yield* resolveEnvironmentId({ id: input.id, name: input.name });
-    const triggered = yield* request(
-      "POST",
-      `${envPath(envId)}/builds`,
-      S.TriggeredBuild,
-      input.draft ? { draft: true } : {},
-    );
-    if (!input.wait) {
-      return {
-        environmentId: triggered.environmentId,
-        buildId: triggered.id,
-        draft: Boolean(input.draft),
-        waited: false,
-        status: "TRIGGERED" as const,
-      };
-    }
-    let initialNotFoundPolls = 0;
-    const build = yield* boundedPoll(
-      input.timeoutSeconds ?? 900,
-      input.intervalSeconds ?? 5,
-      () => Effect.gen(function* () {
-        const current = yield* Effect.result(request("GET", `${envPath(envId)}/builds/${encodeURIComponent(triggered.id)}`, S.BuildDetail));
-        if (current._tag === "Failure") {
-          if (current.failure.code === "NOT_FOUND" && initialNotFoundPolls < 4) {
-            initialNotFoundPolls++;
-            return { done: false as const };
-          }
-          return yield* Effect.fail(current.failure);
-        }
-        const detail = current.success;
-        if (detail.status === "IN_PROGRESS") return { done: false as const };
-        if (detail.status === "SUCCEEDED" || detail.status === "SKIPPED") {
-          return { done: true as const, value: detail };
-        }
-        return yield* Effect.fail(new Fault({
-          code: "BUILD_UNSUCCESSFUL",
-          message: `Environment build ended with ${detail.status}.`,
-          details: { build: detail },
-        }));
-      }),
-      () => new Fault({
-        code: "WAIT_TIMEOUT",
-        message: "Stopped waiting locally for the environment build. The remote build continues.",
-        details: { environmentId: envId, buildId: triggered.id },
-      }),
-    );
-    return {
-      environmentId: triggered.environmentId,
-      buildId: triggered.id,
-      draft: Boolean(input.draft),
-      waited: true,
-      status: build.status,
-      build,
-    };
-  });
 }
 
 export function agentResult(agentId: string, runId?: string) {

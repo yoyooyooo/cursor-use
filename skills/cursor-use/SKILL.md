@@ -145,11 +145,23 @@ Follow-up returns a new `runId`. Follow-up while busy is never queued (`409` `pr
 ```sh
 cursor-use envs list --json
 cursor-use envs show --name <env-name> --json
+cursor-use envs create --name <env-name> --repo https://github.com/org/repo --config-file ./env.json --json
+cursor-use envs update --name <env-name> --config-file ./env.json --install-timeout-minutes 120 --json
+cursor-use envs history --name <env-name> --json
+cursor-use envs builds --name <env-name> --json
 cursor-use envs rebuild --name <env-name> --wait --json
+cursor-use envs delete --name <env-name> --confirm --json
+cursor-use envs secrets list --name <env-name> --json
+printf '%s' "$SECRET_VAL" | cursor-use envs secrets set --name <env-name> --secret-name MY_KEY --value-stdin --json
+cursor-use envs secrets set --name <env-name> --secret-name MY_KEY --from-env MY_KEY --json
+cursor-use envs secrets delete --name <env-name> --secret-name MY_KEY --confirm --json
 cursor-use artifacts download --agent-id <bc-id> --path <artifact-path> --output <new-file> --json
 cursor-use stats --days 30 --remote --json
 ```
 
+- Multiple named environments can share the same repository (`--repo`) while storing distinct declarative `environmentJson` configurations (`--config-file`).
+- `envs create` and `envs update` support `--dry-run` for offline schema and payload validation without reading `CURSOR_API_KEY`.
+- `envs secrets set` accepts secret values strictly via `--value-stdin` or `--from-env <ENV_VAR>` (never inline CLI flags) and supports `runtime_secret` (default) or `environment_variable`. Secret values are write-only and never returned by `secrets list` or echoed in errors.
 - `FINISHED` means this run ended. `emptyResult: true` means result text is missing; do not treat `ok:true` + `FINISHED` as accepted work.
 - `stats` summarizes recorded receipt token/cost telemetry (`rawCostCents`, `chargedCents`, `overageDetected`) and optional `--remote` account sampling.
 
