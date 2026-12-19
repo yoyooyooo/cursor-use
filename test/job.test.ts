@@ -10,6 +10,7 @@ import { CursorApi } from "../src/cursor-api.ts";
 import { Fault } from "../src/errors.ts";
 import {
   buildSingleTurnEntrypointScript,
+  buildSingleTurnJobPrompt,
   isValidJobTransition,
   JobStore,
   jobPull,
@@ -369,5 +370,27 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }
+  });
+
+  test("buildSingleTurnJobPrompt emits plain readable Bash without Base64 runner wrapper so @cheap models never corrupt long opaque tokens", () => {
+    const script = buildSingleTurnEntrypointScript({
+      jobId: "job_plainprompt01",
+      command: 'echo "plain-bash-ok" && exit 0',
+      artifactsDir: "/opt/cursor/artifacts",
+      bundleName: "plain-bundle",
+      chunkMb: 90,
+      drainAfterSeconds: 60,
+      epochCurrent: 1,
+      epochMax: 1,
+      epochFence: "ep_0001_aabbccdd",
+      remoteWorkdir: ".cursor-use-jobs/job_plainprompt01/workspace",
+    });
+    const prompt = buildSingleTurnJobPrompt(script);
+    expect(prompt).not.toContain("tempfile.mkstemp(prefix=\"cu-job-\"");
+    expect(prompt).not.toContain("base64.b64decode(sys.argv[1])");
+    const bashBlock = prompt.match(/```bash\n([\s\S]*?)\n```/)?.[1];
+    expect(bashBlock).toBeDefined();
+    const syntax = Bun.spawnSync(["/bin/bash", "-n"], { stdin: Buffer.from(bashBlock!, "utf8") });
+    expect(syntax.exitCode).toBe(0);
   });
 });

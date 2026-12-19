@@ -495,7 +495,10 @@ export function buildSingleTurnEntrypointScript(input: EntrypointBuildInput): st
     : [];
 
   const workloadScriptText = `#!/usr/bin/env bash\nset -e\n${input.command}\n`;
-  const workloadBase64 = Buffer.from(workloadScriptText, "utf8").toString("base64");
+  let workloadEofTag = `__CU_WORK_${createHash("sha256").update(workloadScriptText).digest("hex").slice(0, 12)}__`;
+  while (workloadScriptText.includes(workloadEofTag)) {
+    workloadEofTag = `${workloadEofTag}_X`;
+  }
   const isRelWorkdir = !input.remoteWorkdir.startsWith("/") && !input.remoteWorkdir.startsWith("$");
   const workdirAssignLine = isRelWorkdir
     ? `JOB_WORKDIR="\${HOME:-/tmp}/${input.remoteWorkdir.replace(/^\/+/, "")}"`
@@ -574,7 +577,10 @@ export function buildSingleTurnEntrypointScript(input: EntrypointBuildInput): st
     'RUN_LOG="$ARTIFACTS_DIR/run.log"',
     'DRAIN_MARKER="$JOB_SCRATCH/drain_triggered"',
     'WORK_SCRIPT="$JOB_SCRATCH/workload.sh"',
-    `python3 -c 'import base64,os,sys; raw=base64.b64decode(sys.argv[1]); fd=os.open(sys.argv[2],os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o700); os.write(fd,raw); os.close(fd)' ${shellQuote(workloadBase64)} "$WORK_SCRIPT"`,
+    `cat <<'${workloadEofTag}' > "$WORK_SCRIPT"`,
+    workloadScriptText.replace(/\n$/, ""),
+    workloadEofTag,
+    'chmod 0700 "$WORK_SCRIPT"',
     "set +e",
     '( cd "$JOB_WORKDIR" && bash "$WORK_SCRIPT" ) >"$RUN_LOG" 2>&1 &',
     'WORK_PID=$!',
@@ -729,15 +735,14 @@ export function buildSingleTurnEntrypointScript(input: EntrypointBuildInput): st
 }
 
 export function buildSingleTurnJobPrompt(entrypointScript: string): string {
-  const encoded = Buffer.from(entrypointScript, "utf8").toString("base64");
-  const runnerLine = `python3 -c 'import base64,os,subprocess,sys,tempfile; fd,p=tempfile.mkstemp(prefix="cu-job-",suffix=".sh"); os.write(fd,base64.b64decode(sys.argv[1])); os.close(fd); os.chmod(p,0o700);\ntry: sys.exit(subprocess.call(["bash",p]))\nfinally:\n try: os.unlink(p)\n except OSError: pass' ${shellQuote(encoded)}`;
+  const cleanBody = entrypointScript.replace(/^#!\/usr\/bin\/env bash\r?\n/, "").trim();
   return [
     "You are a deterministic single-turn batch runner. STRICT RULES:",
-    "1. Execute the SINGLE foreground terminal command below ONCE (`is_background: false`, `timeout: 84600000`).",
+    "1. Execute the SINGLE foreground bash script below ONCE via `run_terminal_cmd` (`is_background: false`, `timeout: 84600000`). NEVER set `is_background: true`.",
     "2. Do NOT inspect repositories, read logs, debug exit codes, modify scripts, retry commands, or write prose summaries.",
     "3. Regardless of command output, reply with the exact single word `DONE` immediately after the command exits.",
     "```bash",
-    runnerLine,
+    cleanBody,
     "```",
   ].join("\n");
 }
