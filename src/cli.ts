@@ -688,7 +688,7 @@ const poolCommand = Command.make("pool").pipe(
   Command.withDescription("Manage multi-platform warm Cloud VM pools, Slot-0 self-compute guards, and keyless data-plane descriptors."),
   Command.withSubcommands([
     Command.make("acquire", {
-      env: Flag.string("env").pipe(Flag.withDescription("Target saved Cloud Agent environment name (e.g. common, tts, env-macos).")),
+      env: Flag.string("env").pipe(Flag.withDescription("Target saved Cloud Agent environment name (e.g. my-linux-env, my-macos-env, my-windows-env).")),
       min: Flag.integer("min").pipe(Flag.withDefault(1), Flag.withDescription("Minimum required compute slots (1-50; default 1).")),
       max: Flag.integer("max").pipe(Flag.optional, Flag.withDescription("Maximum elastic compute slots (defaults to --min).")),
       keepWarm: optionalString("keep-warm").pipe(Flag.withDescription("Warm retention window after release (e.g. 15m, 900s; default 15m).")),
@@ -742,6 +742,9 @@ const poolCommand = Command.make("pool").pipe(
       ownerId: optionalString("owner-id"),
       keepWarm: optionalString("keep-warm").pipe(Flag.withDescription("Warm retention window override (e.g. 15m, 0; defaults to each lease's saved keep-warm setting).")),
       archive: Flag.boolean("archive").pipe(Flag.withDescription("Archive leased Cloud VMs instead of returning to warm pool (Slot 0 is always protected).")),
+      saveBundle: optionalString("save-bundle").pipe(Flag.withDescription("Save git bundles + uncommitted tarballs of dirty/unpushed repos locally before teardown.")),
+      savePatch: optionalString("save-patch").pipe(Flag.withDescription("Save git diff patches + uncommitted tarballs of dirty repos locally before teardown.")),
+      allowDirty: Flag.boolean("allow-dirty").pipe(Flag.withDescription("Proceed with VM teardown even if dirty/unpushed git worktrees are detected.")),
     }, (args) => respond(Effect.gen(function* () {
       const pos = optional(args.positionalSelector);
       const expSlotId = optional(args.slotId);
@@ -762,6 +765,9 @@ const poolCommand = Command.make("pool").pipe(
         ownerId,
         keepWarm: optional(args.keepWarm),
         archive: args.archive,
+        saveBundleDir: optional(args.saveBundle),
+        savePatchDir: optional(args.savePatch),
+        allowDirty: args.allowDirty,
       });
     }))).pipe(Command.withDescription("Release pool lease(s) back to HOT_IDLE/IDLE_WARM or optionally archive.")),
     poolStatusSubcommand("status"),
@@ -880,6 +886,9 @@ const vmClusterCommand = Command.make("cluster").pipe(
       prefix: optionalString("prefix").pipe(Flag.withDescription("Target cluster prefix (<prefix>-* or label cluster=<prefix>).")),
       label: vmLabelFlag,
       archive: Flag.boolean("archive").pipe(Flag.withDescription("Soft-archive all matched Cloud Agents and unpin them after releasing leases.")),
+      saveBundle: optionalString("save-bundle").pipe(Flag.withDescription("Save git bundles + uncommitted tarballs of dirty/unpushed repos locally before teardown.")),
+      savePatch: optionalString("save-patch").pipe(Flag.withDescription("Save git diff patches + uncommitted tarballs of dirty repos locally before teardown.")),
+      allowDirty: Flag.boolean("allow-dirty").pipe(Flag.withDescription("Proceed with cluster teardown even if dirty/unpushed git worktrees are detected.")),
       concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent VM teardowns (1-16; default 6).")),
       waitTimeout: Flag.integer("wait-timeout").pipe(Flag.optional, Flag.withDescription("Seconds to wait per shard for terminal run status (default 35).")),
       allowPartial: Flag.boolean("allow-partial").pipe(Flag.withDescription("Return ok:true even if individual shards fail to release.")),
@@ -889,6 +898,9 @@ const vmClusterCommand = Command.make("cluster").pipe(
       prefix: optional(args.prefix),
       labels: args.label,
       archive: args.archive,
+      saveBundleDir: optional(args.saveBundle),
+      savePatchDir: optional(args.savePatch),
+      allowDirty: args.allowDirty,
       concurrency: optional(args.concurrency),
       waitTimeoutSeconds: optional(args.waitTimeout),
       allowPartial: args.allowPartial,
@@ -1050,6 +1062,9 @@ const vmCommand = Command.make("vm").pipe(
       ...vmSelectorFlags,
       pullArtifacts: optionalString("pull-artifacts").pipe(Flag.withDescription("Download /opt/cursor/artifacts/* via v1 S3 API before closing.")),
       archive: Flag.boolean("archive").pipe(Flag.withDescription("Soft-archive the Cloud Agent after the lease run finishes.")),
+      saveBundle: optionalString("save-bundle").pipe(Flag.withDescription("Save git bundles + uncommitted tarballs of dirty/unpushed repos locally before teardown.")),
+      savePatch: optionalString("save-patch").pipe(Flag.withDescription("Save git diff patches + uncommitted tarballs of dirty repos locally before teardown.")),
+      allowDirty: Flag.boolean("allow-dirty").pipe(Flag.withDescription("Proceed with VM teardown even if dirty/unpushed git worktrees are detected.")),
       waitTimeout: Flag.integer("wait-timeout").pipe(Flag.optional, Flag.withDescription("Seconds to wait for terminal run status (default 35).")),
     }, (args) => respond(vmOps.vmDown({
       name: optional(args.name),
@@ -1057,6 +1072,9 @@ const vmCommand = Command.make("vm").pipe(
       requestId: optional(args.requestId),
       pullArtifactsDir: optional(args.pullArtifacts),
       archive: args.archive,
+      saveBundleDir: optional(args.saveBundle),
+      savePatchDir: optional(args.savePatch),
+      allowDirty: args.allowDirty,
       sshUser: optional(args.sshUser),
       tailscaleTag: optional(args.tailscaleTag),
       waitTimeoutSeconds: optional(args.waitTimeout),

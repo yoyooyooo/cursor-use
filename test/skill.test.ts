@@ -84,6 +84,22 @@ test("the skill matches shipped CLI contract, zero-key data plane, multi-VM mesh
       expect(fileText.toLowerCase().includes(tok.toLowerCase())).toBe(false);
     }
   }
+
+  // Wave 1B desensitization gate across src/, skills/, README*, and docs/
+  const blacklistRe = new RegExp(
+    `\\b(agent-kit|cursor-ephemeral|OMP|Dagu|${["mag", "pie-us"].join("")}|${["phy", "jjy"].join("")})\\b|ops\\/hosts|\\bcommon\\s*\\|\\s*tts\\b|common,\\s*tts,\\s*env-macos`,
+    "i",
+  );
+  const scopedFiles = trackedFiles.filter((p) =>
+    p.startsWith("src/") || p.startsWith("skills/") || p.startsWith("docs/") || /^README/i.test(p),
+  );
+  const violations: string[] = [];
+  for (const relPath of scopedFiles) {
+    const fileText = readFileSync(join(repoRoot, relPath), "utf8");
+    const match = fileText.match(blacklistRe);
+    if (match) violations.push(`${relPath}: ${match[0]}`);
+  }
+  expect(violations).toEqual([]);
 });
 
 test("installBundledSkill and uninstallBundledSkill protect unmanaged dirs and external symlinks unless --force is passed", async () => {

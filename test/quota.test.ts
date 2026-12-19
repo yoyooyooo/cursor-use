@@ -3,12 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Layer } from "effect";
+import { parseUserConfig } from "../src/config.ts";
 import { CursorApi } from "../src/cursor-api.ts";
 import { Fault, formatErrorEnvelope } from "../src/errors.ts";
 import { resolveLaunchPlan } from "../src/launch-input.ts";
 import * as operations from "../src/operations.ts";
 import {
   classifyModelQuotaBar,
+  classifyQuotaPool,
   inferLowCostTier,
   makeQuotaStore,
   QuotaStore,
@@ -264,5 +266,33 @@ describe("dual quota-bar circuit breaker, non-escalation guard & SQLite token bu
     } finally {
       rmSync(stateDir, { recursive: true, force: true });
     }
+  });
+
+  test("classifyQuotaPool supports default two-pool mapping and config-driven quota.pools overrides", () => {
+    expect(classifyQuotaPool("auto")).toBe("auto_composer");
+    expect(classifyQuotaPool("composer-2.5")).toBe("auto_composer");
+    expect(classifyQuotaPool("composer-2.0-fast:slow")).toBe("auto_composer");
+    expect(classifyQuotaPool("claude-haiku-5-5")).toBe("api");
+    expect(classifyQuotaPool("gpt-5")).toBe("api");
+
+    const parsed = parseUserConfig(JSON.stringify({
+      version: 2,
+      environments: {
+        "my-win-env": { platform: "windows", inboundSsh: false, sshUser: "runner" },
+      },
+      quota: {
+        pools: {
+          fast_pool: { matchModels: ["gemini-*-flash", "haiku"], roles: ["@cheap"] },
+          custom_auto: { matchModels: ["composer*"] },
+        },
+      },
+    }));
+    expect(classifyQuotaPool("gemini-2.5-flash", parsed)).toBe("fast_pool");
+    expect(classifyQuotaPool("claude-haiku-5-5", parsed)).toBe("api");
+    expect(classifyQuotaPool("haiku-5", parsed)).toBe("fast_pool");
+    expect(classifyQuotaPool("@cheap:low", parsed)).toBe("fast_pool");
+    expect(classifyQuotaPool("composer-3.0", parsed)).toBe("custom_auto");
+    expect(classifyQuotaPool("auto", parsed)).toBe("auto_composer");
+    expect(classifyQuotaPool("claude-sonnet-4-6", parsed)).toBe("api");
   });
 });

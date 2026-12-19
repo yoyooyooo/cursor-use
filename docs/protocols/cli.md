@@ -79,7 +79,7 @@ Prompt 必须从 `--prompt` 与 `--prompt-file` 二选一，非空且不超过 5
 
 ### 用户级配置
 
-CLI 可读取 `~/.cursor-use/config.json`。文件不存在时保持现有默认行为。文件必须是 64 KiB 以内的普通 JSON 文件，顶层支持 `version: 1` 或 `version: 2`（含 OMP 同构 `modelRoles`、`@role` 指针、有序回退数组与 `defaultThinkingLevel`）；损坏、超限、循环引用或多余字段会在派发前返回 `INVALID_CONFIG`，不会静默忽略。
+CLI 可读取 `~/.cursor-use/config.json`。文件不存在时保持现有默认行为。文件必须是 64 KiB 以内的普通 JSON 文件，顶层支持 `version: 1` 或 `version: 2`（含角色别名 `modelRoles`、`@role` 指针、有序回退数组与 `defaultThinkingLevel`）；损坏、超限、循环引用或多余字段会在派发前返回 `INVALID_CONFIG`，不会静默忽略。
 
 当前支持模型默认值和等待默认值：
 

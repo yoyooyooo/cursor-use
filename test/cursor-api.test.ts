@@ -186,3 +186,69 @@ test("429 on GET and idempotent bodyless lifecycle POSTs backs off up to 30s whi
   expect(runPostRes._tag).toBe("Failure");
   expect(runPostCalls).toBe(1);
 });
+
+test("GET NETWORK_ERROR retries up to 2 times with retryBaseDelayMs: 0 while mutating methods never retry", async () => {
+  let getCalls = 0;
+  const getApi = makeCursorApi({
+    apiKey: "unit-test-key",
+    retryBaseDelayMs: 0,
+    fetch: async () => {
+      getCalls++;
+      if (getCalls < 3) throw new TypeError("socket hang up ECONNRESET");
+      return Response.json({ ok: true });
+    },
+  });
+  const started = Date.now();
+  const res = await Effect.runPromise(getApi.request("GET", "/v1/me"));
+  expect(res).toEqual({ ok: true });
+  expect(getCalls).toBe(3);
+  expect(Date.now() - started).toBeLessThan(200);
+
+  let alwaysFailCalls = 0;
+  const alwaysFailApi = makeCursorApi({
+    apiKey: "unit-test-key",
+    retryBaseDelayMs: 0,
+    fetch: async () => {
+      alwaysFailCalls++;
+      throw new TypeError("UND_ERR_SOCKET");
+    },
+  });
+  const failRes = await Effect.runPromise(Effect.result(alwaysFailApi.request("GET", "/v1/me")));
+  expect(failRes._tag).toBe("Failure");
+  if (failRes._tag === "Failure") {
+    expect(failRes.failure.code).toBe("NETWORK_ERROR");
+  }
+  expect(alwaysFailCalls).toBe(3); // initial + 2 retries
+
+  let abortCalls = 0;
+  const abortApi = makeCursorApi({
+    apiKey: "unit-test-key",
+    retryBaseDelayMs: 0,
+    fetch: async () => {
+      abortCalls++;
+      throw new DOMException("The operation was aborted.", "AbortError");
+    },
+  });
+  const abortRes = await Effect.runPromise(Effect.result(abortApi.request("GET", "/v1/me")));
+  expect(abortRes._tag).toBe("Failure");
+  expect(abortCalls).toBe(1);
+
+  for (const method of ["POST", "PATCH", "PUT", "DELETE"] as const) {
+    let mutCalls = 0;
+    const mutApi = makeCursorApi({
+      apiKey: "unit-test-key",
+      retryBaseDelayMs: 0,
+      fetch: async () => {
+        mutCalls++;
+        throw new TypeError("ECONNRESET");
+      },
+    });
+    const mutRes = await Effect.runPromise(Effect.result(mutApi.request(method, "/v1/agents/bc-1", method === "DELETE" ? undefined : {})));
+    expect(mutRes._tag).toBe("Failure");
+    if (mutRes._tag === "Failure") {
+      expect(mutRes.failure.code).toBe("OUTCOME_UNKNOWN");
+      expect(mutRes.failure.uncertain).toBe(true);
+    }
+    expect(mutCalls).toBe(1);
+  }
+});

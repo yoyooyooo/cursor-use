@@ -13,10 +13,14 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Clock, Context, Effect, Layer, Schedule, Schema } from "effect";
+import { tryLoadUserConfigSync } from "./config.ts";
+import { resolveEnvironmentCapabilities } from "./environments.ts";
 import { assertInput, Fault, redact } from "./errors.ts";
 import * as operations from "./operations.ts";
 import { defaultStateDir, QuotaStore } from "./quota.ts";
+import { ReceiptStore } from "./receipts.ts";
 import {
+  isWindowsEnvName,
   listVms,
   shellQuote,
   VM_HOT_IDLE_WINDOW_SECONDS,
@@ -57,7 +61,7 @@ export const PoolSlotDescriptorSchema = Schema.Struct({
   envName: Schema.String,
   platform: Schema.Literals(POOL_PLATFORMS),
   hibernateSemantics: Schema.Literals(POOL_HIBERNATE_MODES),
-  sshUser: Schema.Literals(["ubuntu", "lume"]),
+  sshUser: Schema.String,
   tailscaleHost: Schema.String,
   host: Schema.String,
   dnsName: Schema.optional(Schema.String),
@@ -95,7 +99,7 @@ export type PoolSlotRecord = {
   readonly state: PoolSlotState;
   readonly host?: string | undefined;
   readonly dnsName?: string | undefined;
-  readonly sshUser: "ubuntu" | "lume";
+  readonly sshUser: string;
   readonly ephemeralRoot: string;
   readonly reposRoot: string;
   readonly syncDriver: "rsync" | "scp" | "artifacts";
@@ -123,29 +127,43 @@ export type PoolLeaseRecord = {
   readonly descriptor?: PoolSlotDescriptor | undefined;
 };
 
-export function inferPlatformFromEnvOrUser(envName: string, sshUser?: string): {
+export function inferPlatformFromEnvOrUser(
+  envName: string,
+  sshUser?: string,
+  authoritativePlatform?: "linux" | "macos" | "windows",
+  unameS?: string,
+): {
   readonly platform: PoolPlatform;
   readonly hibernateSemantics: PoolHibernateSemantics;
-  readonly sshUser: "ubuntu" | "lume";
+  readonly sshUser: string;
   readonly ephemeralRoot: string;
   readonly reposRoot: string;
 } {
-  const lowerEnv = envName.trim().toLowerCase();
-  const isMac = sshUser === "lume" || lowerEnv.includes("macos") || lowerEnv.includes("darwin");
+  const trimmedEnv = envName.trim();
+  const cfg = tryLoadUserConfigSync();
+  const caps = trimmedEnv ? resolveEnvironmentCapabilities(trimmedEnv, cfg) : { platform: "unknown" as const, inboundSsh: true };
+  const effAuth = authoritativePlatform ?? (caps.platform !== "unknown" ? caps.platform : undefined);
+  const lowerEnv = trimmedEnv.toLowerCase();
+  const uname = (unameS ?? "").trim();
+  const isMac = effAuth === "macos"
+    || (effAuth === undefined && /^Darwin$/i.test(uname))
+    || (effAuth === undefined && uname === "" && (lowerEnv.includes("macos") || lowerEnv.includes("darwin") || (sshUser ?? caps.sshUser) === "lume"));
   if (isMac) {
+    const uid = typeof process.getuid === "function" ? String(process.getuid()) : "self";
+    const resolvedUser = sshUser ?? caps.sshUser ?? "lume";
     return {
       platform: "macos",
       hibernateSemantics: "disk_only",
-      sshUser: "lume",
-      ephemeralRoot: "/private/tmp/cursor-ephemeral-501",
-      reposRoot: "/Users/lume/agent/repos",
+      sshUser: resolvedUser,
+      ephemeralRoot: caps.ephemeralRoot ?? `/private/tmp/cursor-use-${uid}`,
+      reposRoot: `/Users/${resolvedUser}/agent/repos`,
     };
   }
   return {
     platform: "linux",
     hibernateSemantics: "ram_and_disk",
-    sshUser: "ubuntu",
-    ephemeralRoot: "/dev/shm/cursor-slot",
+    sshUser: sshUser ?? caps.sshUser ?? "ubuntu",
+    ephemeralRoot: caps.ephemeralRoot ?? "/dev/shm/cursor-slot",
     reposRoot: "/workspace",
   };
 }
@@ -356,7 +374,7 @@ export class PoolStore extends Context.Service<PoolStore, {
   readonly updateLeaseDescriptor: (leaseId: string, patch: {
     readonly host: string;
     readonly dnsName?: string | undefined;
-    readonly sshUser: "ubuntu" | "lume";
+    readonly sshUser: string;
     readonly ephemeralRoot?: string | undefined;
     readonly syncDriver?: "rsync" | "scp" | "artifacts" | undefined;
     readonly descriptor: PoolSlotDescriptor;
@@ -1122,17 +1140,32 @@ function writeDescriptorFileAtomic(filePath: string, payload: unknown): string {
   }
 }
 
+function isClusterTaggedVm(item: Pick<DiscoveredVm, "vmName" | "labels" | "target">): boolean {
+  if (item.labels && typeof item.labels.cluster === "string" && item.labels.cluster.length > 0) return true;
+  const hay = `${item.vmName ?? ""} ${item.target ?? ""}`;
+  return hay.includes("[cursor-use-cluster:") || /(?:^|[\s,])cluster=/.test(hay);
+}
+
 function syncDiscoveredVmsToPool(envFilter?: string) {
   return Effect.gen(function* () {
     const poolStore = yield* PoolStore;
+    const receiptOpt = yield* Effect.serviceOption(ReceiptStore);
+    const pinnedIds = new Set<string>(
+      receiptOpt._tag === "Some"
+        ? yield* Effect.orElseSucceed(receiptOpt.value.listActivePinnedVmIds(), () => [] as ReadonlyArray<string>)
+        : [],
+    );
     const listed = yield* Effect.result(listVms({}));
     if (listed._tag === "Failure") return [] as ReadonlyArray<DiscoveredVm>;
     const nowMs = yield* Clock.currentTimeMillis;
     const nowIso = new Date(nowMs).toISOString();
     for (const item of listed.success.items) {
       if (!item.agentId) continue;
+      if (pinnedIds.has(item.agentId)) continue;
+      if (isClusterTaggedVm(item)) continue;
       const envName = item.environmentName ?? item.target ?? envFilter;
       if (!envName) continue;
+      if (isWindowsEnvName(envName)) continue;
       const meta = inferPlatformFromEnvOrUser(envName, item.sshUser);
       const unleasedState: PoolSlotState = item.online && item.sshReachable ? "HOT_IDLE" : "FROZEN";
       yield* poolStore.discoverSlot({
@@ -1177,10 +1210,10 @@ export function buildPoolSlotHealScript(options: {
   const platformCheck = options.platform === "macos"
     ? [
         `if [ ! -d ${shellQuote(ephemRoot)} ] || [ -L ${shellQuote(ephemRoot)} ] || [ ! -S /var/run/tailscaled.socket ]; then`,
-        `  for _ms in /agent/repos/*/ops/hosts/cursor-cloud/profiles/macos/start.sh "\${HOME:-/nonexistent}"/agent/repos/*/ops/hosts/cursor-cloud/profiles/macos/start.sh; do`,
-        `    if [ -f "$_ms" ]; then ${keepSimExport}bash "$_ms" >/dev/null 2>&1 || true; break; fi`,
-        "  done",
+        `  WAKE_HOOK="\${CURSOR_USE_WAKE_HOOK:-\${HOME:-/nonexistent}/.config/cursor-use/hooks/on-wake}"`,
+        `  if [ -x "$WAKE_HOOK" ]; then ${keepSimExport}"$WAKE_HOOK" >/dev/null 2>&1 || true; fi`,
         "fi",
+        `mkdir -p -m 0700 ${shellQuote(ephemRoot)} 2>/dev/null || true`,
         `test -d ${shellQuote(ephemRoot)} && test ! -L ${shellQuote(ephemRoot)}`,
         `chmod 0700 ${shellQuote(ephemRoot)}`,
         `MODE=$(stat -f '%Lp' ${shellQuote(ephemRoot)} 2>/dev/null || stat -c '%a' ${shellQuote(ephemRoot)})`,
@@ -1200,6 +1233,7 @@ export function buildPoolSlotHealScript(options: {
   const fencedLock = [
     "NOW_EPOCH=$(date +%s)",
     `if [ "$NOW_EPOCH" -ge "${expSec}" ]; then exit 16; fi`,
+    'if [ -f /tmp/cursor-vm-pin.lock ] || [ -f "$HOME/.cursor-use/pin.lock" ]; then exit 18; fi',
     'mkdir -p -m 0700 "$HOME/.cursor-use"',
     'if [ -f "$HOME/.cursor-use/lock" ]; then',
     '  CUR_LEASE=$(sed -n \'s/.*"leaseId":"\\([^"]*\\)".*/\\1/p\' "$HOME/.cursor-use/lock" 2>/dev/null || true)',
@@ -1391,10 +1425,38 @@ export function poolAcquire(options: PoolAcquireOptions) {
       return { min, max, keepWarmSeconds, ttlSeconds, priority, maxActiveVms, tier, ownerId, requestIdPrefix };
     });
 
+    const poolCfg = tryLoadUserConfigSync();
+    const cfgCaps = resolveEnvironmentCapabilities(options.env, poolCfg);
+    const resolvedPoolPlatform: "linux" | "macos" | "windows" | undefined =
+      cfgCaps.platform !== "unknown" ? cfgCaps.platform : undefined;
+    const poolInboundSsh = poolCfg?.environments?.[options.env]?.inboundSsh !== undefined
+      ? cfgCaps.inboundSsh
+      : !isWindowsEnvName(options.env, poolCfg);
+    if (!poolInboundSsh || resolvedPoolPlatform === "windows") {
+      return yield* Effect.fail(new Fault({
+        code: "UNSUPPORTED",
+        message: `Windows environment "${options.env}" does not support inbound SSH required for \`pool acquire\`.`,
+        nextStep: "use-run-or-job-submit",
+        details: {
+          platform: "windows",
+          env: options.env,
+          nextCommand: `cursor-use run --env ${options.env} --cmd "..." --json`,
+        },
+      }));
+    }
+
     const selfInfo = detectCloudSandboxSelf(options.selfEnv);
     const descriptors: PoolSlotDescriptor[] = [];
     const events: PoolLifecycleEvent[] = [];
     const excludeAgents = new Set<string>();
+    const receiptOpt = yield* Effect.serviceOption(ReceiptStore);
+    if (receiptOpt._tag === "Some") {
+      const pinnedIds = yield* Effect.orElseSucceed(
+        receiptOpt.value.listActivePinnedVmIds(),
+        () => [] as ReadonlyArray<string>,
+      );
+      for (const id of pinnedIds) excludeAgents.add(id);
+    }
 
     // 1. Slot-0 self-compute registration inside Cloud VM when --include-self is passed
     if (options.includeSelf && (selfInfo.inCloudSandbox || options.allowHostSlot0)) {
@@ -1405,7 +1467,7 @@ export function poolAcquire(options: PoolAcquireOptions) {
         }));
       }
       const selfAgent = selfInfo.agentId ?? "bc-host-self";
-      const meta = inferPlatformFromEnvOrUser(options.env);
+      const meta = inferPlatformFromEnvOrUser(options.env, undefined, resolvedPoolPlatform);
       const expIso = new Date(nowMs + validated.ttlSeconds * 1000).toISOString();
       if (selfInfo.inCloudSandbox) excludeAgents.add(selfAgent);
       const slot0Desc = assertZeroKeyDescriptor({
@@ -1582,7 +1644,7 @@ export function poolAcquire(options: PoolAcquireOptions) {
               message: `Cold-launched pool VM "${up.agentId ?? "unknown"}" did not establish a Tailscale SSH address.`,
             }));
           }
-          const meta = inferPlatformFromEnvOrUser(options.env, up.sshUser);
+          const meta = inferPlatformFromEnvOrUser(options.env, up.sshUser, resolvedPoolPlatform);
           const confirmedSyncDriver = up.syncDriver ?? "rsync";
           const slotId = `slot-${up.agentId.slice(3, 11)}`;
           const regNowMs = yield* Clock.currentTimeMillis;
@@ -1717,6 +1779,14 @@ export function buildFencedWarmReleaseScript(leaseId: string, expEpoch: number):
     "  fi",
     '  rm -f "$HOME/.cursor-use/lock"',
     "fi",
+    'if [ -d "$HOME/work" ] && [ -n "$(ls -A "$HOME/work" 2>/dev/null || true)" ]; then',
+    `  REL_DEST="$HOME/.cursor-use-released/${leaseId.replace(/[^a-zA-Z0-9._-]/g, "_")}-$NOW_EPOCH"`,
+    '  mkdir -p -m 0700 "$REL_DEST"',
+    '  for _entry in "$HOME/work"/* "$HOME/work"/.[!.]* "$HOME/work"/..?*; do',
+    '    [ -e "$_entry" ] || continue',
+    '    mv "$_entry" "$REL_DEST/" 2>/dev/null || true',
+    "  done",
+    "fi",
     "if [ -f /tmp/cursor-use-lease.expires ] && [ ! -L /tmp/cursor-use-lease.expires ]; then",
     "  OLD_EXP=$(tr -dc '0-9' < /tmp/cursor-use-lease.expires 2>/dev/null || true)",
     '  if [ -n "$OLD_EXP" ] && [ "$OLD_EXP" -gt "$NOW_EPOCH" ]; then',
@@ -1738,6 +1808,9 @@ export function poolRelease(options: {
   readonly ownerId?: string | undefined;
   readonly keepWarm?: string | number | undefined;
   readonly archive?: boolean | undefined;
+  readonly saveBundleDir?: string | undefined;
+  readonly savePatchDir?: string | undefined;
+  readonly allowDirty?: boolean | undefined;
   readonly selfEnv?: Readonly<Record<string, string | undefined>> | undefined;
   readonly selfOptions?: { readonly cursorOptExists?: boolean; readonly persistJsonPath?: string } | undefined;
 }) {
@@ -1796,7 +1869,13 @@ export function poolRelease(options: {
     for (const { lease, slot } of selectedRows) {
       const effectiveKeepWarm = explicitKeepWarmSeconds ?? lease.keepWarmSeconds;
       if (options.archive) {
-        const downRes = yield* Effect.result(vmDown({ agentId: slot.agentId, archive: true }));
+        const downRes = yield* Effect.result(vmDown({
+          agentId: slot.agentId,
+          archive: true,
+          saveBundleDir: options.saveBundleDir,
+          savePatchDir: options.savePatchDir,
+          allowDirty: options.allowDirty,
+        }));
         if (downRes._tag === "Failure") {
           failures.push({ slotId: slot.slotId, agentId: slot.agentId, error: downRes.failure.message });
           continue;
@@ -1811,7 +1890,13 @@ export function poolRelease(options: {
         continue;
       }
       if (effectiveKeepWarm === 0) {
-        const downRes = yield* Effect.result(vmDown({ agentId: slot.agentId, archive: false }));
+        const downRes = yield* Effect.result(vmDown({
+          agentId: slot.agentId,
+          archive: false,
+          saveBundleDir: options.saveBundleDir,
+          savePatchDir: options.savePatchDir,
+          allowDirty: options.allowDirty,
+        }));
         if (downRes._tag === "Failure") {
           failures.push({ slotId: slot.slotId, agentId: slot.agentId, error: downRes.failure.message });
           continue;

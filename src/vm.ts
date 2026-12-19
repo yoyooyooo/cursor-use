@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { Clock, Context, Deferred, Effect, Fiber, Layer, Stream } from "effect";
 import { downloadArtifact, type DownloadOptions, type DownloadReceipt } from "./artifact-download.ts";
-import { loadUserConfig, SSH_USER_RE, validateSshUser, validateTailscaleTag, type UserConfig } from "./config.ts";
+import { loadUserConfig, SSH_USER_RE, tryLoadUserConfigSync, validateSshUser, validateTailscaleTag, type UserConfig } from "./config.ts";
+import { resolveEnvironmentCapabilities } from "./environments.ts";
 import { CursorApi } from "./cursor-api.ts";
 import { assertInput, Fault, validateAgentId } from "./errors.ts";
 import * as operations from "./operations.ts";
@@ -15,6 +16,8 @@ export const VM_LEASE_JSON_PATH = "/tmp/cursor-use-lease.json";
 export const VM_LEASE_EXPIRES_PATH = "/tmp/cursor-use-lease.expires";
 export const VM_ARTIFACT_LEASE_PATH = "/opt/cursor/artifacts/cursor-use-lease.json";
 export const VM_IDENTITY_JSON_PATH = "$HOME/.cursor-use-vm.json";
+export const VM_PIN_LOCK_TMP_PATH = "/tmp/cursor-vm-pin.lock";
+export const VM_PIN_LOCK_PERSIST_PATH = "$HOME/.cursor-use/pin.lock";
 
 export const VM_HOT_IDLE_WINDOW_SECONDS = 900;
 export const VM_MAX_RUN_HARD_TIMEOUT_SECONDS = 86_400;
@@ -895,26 +898,8 @@ export function buildVmLeasePrompt(options: {
     "    if [ -n \"$TS_IP\" ] && printf '%s' \"$_ts_self\" | grep -q '\"BackendState\": *\"Running\"' && printf '%s' \"$_ts_self\" | grep -q '\"Online\": *true'; then break; fi",
     "    TS_IP=''",
     "    if [ \"$_ts_tries\" = \"3\" ] || [ \"$_ts_tries\" = \"12\" ]; then",
-    "      if [ \"$(uname -s 2>/dev/null || true)\" = \"Darwin\" ]; then",
-    "        for _mac_start in /agent/repos/agent-kit/ops/hosts/cursor-cloud/profiles/macos/start.sh \"${HOME:-/nonexistent}\"/agent/repos/agent-kit/ops/hosts/cursor-cloud/profiles/macos/start.sh /agent/repos/*/ops/hosts/cursor-cloud/profiles/macos/start.sh \"${HOME:-/nonexistent}\"/agent/repos/*/ops/hosts/cursor-cloud/profiles/macos/start.sh; do",
-    "          if [ -f \"$_mac_start\" ]; then bash \"$_mac_start\" >/dev/null 2>&1 || true; break; fi",
-    "        done",
-    "      fi",
-    "      for _ts_script in /agent/repos/agent-kit/ops/hosts/cursor-cloud/start/tailscale.sh \"${HOME:-/nonexistent}\"/agent/repos/agent-kit/ops/hosts/cursor-cloud/start/tailscale.sh /agent/repos/*/ops/hosts/cursor-cloud/start/tailscale.sh \"${HOME:-/nonexistent}\"/agent/repos/*/ops/hosts/cursor-cloud/start/tailscale.sh /workspace/*/ops/hosts/cursor-cloud/start/tailscale.sh /workspace/ops/hosts/cursor-cloud/start/tailscale.sh; do",
-    "        if [ -f \"$_ts_script\" ]; then",
-    "          if [ \"$_ts_tries\" = \"12\" ]; then",
-    "            for _st_dir in /run/cursor-tailscale /tmp/cursor-tailscale; do",
-    "              if [ -S \"$_st_dir/tailscaled.sock\" ] || [ -f \"$_st_dir/tailscaled.state\" ]; then",
-    "                sudo -n tailscale --socket=\"$_st_dir/tailscaled.sock\" logout >/dev/null 2>&1 || true",
-    "                sudo -n pkill -f \"$_st_dir/tailscaled\" >/dev/null 2>&1 || true",
-    "                sudo -n rm -f \"$_st_dir/tailscaled.state\" \"$_st_dir/tailscaled.sock\" >/dev/null 2>&1 || true",
-    "              fi",
-    "            done",
-    "          fi",
-    "          bash \"$_ts_script\" >/dev/null 2>&1 || true",
-    "          break",
-    "        fi",
-    "      done",
+    "      WAKE_HOOK=\"${CURSOR_USE_WAKE_HOOK:-${HOME:-/nonexistent}/.config/cursor-use/hooks/on-wake}\"",
+    "      if [ -x \"$WAKE_HOOK\" ]; then \"$WAKE_HOOK\" >/dev/null 2>&1 || true; fi",
     "    fi",
     "    sleep 1",
     "  done",
@@ -2850,6 +2835,267 @@ function buildDetachedLaunchCommand(shellExpr: string, logTarget: string): strin
   return `if command -v python3 >/dev/null 2>&1; then python3 -c ${shellQuote(pyBootstrap)} ${shellQuote(logTarget)} ${shellQuote(shellExpr)}; else ${shFallback}; fi`;
 }
 
+export function isWindowsEnvName(envName: string | undefined, config?: UserConfig): boolean {
+  const trimmed = (envName ?? "").trim();
+  if (!trimmed) return false;
+  const cfg = config ?? tryLoadUserConfigSync();
+  const caps = resolveEnvironmentCapabilities(trimmed, cfg);
+  if (caps.platform === "windows" || (cfg?.environments?.[trimmed]?.inboundSsh === false)) {
+    return true;
+  }
+  if (caps.platform === "linux" || caps.platform === "macos") {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  return lower === "windows" || lower === "win32" || lower.includes("windows") || /(?:^|[-_])win(?:[-_]|$)/.test(lower);
+}
+
+export function isVolatileRemotePath(remotePath: string): boolean {
+  const normalized = remotePath.trim();
+  return normalized === "/tmp"
+    || normalized.startsWith("/tmp/")
+    || normalized === "/private/tmp"
+    || normalized.startsWith("/private/tmp/")
+    || normalized === "/dev/shm"
+    || normalized.startsWith("/dev/shm/");
+}
+
+function assertSshSupportedForTarget(
+  target: { readonly environmentName?: string | undefined; readonly target?: string | undefined },
+  action: "ssh" | "exec" | "push",
+): Effect.Effect<void, Fault> {
+  const envLabel = target.environmentName ?? target.target;
+  if (isWindowsEnvName(envLabel)) {
+    const envArg = envLabel ? ` --env ${envLabel}` : "";
+    return Effect.fail(new Fault({
+      code: "UNSUPPORTED",
+      message: `Windows environments do not support inbound SSH for \`vm ${action}\`.`,
+      nextStep: "use-run-or-job-submit",
+      details: {
+        platform: "windows",
+        action,
+        ...(envLabel ? { env: envLabel } : {}),
+        nextCommand: `cursor-use run${envArg} --cmd "..." --json`,
+      },
+    }));
+  }
+  return Effect.void;
+}
+
+export type DirtyRepoEntry = {
+  readonly path: string;
+  readonly dirty: boolean;
+  readonly unpushedCount: number;
+};
+
+export type SavedBundleEntry = {
+  readonly repoPath: string;
+  readonly repoSlug: string;
+  readonly bundlePath?: string | undefined;
+  readonly patchPath?: string | undefined;
+  readonly uncommittedTarPath?: string | undefined;
+};
+
+export function buildDirtyWorktreeAuditCommand(): string {
+  return [
+    "set -u",
+    "DIRTY_FOUND=0",
+    "scan_repo() {",
+    '  _r="$1"',
+    '  [ -e "$_r/.git" ] || return 0',
+    '  _dirty=0',
+    '  _unpushed=0',
+    '  _st=$(git -C "$_r" status --porcelain 2>/dev/null || true)',
+    '  if [ -n "$_st" ]; then _dirty=1; fi',
+    '  if git -C "$_r" rev-parse --abbrev-ref --symbolic-full-name @{u} >/dev/null 2>&1; then',
+    '    _cnt=$(git -C "$_r" rev-list --count @{u}..HEAD 2>/dev/null || echo 0)',
+    '    case "$_cnt" in ""|*[!0-9]*) _cnt=0 ;; esac',
+    '    _unpushed="$_cnt"',
+    '  elif [ -n "$(git -C "$_r" remote 2>/dev/null || true)" ]; then',
+    '    _log=$(git -C "$_r" log --branches --not --remotes --oneline -n 1 2>/dev/null || true)',
+    '    if [ -n "$_log" ]; then _unpushed=1; fi',
+    '  fi',
+    '  if [ "$_dirty" -eq 1 ] || [ "$_unpushed" -gt 0 ]; then',
+    '    DIRTY_FOUND=1',
+    '    printf "DIRTY_REPO:%s|%s|%s\\n" "$_dirty" "$_unpushed" "$_r"',
+    '  fi',
+    "}",
+    'if [ -d "${HOME:-/nonexistent}/work" ]; then',
+    '  find "${HOME}/work" -maxdepth 3 \\( -name .cache -o -name .local -o -name .bun -o -name .cargo -o -name .npm -o -name .rustup -o -name .agents -o -name node_modules -o -name ".cursor-use*" \\) -prune -o -name .git -print 2>/dev/null | while IFS= read -r _g; do',
+    '    scan_repo "${_g%/.git}"',
+    '  done',
+    'fi',
+    'find "${HOME:-/nonexistent}" -maxdepth 3 \\( -name work -o -name .cache -o -name .local -o -name .bun -o -name .cargo -o -name .npm -o -name .rustup -o -name .agents -o -name node_modules -o -name ".cursor-use*" \\) -prune -o -name .git -print 2>/dev/null | while IFS= read -r _g; do',
+    '  scan_repo "${_g%/.git}"',
+    'done',
+    'printf "DIRTY_AUDIT_OK\\n"',
+  ].join("\n");
+}
+
+function repoSlugFromPath(repoPath: string): string {
+  const parts = repoPath.replace(/\/+$/, "").split("/").filter(Boolean);
+  const raw = parts[parts.length - 1] ?? "repo";
+  return raw.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "repo";
+}
+
+function parseDirtyRepoLines(stdout: string): ReadonlyArray<DirtyRepoEntry> {
+  const seen = new Set<string>();
+  const out: DirtyRepoEntry[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.startsWith("DIRTY_REPO:")) continue;
+    const payload = line.slice("DIRTY_REPO:".length);
+    const firstBar = payload.indexOf("|");
+    const secondBar = firstBar >= 0 ? payload.indexOf("|", firstBar + 1) : -1;
+    if (firstBar < 0 || secondBar < 0) continue;
+    const dirty = payload.slice(0, firstBar) === "1";
+    const unpushedCount = Number.parseInt(payload.slice(firstBar + 1, secondBar), 10) || 0;
+    const repoPath = payload.slice(secondBar + 1).trim();
+    if (!repoPath || seen.has(repoPath)) continue;
+    seen.add(repoPath);
+    out.push({ path: repoPath, dirty, unpushedCount });
+  }
+  return out;
+}
+
+export function runDirtyWorktreeGate(options: {
+  readonly host: string;
+  readonly sshUser: string;
+  readonly vmId: string;
+  readonly connectTimeoutSeconds: number;
+  readonly saveBundleDir?: string | undefined;
+  readonly savePatchDir?: string | undefined;
+  readonly allowDirty?: boolean | undefined;
+}): Effect.Effect<{
+  readonly dirtyRepos: ReadonlyArray<DirtyRepoEntry>;
+  readonly savedBundles: ReadonlyArray<SavedBundleEntry>;
+}, Fault, VmTransport> {
+  return Effect.gen(function* () {
+    const transport = yield* VmTransport;
+    const auditRes = yield* Effect.result(transport.sshExec({
+      host: options.host,
+      user: options.sshUser,
+      remoteCommand: buildDirtyWorktreeAuditCommand(),
+      connectTimeoutSeconds: Math.min(options.connectTimeoutSeconds, 5),
+      timeoutSeconds: 10,
+    }));
+    if (auditRes._tag === "Failure" || auditRes.success.exitCode !== 0) {
+      return { dirtyRepos: [], savedBundles: [] };
+    }
+    const dirtyRepos = parseDirtyRepoLines(auditRes.success.stdout);
+    if (dirtyRepos.length === 0) {
+      return { dirtyRepos: [], savedBundles: [] };
+    }
+
+    const outBaseDir = options.saveBundleDir ?? options.savePatchDir;
+    if (outBaseDir) {
+      const vmOutDir = resolve(join(outBaseDir, options.vmId));
+      mkdirSync(vmOutDir, { recursive: true, mode: 0o700 });
+      const savedBundles: SavedBundleEntry[] = [];
+      for (const repo of dirtyRepos) {
+        const slug = repoSlugFromPath(repo.path);
+        let bundlePath: string | undefined;
+        let patchPath: string | undefined;
+        let uncommittedTarPath: string | undefined;
+
+        if (options.saveBundleDir) {
+          const targetBundle = join(vmOutDir, `${slug}.bundle`);
+          const bRes = yield* transport.sshExec({
+            host: options.host,
+            user: options.sshUser,
+            remoteCommand: `git -C ${shellQuote(repo.path)} bundle create - --all | base64`,
+            connectTimeoutSeconds: Math.min(options.connectTimeoutSeconds, 5),
+            timeoutSeconds: 120,
+          });
+          if (bRes.exitCode !== 0 || bRes.stdout.trim().length === 0) {
+            return yield* Effect.fail(new Fault({
+              code: "VM_BUNDLE_SAVE_FAILED",
+              message: `Failed to export git bundle for ${repo.path} from VM ${options.vmId}.`,
+              details: { vmId: options.vmId, repoPath: repo.path, stderr: bRes.stderr },
+            }));
+          }
+          const rawBundle = Buffer.from(bRes.stdout.replace(/\s+/g, ""), "base64");
+          writeFileSync(targetBundle, rawBundle, { mode: 0o600 });
+          if (statSync(targetBundle).size <= 0) {
+            return yield* Effect.fail(new Fault({
+              code: "VM_BUNDLE_SAVE_FAILED",
+              message: `Saved git bundle for ${repo.path} is empty.`,
+              details: { vmId: options.vmId, repoPath: repo.path, bundlePath: targetBundle },
+            }));
+          }
+          bundlePath = targetBundle;
+        }
+
+        const pRes = yield* Effect.result(transport.sshExec({
+          host: options.host,
+          user: options.sshUser,
+          remoteCommand: `git -C ${shellQuote(repo.path)} diff HEAD`,
+          connectTimeoutSeconds: Math.min(options.connectTimeoutSeconds, 5),
+          timeoutSeconds: 60,
+        }));
+        if (pRes._tag === "Success" && pRes.success.exitCode === 0 && pRes.success.stdout.length > 0) {
+          const targetPatch = join(vmOutDir, `${slug}.patch`);
+          writeFileSync(targetPatch, pRes.success.stdout, { mode: 0o600 });
+          if (statSync(targetPatch).size > 0) patchPath = targetPatch;
+        }
+
+        if (repo.dirty) {
+          const tarCmd = [
+            `cd ${shellQuote(repo.path)}`,
+            `{ git diff --name-only -z HEAD 2>/dev/null; git ls-files --others --exclude-standard -z 2>/dev/null; } | sort -zu | tar --null -T - -czf - 2>/dev/null | base64`,
+          ].join(" && ");
+          const tRes = yield* Effect.result(transport.sshExec({
+            host: options.host,
+            user: options.sshUser,
+            remoteCommand: tarCmd,
+            connectTimeoutSeconds: Math.min(options.connectTimeoutSeconds, 5),
+            timeoutSeconds: 60,
+          }));
+          if (tRes._tag === "Success" && tRes.success.exitCode === 0 && tRes.success.stdout.trim().length > 0) {
+            const targetTar = join(vmOutDir, `${slug}-uncommitted.tar.gz`);
+            const rawTar = Buffer.from(tRes.success.stdout.replace(/\s+/g, ""), "base64");
+            if (rawTar.length > 0) {
+              writeFileSync(targetTar, rawTar, { mode: 0o600 });
+              if (statSync(targetTar).size > 0) uncommittedTarPath = targetTar;
+            }
+          }
+        }
+
+        if (options.savePatchDir && !options.saveBundleDir && !patchPath && !uncommittedTarPath) {
+          return yield* Effect.fail(new Fault({
+            code: "VM_PATCH_SAVE_FAILED",
+            message: `No patch or uncommitted archive could be saved for ${repo.path} on VM ${options.vmId}.`,
+            details: { vmId: options.vmId, repoPath: repo.path },
+          }));
+        }
+
+        savedBundles.push({
+          repoPath: repo.path,
+          repoSlug: slug,
+          ...(bundlePath ? { bundlePath } : {}),
+          ...(patchPath ? { patchPath } : {}),
+          ...(uncommittedTarPath ? { uncommittedTarPath } : {}),
+        });
+      }
+      return { dirtyRepos, savedBundles };
+    }
+
+    if (options.allowDirty) {
+      return { dirtyRepos, savedBundles: [] };
+    }
+
+    return yield* Effect.fail(new Fault({
+      code: "VM_DIRTY_WORKTREE",
+      message: `Refusing to tear down VM "${options.vmId}": ${dirtyRepos.length} repo(s) have uncommitted changes or unpushed commits.`,
+      nextStep: "save-bundle-or-allow-dirty",
+      details: {
+        vmId: options.vmId,
+        dirtyRepos,
+        nextCommand: `cursor-use vm down --id ${options.vmId} --save-bundle ./rescued-bundles`,
+      },
+    }));
+  });
+}
+
 export function vmExec(options: VmExecOptions) {
   return Effect.gen(function* () {
     const config = yield* loadUserConfig();
@@ -2889,6 +3135,13 @@ export function vmExec(options: VmExecOptions) {
     });
     const stdinBytes = yield* resolveVmExecStdin({ stdin: options.stdin, stdinFile: options.stdinFile });
 
+    const receiptStore = yield* ReceiptStore;
+    if (options.agentId) {
+      const receipts = yield* Effect.orElseSucceed(receiptStore.list(), () => [] as ReadonlyArray<Receipt>);
+      const match = receipts.find((r) => r.agentId === options.agentId && r.state === "submitted");
+      if (match) yield* assertSshSupportedForTarget(match, "exec");
+    }
+
     const { target, woken } = yield* ensureSshTargetReady({
       name: options.name,
       agentId: options.agentId,
@@ -2899,6 +3152,7 @@ export function vmExec(options: VmExecOptions) {
       tailscaleTag,
       connectTimeoutSeconds,
     });
+    yield* assertSshSupportedForTarget(target, "exec");
     if (!target.sshReachable || !target.host) {
       return yield* Effect.fail(new Fault({
         code: "VM_SSH_UNREACHABLE",
@@ -3045,6 +3299,12 @@ export function vmSync(options: VmSyncOptions) {
     });
 
     const startMs = yield* Clock.currentTimeMillis;
+    if (options.direction === "push" && options.agentId) {
+      const receiptStore = yield* ReceiptStore;
+      const receipts = yield* Effect.orElseSucceed(receiptStore.list(), () => [] as ReadonlyArray<Receipt>);
+      const match = receipts.find((r) => r.agentId === options.agentId && r.state === "submitted");
+      if (match) yield* assertSshSupportedForTarget(match, "push");
+    }
     const initialTarget = yield* resolveTargetVm({
       name: options.name,
       offOk: options.direction === "pull",
@@ -3056,6 +3316,9 @@ export function vmSync(options: VmSyncOptions) {
       tailscaleTag,
       connectTimeoutSeconds,
     });
+    if (options.direction === "push") {
+      yield* assertSshSupportedForTarget(initialTarget, "push");
+    }
 
     if (options.direction === "pull" && (!initialTarget.sshReachable || !initialTarget.host) && initialTarget.agentId) {
       const normalizedArtifact = remotePath.startsWith("/opt/cursor/artifacts/")
@@ -3187,6 +3450,12 @@ export function vmSync(options: VmSyncOptions) {
         },
       }));
     }
+    const warnings: string[] = [];
+    if (options.direction === "push" && isVolatileRemotePath(remotePath)) {
+      const msg = `Remote path ${remotePath} is on volatile storage and may be wiped across VM sleep/wake; prefer ~/work/<project>.`;
+      warnings.push(msg);
+      process.stderr.write(`WARNING: ${msg}\n`);
+    }
     return {
       direction: options.direction,
       driver,
@@ -3201,6 +3470,7 @@ export function vmSync(options: VmSyncOptions) {
       ...(attempts > 1 ? { attempts } : {}),
       woken,
       ...(!woken ? { tokensBurned: 0 } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   });
 }
@@ -3222,6 +3492,12 @@ export function vmSsh(options: VmSshOptions) {
     );
     const transport = yield* VmTransport;
     const willRunInteractive = !options.printOnly && transport.isInteractiveTty();
+    const receiptStore = yield* ReceiptStore;
+    if (options.agentId) {
+      const receipts = yield* Effect.orElseSucceed(receiptStore.list(), () => [] as ReadonlyArray<Receipt>);
+      const match = receipts.find((r) => r.agentId === options.agentId && r.state === "submitted");
+      if (match) yield* assertSshSupportedForTarget(match, "ssh");
+    }
     const { target } = willRunInteractive
       ? yield* ensureSshTargetReady({
           name: options.name,
@@ -3245,6 +3521,7 @@ export function vmSsh(options: VmSshOptions) {
             connectTimeoutSeconds,
           }),
         };
+    yield* assertSshSupportedForTarget(target, "ssh");
     if (!target.sshReachable || !target.host) {
       return yield* Effect.fail(new Fault({
         code: "VM_SSH_UNREACHABLE",
@@ -3289,6 +3566,9 @@ export type VmDownOptions = {
   readonly pullArtifactsDir?: string | undefined;
   readonly artifactOptions?: DownloadOptions | undefined;
   readonly archive?: boolean | undefined;
+  readonly saveBundleDir?: string | undefined;
+  readonly savePatchDir?: string | undefined;
+  readonly allowDirty?: boolean | undefined;
   readonly sshUser?: string | undefined;
   readonly tailscaleTag?: string | undefined;
   readonly waitTimeoutSeconds?: number | undefined;
@@ -3337,6 +3617,20 @@ export function vmDown(options: VmDownOptions) {
 
     const transport = yield* VmTransport;
     const store = yield* ReceiptStore;
+
+    let savedBundles: ReadonlyArray<SavedBundleEntry> = [];
+    if (target.host && !isWindowsEnvName(target.environmentName ?? target.target)) {
+      const gate = yield* runDirtyWorktreeGate({
+        host: target.host,
+        sshUser: targetSshUser,
+        vmId: target.agentId ?? target.vmName ?? target.host,
+        connectTimeoutSeconds,
+        saveBundleDir: options.saveBundleDir,
+        savePatchDir: options.savePatchDir,
+        allowDirty: options.allowDirty,
+      });
+      savedBundles = gate.savedBundles;
+    }
 
     let releaseMethod: "ssh-lease-file" | "api-cancel" | "already-idle" | undefined;
     if (target.host) {
@@ -3476,6 +3770,7 @@ export function vmDown(options: VmDownOptions) {
       ...(usageSummary !== undefined ? { usage: usageSummary } : {}),
       downloadedArtifacts,
       archived,
+      ...(savedBundles.length > 0 ? { savedBundles } : {}),
     };
   });
 }
@@ -3659,6 +3954,23 @@ export function vmPin(options: VmPinOptions = {}) {
         ? { rolloverCount: existingPin.rolloverCount }
         : {}),
     });
+
+    if (target.sshReachable && target.host && !isWindowsEnvName(target.environmentName ?? target.target)) {
+      const transport = yield* VmTransport;
+      const pinPayload = JSON.stringify({ agentId: target.agentId, pinnedAtEpoch: nowEpoch, maxExpiresAtEpoch });
+      const pinCmd = [
+        'mkdir -p -m 0700 "$HOME/.cursor-use"',
+        `printf '%s\\n' ${shellQuote(pinPayload)} > "${VM_PIN_LOCK_PERSIST_PATH}.tmp.$$" && mv -f "${VM_PIN_LOCK_PERSIST_PATH}.tmp.$$" "${VM_PIN_LOCK_PERSIST_PATH}" && chmod 0600 "${VM_PIN_LOCK_PERSIST_PATH}"`,
+        `printf '%s\\n' ${shellQuote(pinPayload)} > "${VM_PIN_LOCK_TMP_PATH}.tmp.$$" && mv -f "${VM_PIN_LOCK_TMP_PATH}.tmp.$$" "${VM_PIN_LOCK_TMP_PATH}" && chmod 0600 "${VM_PIN_LOCK_TMP_PATH}"`,
+      ].join(" && ");
+      yield* Effect.ignore(transport.sshExec({
+        host: target.host,
+        user: targetSshUser,
+        remoteCommand: pinCmd,
+        connectTimeoutSeconds: Math.min(connectTimeoutSeconds, 5),
+        timeoutSeconds: 10,
+      }));
+    }
 
     return {
       pin,

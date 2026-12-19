@@ -8,11 +8,14 @@ import {
   deleteEnvironmentSecret,
   listEnvironmentBuilds,
   listEnvironmentHistory,
+  listEnvironments,
   listEnvironmentSecrets,
   previewCreateEnvironment,
   previewUpdateEnvironment,
+  resolveEnvironmentCapabilities,
   resolveSecretValueInput,
   setEnvironmentSecret,
+  showEnvironment,
   updateEnvironment,
 } from "../src/environments.ts";
 
@@ -305,5 +308,58 @@ describe("environments full lifecycle & secrets", () => {
       confirm: true,
     }));
     expect(delSecret).toMatchObject({ environmentId: "env-1", name: "NOTION_TOKEN", versionId: "secv_new", deleted: true });
+  });
+
+  test("resolveEnvironmentCapabilities enforces precedence and normalizes list/show output", async () => {
+    // 1. Explicit config override wins over parsedConfiguration
+    expect(resolveEnvironmentCapabilities(
+      { name: "my-win", parsedConfiguration: { platform: "linux", user: "ubuntu" } },
+      { "my-win": { platform: "windows", inboundSsh: false, sshUser: "winuser", ephemeralRoot: "C:/Temp/ephem" } },
+    )).toEqual({
+      platform: "windows",
+      inboundSsh: false,
+      sshUser: "winuser",
+      ephemeralRoot: "C:/Temp/ephem",
+    });
+
+    // 2. parsedConfiguration.platform authoritative
+    expect(resolveEnvironmentCapabilities({
+      name: "win-env",
+      parsedConfiguration: { platform: "windows" },
+    })).toEqual({ platform: "windows", inboundSsh: false });
+
+    // 3. parsedConfiguration.macos -> macos, inboundSsh true
+    expect(resolveEnvironmentCapabilities({
+      name: "mac-env",
+      parsedConfiguration: { macos: { version: "15" } },
+    })).toEqual({ platform: "macos", inboundSsh: true });
+
+    // 4. parsedConfiguration.user without platform -> linux, inboundSsh true
+    expect(resolveEnvironmentCapabilities({
+      name: "lin-env",
+      parsedConfiguration: { user: "ubuntu" },
+    })).toEqual({ platform: "linux", inboundSsh: true, sshUser: "ubuntu" });
+
+    // 5. Unknown when no hints
+    expect(resolveEnvironmentCapabilities({ name: "plain", parsedConfiguration: {} })).toEqual({
+      platform: "unknown",
+      inboundSsh: false,
+    });
+
+    const f = makeEnvFixture();
+    f.envs.set("env-mac", {
+      id: "env-mac",
+      name: "my-mac",
+      owner: "personal",
+      environmentJson: JSON.stringify({ macos: { image: "base" } }),
+    });
+    const list = await f.run(listEnvironments(20, undefined, {}, { tts: { platform: "linux", inboundSsh: true } }));
+    const ttsItem = list.items.find((i) => i.id === "env-1");
+    const macItem = list.items.find((i) => i.id === "env-mac");
+    expect(ttsItem).toMatchObject({ platform: "linux", inboundSsh: true });
+    expect(macItem).toMatchObject({ platform: "macos", inboundSsh: true });
+
+    const shown = await f.run(showEnvironment({ id: "env-mac" }));
+    expect(shown).toMatchObject({ platform: "macos", inboundSsh: true });
   });
 });

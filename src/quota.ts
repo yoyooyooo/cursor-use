@@ -3,12 +3,14 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Context, Effect, Layer, Schedule } from "effect";
-import { tryLoadQuotaConfigSync } from "./config.ts";
+import { tryLoadQuotaConfigSync, type QuotaPoolConfig, type UserConfig } from "./config.ts";
 import { assertInput, Fault } from "./errors.ts";
 import type { ModelSelectionPlan, ResolvedCandidate } from "./model-roles.ts";
 
 export const QUOTA_BAR_IDS = ["bar1", "bar2"] as const;
 export type QuotaBarId = (typeof QUOTA_BAR_IDS)[number];
+export const DEFAULT_QUOTA_POOL_IDS = ["auto_composer", "api"] as const;
+export type QuotaPoolId = string;
 export type ModelQuotaClass = QuotaBarId | "premium";
 export type LowCostTier = "cheap" | "tiny";
 
@@ -91,6 +93,60 @@ export function classifyModelQuotaBar(modelId: string): ModelQuotaClass {
     return "bar2";
   }
   return "premium";
+}
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesModelPattern(candidate: string, pattern: string): boolean {
+  const p = pattern.trim().toLowerCase();
+  if (!p) return false;
+  if (p.includes("*") || p.includes("?")) {
+    const regexSource = "^" + p.split(/(\*|\?)/).map((part) => {
+      if (part === "*") return ".*";
+      if (part === "?") return ".";
+      return escapeRegExp(part);
+    }).join("") + "$";
+    return new RegExp(regexSource).test(candidate);
+  }
+  return candidate === p || candidate.startsWith(`${p}-`) || candidate.startsWith(`${p}.`) || candidate.startsWith(`${p}/`) || candidate.startsWith(`${p}_`);
+}
+
+function extractQuotaPools(
+  config?: Pick<UserConfig, "quota"> | UserConfig["quota"],
+): Readonly<Record<string, QuotaPoolConfig>> | undefined {
+  if (!config) return undefined;
+  if ("quota" in config && config.quota !== undefined) return config.quota.pools;
+  if ("pools" in config) return config.pools;
+  return undefined;
+}
+
+export function classifyQuotaPool(
+  modelOrRole: string,
+  config?: Pick<UserConfig, "quota"> | UserConfig["quota"],
+): QuotaPoolId {
+  const normalized = modelOrRole.trim().toLowerCase();
+  const head = normalized.split(":")[0] ?? normalized;
+  const bareRole = head.replace(/^@/, "");
+  const pools = extractQuotaPools(config);
+  if (pools) {
+    for (const [poolId, rule] of Object.entries(pools)) {
+      if (rule.roles?.some((role) => {
+        const r = role.trim().toLowerCase().split(":")[0] ?? role.trim().toLowerCase();
+        return r === head || r.replace(/^@/, "") === bareRole;
+      })) {
+        return poolId;
+      }
+      if (rule.matchModels?.some((pattern) => matchesModelPattern(normalized, pattern) || matchesModelPattern(head, pattern))) {
+        return poolId;
+      }
+    }
+  }
+  if (head === "auto" || bareRole === "auto" || /^composer(?:[-._/]|$)/.test(head)) {
+    return "auto_composer";
+  }
+  return "api";
 }
 
 export function inferLowCostTier(explicitTier: string | undefined, requestedModel: string | undefined): LowCostTier | undefined {

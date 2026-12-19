@@ -25,11 +25,12 @@ import {
   validateBundleName,
 } from "./artifact-bundle.ts";
 import { ArtifactDownloader, downloadArtifact, type DownloadOptions } from "./artifact-download.ts";
-import { loadUserConfig } from "./config.ts";
+import { loadUserConfig, tryLoadUserConfigSync } from "./config.ts";
+import { resolveEnvironmentCapabilities } from "./environments.ts";
 import { CursorApi } from "./cursor-api.ts";
 import { assertInput, Fault, redact } from "./errors.ts";
 import * as operations from "./operations.ts";
-import { defaultStateDir } from "./quota.ts";
+import { defaultStateDir, QuotaStore } from "./quota.ts";
 import { prepareArtifactsRoot, resolveSafeArtifactOutput } from "./run-task.ts";
 import { shellQuote, vmDown, vmSync, vmUp } from "./vm.ts";
 
@@ -44,7 +45,7 @@ export const JOB_STATES = [
   "archived",
 ] as const;
 export type JobState = (typeof JOB_STATES)[number];
-export type JobPlatform = "linux" | "macos" | "unknown";
+export type JobPlatform = "linux" | "macos" | "windows" | "unknown";
 
 export const DEFAULT_JOB_DRAIN_AFTER_SECONDS = 40 * 60; // 40m safe single-turn window
 export const MAX_INLINE_PUSH_TAR_GZ_BYTES = 192 * 1024; // 192 KiB inline threshold
@@ -61,10 +62,11 @@ export const JobResultArtifactSchema = Schema.Struct({
   exitCode: Schema.Number,
   pausedEpoch: Schema.Boolean,
   drainTimedOut: Schema.optional(Schema.Boolean),
-  platform: Schema.Literals(["linux", "macos", "unknown"]),
+  platform: Schema.Literals(["linux", "macos", "windows", "unknown"]),
   durationMs: Schema.Number,
   bundleName: Schema.String,
   hasBundle: Schema.Boolean,
+  bundleError: Schema.optional(Schema.String),
   completedAt: Schema.String,
 });
 export type JobResultArtifact = typeof JobResultArtifactSchema.Type;
@@ -78,7 +80,7 @@ export const JobRecordSchema = Schema.Struct({
   agentId: Schema.String,
   runId: Schema.optional(Schema.String),
   state: Schema.Literals(JOB_STATES),
-  platform: Schema.Literals(["linux", "macos", "unknown"]),
+  platform: Schema.Literals(["linux", "macos", "windows", "unknown"]),
   envName: Schema.optional(Schema.String),
   target: Schema.String,
   tier: Schema.optional(Schema.String),
@@ -156,10 +158,15 @@ export function validateJobId(id: string): string {
   return trimmed;
 }
 
-export function classifyJobPlatform(raw: string | undefined): JobPlatform {
+export function classifyJobPlatform(raw: string | undefined, authoritativePlatform?: string): JobPlatform {
+  const auth = (authoritativePlatform ?? "").trim().toLowerCase();
+  if (auth === "macos" || auth === "darwin") return "macos";
+  if (auth === "windows" || auth === "win32") return "windows";
+  if (auth === "linux") return "linux";
   const lower = (raw ?? "").trim().toLowerCase();
   if (lower === "darwin" || lower === "macos" || lower.includes("macos")) return "macos";
-  if (lower === "linux") return "linux";
+  if (lower === "windows" || lower === "win32" || lower.includes("windows") || /(?:^|[-_])win(?:[-_]|$)/.test(lower)) return "windows";
+  if (lower === "linux" || lower.includes("linux")) return "linux";
   return "unknown";
 }
 
@@ -452,8 +459,9 @@ export type EntrypointBuildInput = {
  * Generates a strict POSIX / Bash 3.2.57 compatible single-turn Exit-0 entrypoint script.
  * - Forbids Bash 4+ associative arrays (`declare -A`), `mapfile`, `readarray`, `wait -n`, `|&`, `${var^^}`, and GNU-only `timeout`.
  * - Enforces Zero-Key sandbox (`unset CURSOR_API_KEY`) to prohibit autonomous cloud self-chaining.
- * - Hydrates cross-platform PATH and `~/.config/shell/cursor-ephemeral.env` (re-running macOS `profiles/macos/start.sh` after disk-only sleep if needed).
- * - Captures real exit code, enforces `--drain-after` graceful checkpoint window, runs Write-Ahead `artifacts bundle push` for >chunkMb payloads, writes `job_result.json`, and exits 0.
+ * - Hydrates cross-platform PATH and neutral `${CURSOR_USE_ENV_FILE:-$HOME/.config/cursor-use/env.sh}` (running `${CURSOR_USE_WAKE_HOOK:-$HOME/.config/cursor-use/hooks/on-wake}` if executable).
+ * - Stages bundling on persistent disk (`$HOME/.cursor-use-jobs/$JOB_ID/stage`) and NEVER removes source artifacts until bundle manifest and all part files are verified in `$ARTIFACTS_DIR`.
+ * - Captures real exit code, enforces `--drain-after` graceful checkpoint window, writes `job_result.json` (including `bundleError` if bundling fails), and exits 0.
  */
 export function buildSingleTurnEntrypointScript(input: EntrypointBuildInput): string {
   validateJobId(input.jobId);
@@ -509,36 +517,46 @@ export function buildSingleTurnEntrypointScript(input: EntrypointBuildInput): st
     "#!/usr/bin/env bash",
     "set -eu",
     "unset CURSOR_API_KEY",
+    'if [ -z "${HOME:-}" ] && [ -n "${USERPROFILE:-}" ]; then HOME="$USERPROFILE"; export HOME; fi',
     'PATH="${HOME:-/tmp}/.local/bin:${HOME:-/tmp}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"',
     "export PATH",
     'UNAME_S=$(uname -s 2>/dev/null || echo Linux)',
-    'UID_NUM=$(id -u 2>/dev/null || echo 1000)',
-    'if [ "$UNAME_S" = "Darwin" ]; then',
-    '  JOB_PLATFORM="macos"',
-    '  EPHEM_BASE="/private/tmp/cursor-ephemeral-${UID_NUM}"',
-    '  if [ ! -d "$EPHEM_BASE" ] || [ -L "$EPHEM_BASE" ]; then',
-    '    for _mac_start in /agent/repos/*/ops/hosts/cursor-cloud/profiles/macos/start.sh "${HOME:-/nonexistent}"/agent/repos/*/ops/hosts/cursor-cloud/profiles/macos/start.sh; do',
-    '      if [ -f "$_mac_start" ]; then bash "$_mac_start" >/dev/null 2>&1 || true; break; fi',
-    '    done',
-    '  fi',
-    '  if [ -L "$EPHEM_BASE" ]; then echo "Refusing symlinked ephemeral root $EPHEM_BASE" >&2; exit 0; fi',
-    '  mkdir -p -m 0700 "$EPHEM_BASE" 2>/dev/null || true',
-    '  chmod 0700 "$EPHEM_BASE" 2>/dev/null || true',
-    "else",
-    '  JOB_PLATFORM="linux"',
-    '  if [ -d "/dev/shm" ] && [ -w "/dev/shm" ] && [ ! -L "/dev/shm" ]; then',
-    '    EPHEM_BASE="/dev/shm/cursor-ephemeral-${UID_NUM}"',
-    "  else",
-    '    EPHEM_BASE="/tmp/cursor-ephemeral-${UID_NUM}"',
-    "  fi",
-    '  if [ -L "$EPHEM_BASE" ]; then echo "Refusing symlinked ephemeral root $EPHEM_BASE" >&2; exit 0; fi',
-    '  mkdir -p -m 0700 "$EPHEM_BASE"',
-    '  chmod 0700 "$EPHEM_BASE"',
-    "fi",
-    'if [ -f "${HOME:-/nonexistent}/.config/shell/cursor-ephemeral.env" ] && [ ! -L "${HOME:-/nonexistent}/.config/shell/cursor-ephemeral.env" ]; then',
+    'UID_CUR="$(id -u 2>/dev/null || echo 1000)"',
+    'WAKE_HOOK="${CURSOR_USE_WAKE_HOOK:-${HOME:-/nonexistent}/.config/cursor-use/hooks/on-wake}"',
+    'if [ -x "$WAKE_HOOK" ]; then "$WAKE_HOOK" >/dev/null 2>&1 || true; fi',
+    'EPHEM_BASE="${CURSOR_USE_EPHEMERAL_ROOT:-}"',
+    'case "$UNAME_S" in',
+    '  Darwin)',
+    '    JOB_PLATFORM="macos"',
+    '    if [ -z "$EPHEM_BASE" ]; then EPHEM_BASE="/private/tmp/cursor-use-${UID_CUR}"; fi',
+    '    if [ -L "$EPHEM_BASE" ]; then echo "Refusing symlinked ephemeral root $EPHEM_BASE" >&2; exit 0; fi',
+    '    mkdir -p -m 0700 "$EPHEM_BASE" 2>/dev/null || true',
+    '    chmod 0700 "$EPHEM_BASE" 2>/dev/null || true',
+    '    ;;',
+    '  MINGW*|MSYS*|CYGWIN*|Windows_NT)',
+    '    JOB_PLATFORM="windows"',
+    '    if [ -z "$EPHEM_BASE" ]; then EPHEM_BASE="${TMPDIR:-/tmp}/cursor-use-${UID_CUR}"; fi',
+    '    mkdir -p -m 0700 "$EPHEM_BASE" 2>/dev/null || true',
+    '    ;;',
+    '  *)',
+    '    JOB_PLATFORM="linux"',
+    '    if [ -z "$EPHEM_BASE" ]; then',
+    '      if [ -d "/dev/shm" ] && [ -w "/dev/shm" ] && [ ! -L "/dev/shm" ]; then',
+    '        EPHEM_BASE="/dev/shm/cursor-use-${UID_CUR}"',
+    '      else',
+    '        EPHEM_BASE="/tmp/cursor-use-${UID_CUR}"',
+    '      fi',
+    '    fi',
+    '    if [ -L "$EPHEM_BASE" ]; then echo "Refusing symlinked ephemeral root $EPHEM_BASE" >&2; exit 0; fi',
+    '    mkdir -p -m 0700 "$EPHEM_BASE"',
+    '    chmod 0700 "$EPHEM_BASE"',
+    '    ;;',
+    'esac',
+    'ENV_FILE="${CURSOR_USE_ENV_FILE:-${HOME:-/nonexistent}/.config/cursor-use/env.sh}"',
+    'if [ -f "$ENV_FILE" ] && [ -r "$ENV_FILE" ]; then',
     "  set +eu",
     "  set -a",
-    '  . "${HOME}/.config/shell/cursor-ephemeral.env" || true',
+    '  . "$ENV_FILE" || true',
     "  set +a",
     "  set -eu",
     "fi",
@@ -552,10 +570,15 @@ export function buildSingleTurnEntrypointScript(input: EntrypointBuildInput): st
     `EPOCH_FENCE=${shellQuote(input.epochFence)}`,
     `DRAIN_AFTER=${String(input.drainAfterSeconds)}`,
     workdirAssignLine,
-    'mkdir -p "$ARTIFACTS_DIR" 2>/dev/null || sudo -n install -d -m 0755 -o "$UID_NUM" "$ARTIFACTS_DIR" 2>/dev/null || true',
+    'mkdir -p "$ARTIFACTS_DIR" 2>/dev/null || sudo -n install -d -m 0755 -o "$UID_CUR" "$ARTIFACTS_DIR" 2>/dev/null || true',
+    'if [ ! -d "$ARTIFACTS_DIR" ] || [ ! -w "$ARTIFACTS_DIR" ]; then',
+    '  ARTIFACTS_DIR="${HOME:-/tmp}/.cursor-use-jobs/$JOB_ID/artifacts"',
+    '  mkdir -p -m 0700 "$ARTIFACTS_DIR"',
+    'fi',
     'rm -f "$ARTIFACTS_DIR"/.*.tmp-* "$ARTIFACTS_DIR"/*.tmp-* 2>/dev/null || true',
     'JOB_SCRATCH="$EPHEM_BASE/$JOB_ID"',
-    'JOB_STAGE_DIR="$JOB_SCRATCH/stage"',
+    'JOB_PERSIST_ROOT="${HOME:-/tmp}/.cursor-use-jobs/$JOB_ID"',
+    'JOB_STAGE_DIR="$JOB_PERSIST_ROOT/stage"',
     'mkdir -p -m 0700 "$JOB_SCRATCH" "$JOB_STAGE_DIR"',
     'mkdir -p "$JOB_WORKDIR"',
     ...inlineExtractLines,
@@ -623,6 +646,9 @@ export function buildSingleTurnEntrypointScript(input: EntrypointBuildInput): st
     '  fi',
     'fi',
     'HAS_BUNDLE="false"',
+    'BUNDLE_ERROR=""',
+    'STAGED_SOURCES_FILE="$JOB_SCRATCH/staged_sources.txt"',
+    ': > "$STAGED_SOURCES_FILE"',
     'STAGE_COUNT=$(ls -A "$JOB_STAGE_DIR" 2>/dev/null | wc -l | tr -d " ")',
     'CHUNK_BYTES=$((CHUNK_MB * 1024 * 1024))',
     'if [ "$STAGE_COUNT" = "0" ] && [ ! -f "$ARTIFACTS_DIR/${BUNDLE_NAME}.bundle.json" ]; then',
@@ -653,19 +679,38 @@ export function buildSingleTurnEntrypointScript(input: EntrypointBuildInput): st
     '      [ -e "$_f" ] || continue',
     '      _bn=$(basename "$_f")',
     '      case "$_bn" in run.log|*job_result.json|resume_epoch.json|*.bundle.json|*.tar.part*|cursor-use-lease.json|assets) continue ;; esac',
-    '      mv "$_f" "$JOB_STAGE_DIR/$_bn"',
+    '      if [ -d "$_f" ]; then',
+    '        if ! cp -Rp "$_f" "$JOB_STAGE_DIR/$_bn"; then',
+    '          BUNDLE_ERROR="Failed to stage directory $_bn into $JOB_STAGE_DIR"',
+    '          break',
+    '        fi',
+    '      else',
+    '        if ! (ln "$_f" "$JOB_STAGE_DIR/$_bn" 2>/dev/null || cp -p "$_f" "$JOB_STAGE_DIR/$_bn"); then',
+    '          BUNDLE_ERROR="Failed to stage file $_bn into $JOB_STAGE_DIR"',
+    '          break',
+    '        fi',
+    '      fi',
+    '      printf "%s\\n" "$_f" >> "$STAGED_SOURCES_FILE"',
     '    done',
     '    STAGE_COUNT=$(ls -A "$JOB_STAGE_DIR" 2>/dev/null | wc -l | tr -d " ")',
     '  fi',
     'fi',
-    'if [ -f "$ARTIFACTS_DIR/${BUNDLE_NAME}.bundle.json" ]; then',
+    'BUNDLE_ERR_FILE="$JOB_SCRATCH/bundle.err"',
+    ': > "$BUNDLE_ERR_FILE"',
+    'if [ -n "$BUNDLE_ERROR" ]; then',
+    '  rm -rf "$JOB_STAGE_DIR"/* 2>/dev/null || true',
+    '  printf "BUNDLE_ERROR: %s\\n" "$BUNDLE_ERROR" >>"$RUN_LOG"',
+    'elif [ -f "$ARTIFACTS_DIR/${BUNDLE_NAME}.bundle.json" ]; then',
     '  HAS_BUNDLE="true"',
     'elif [ "$STAGE_COUNT" != "0" ]; then',
+    '  _bundled_ok="false"',
     '  if command -v cursor-use >/dev/null 2>&1; then',
-    '    cursor-use artifacts bundle push --src "$JOB_STAGE_DIR" --dest "$ARTIFACTS_DIR" --name "$BUNDLE_NAME" --chunk-mb "$CHUNK_MB" --json >>"$RUN_LOG" 2>&1 && HAS_BUNDLE="true" || true',
+    '    if cursor-use artifacts bundle push --src "$JOB_STAGE_DIR" --dest "$ARTIFACTS_DIR" --name "$BUNDLE_NAME" --chunk-mb "$CHUNK_MB" --json >>"$RUN_LOG" 2>"$BUNDLE_ERR_FILE"; then',
+    '      _bundled_ok="true"',
+    '    fi',
     '  fi',
-    '  if [ "$HAS_BUNDLE" != "true" ] && command -v python3 >/dev/null 2>&1; then',
-    '    python3 - "$JOB_STAGE_DIR" "$ARTIFACTS_DIR" "$BUNDLE_NAME" "$CHUNK_BYTES" >>"$RUN_LOG" 2>&1 <<\'__CU_PY_BUNDLE_EOF__\' && HAS_BUNDLE="true" || true',
+    '  if [ "$_bundled_ok" != "true" ] && command -v python3 >/dev/null 2>&1; then',
+    '    if python3 - "$JOB_STAGE_DIR" "$ARTIFACTS_DIR" "$BUNDLE_NAME" "$CHUNK_BYTES" >>"$RUN_LOG" 2>>"$BUNDLE_ERR_FILE" <<\'__CU_PY_BUNDLE_EOF__\'',
     'import hashlib, json, os, secrets, sys, tarfile, time',
     'src, dest, name, chunk = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])',
     'gen = "g" + hex(int(time.time()*1000))[2:] + secrets.token_hex(3)',
@@ -716,10 +761,51 @@ export function buildSingleTurnEntrypointScript(input: EntrypointBuildInput): st
     'with open(mtmp, "w", encoding="utf-8") as f: json.dump(man, f); f.flush(); os.fsync(f.fileno())',
     'os.chmod(mtmp, 0o644); os.replace(mtmp, os.path.join(dest, f"{name}.bundle.json"))',
     '__CU_PY_BUNDLE_EOF__',
+    '    then',
+    '      _bundled_ok="true"',
+    '    fi',
+    '  fi',
+    '  if [ "$_bundled_ok" = "true" ] && [ -f "$ARTIFACTS_DIR/${BUNDLE_NAME}.bundle.json" ]; then',
+    '    if python3 - "$ARTIFACTS_DIR" "${BUNDLE_NAME}.bundle.json" <<\'__CU_VERIFY_BUNDLE_EOF__\' 2>>"$BUNDLE_ERR_FILE"',
+    'import json, os, sys',
+    'dest, mf = sys.argv[1], sys.argv[2]',
+    'mp = os.path.join(dest, mf)',
+    'with open(mp, "r", encoding="utf-8") as f: man = json.load(f)',
+    'parts = man.get("parts") or []',
+    'if not parts:',
+    '    raise SystemExit("bundle manifest has no parts")',
+    'for part in parts:',
+    '    fn = part.get("filename") or ""',
+    '    pp = os.path.join(dest, fn)',
+    '    if not fn or not os.path.isfile(pp) or os.path.getsize(pp) <= 0:',
+    '        raise SystemExit(f"missing or empty bundle part: {fn}")',
+    '__CU_VERIFY_BUNDLE_EOF__',
+    '    then',
+    '      HAS_BUNDLE="true"',
+    '      while IFS= read -r _src_path; do',
+    '        [ -n "$_src_path" ] && rm -rf "$_src_path" 2>/dev/null || true',
+    '      done < "$STAGED_SOURCES_FILE"',
+    '      rm -rf "$JOB_STAGE_DIR"/* 2>/dev/null || true',
+    '    else',
+    '      BUNDLE_ERROR="Bundle verification failed; source artifacts retained intact"',
+    '      rm -f "$ARTIFACTS_DIR"/."${BUNDLE_NAME}"*.tmp "$ARTIFACTS_DIR"/"${BUNDLE_NAME}".bundle.json 2>/dev/null || true',
+    '      rm -rf "$JOB_STAGE_DIR"/* 2>/dev/null || true',
+    '    fi',
+    '  else',
+    '    _raw_err=$(tail -n 5 "$BUNDLE_ERR_FILE" 2>/dev/null | tr "\\r\\n" "  " | sed "s/\\"//g" | cut -c1-400)',
+    '    BUNDLE_ERROR="${_raw_err:-Bundling failed or bundle manifest missing; source artifacts retained intact}"',
+    '    rm -f "$ARTIFACTS_DIR"/."${BUNDLE_NAME}"*.tmp 2>/dev/null || true',
+    '    rm -rf "$JOB_STAGE_DIR"/* 2>/dev/null || true',
+    '    printf "BUNDLE_ERROR: %s\\n" "$BUNDLE_ERROR" >>"$RUN_LOG"',
     '  fi',
     'fi',
     'COMPLETED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)',
-    'RESULT_JSON=$(printf \'{"schema":"v1","jobId":"%s","epoch":%s,"epochFence":"%s","exitCode":%s,"pausedEpoch":%s,"drainTimedOut":%s,"platform":"%s","durationMs":%s,"bundleName":"%s","hasBundle":%s,"completedAt":"%s"}\\n\' "$JOB_ID" "$EPOCH_CUR" "$EPOCH_FENCE" "$REAL_EXIT" "$PAUSED_EPOCH" "$DRAIN_TIMED_OUT" "$JOB_PLATFORM" "$DUR_MS" "$BUNDLE_NAME" "$HAS_BUNDLE" "$COMPLETED_AT")',
+    'if [ -n "$BUNDLE_ERROR" ]; then',
+    '  _esc_err=$(printf "%s" "$BUNDLE_ERROR" | sed "s/\\\\\\\\/\\\\\\\\\\\\\\\\/g; s/\\"/\\\\\\"/g" | tr "\\n" " ")',
+    '  RESULT_JSON=$(printf \'{"schema":"v1","jobId":"%s","epoch":%s,"epochFence":"%s","exitCode":%s,"pausedEpoch":%s,"drainTimedOut":%s,"platform":"%s","durationMs":%s,"bundleName":"%s","hasBundle":%s,"bundleError":"%s","completedAt":"%s"}\\n\' "$JOB_ID" "$EPOCH_CUR" "$EPOCH_FENCE" "$REAL_EXIT" "$PAUSED_EPOCH" "$DRAIN_TIMED_OUT" "$JOB_PLATFORM" "$DUR_MS" "$BUNDLE_NAME" "$HAS_BUNDLE" "$_esc_err" "$COMPLETED_AT")',
+    'else',
+    '  RESULT_JSON=$(printf \'{"schema":"v1","jobId":"%s","epoch":%s,"epochFence":"%s","exitCode":%s,"pausedEpoch":%s,"drainTimedOut":%s,"platform":"%s","durationMs":%s,"bundleName":"%s","hasBundle":%s,"completedAt":"%s"}\\n\' "$JOB_ID" "$EPOCH_CUR" "$EPOCH_FENCE" "$REAL_EXIT" "$PAUSED_EPOCH" "$DRAIN_TIMED_OUT" "$JOB_PLATFORM" "$DUR_MS" "$BUNDLE_NAME" "$HAS_BUNDLE" "$COMPLETED_AT")',
+    'fi',
     'TMP_RES="$ARTIFACTS_DIR/.job_result.json.tmp-$$"',
     'TMP_SCOPED="$ARTIFACTS_DIR/.${JOB_ID}.job_result.json.tmp-$$"',
     'printf "%s" "$RESULT_JSON" > "$TMP_RES"',
@@ -807,6 +893,32 @@ export function jobSubmit(options: JobSubmitOptions) {
       const pushPack = options.pushDir !== undefined ? packInlinePushDirectory(options.pushDir) : undefined;
       return { drainAfterSeconds, chunkMb, maxEpochs, tier, artifactsDir, pushPack };
     });
+
+    const userCfg = tryLoadUserConfigSync();
+    let resolvedEnvPlatform: string | undefined;
+    let resolvedInboundSsh: boolean | undefined;
+    if (options.env) {
+      const cfgCaps = resolveEnvironmentCapabilities(options.env, userCfg);
+      if (cfgCaps.platform !== "unknown" || userCfg?.environments?.[options.env]?.inboundSsh !== undefined) {
+        resolvedEnvPlatform = cfgCaps.platform;
+        resolvedInboundSsh = cfgCaps.inboundSsh;
+      }
+    }
+    const effectiveJobPlatform = classifyJobPlatform(options.env, resolvedEnvPlatform);
+    if (options.pushDir !== undefined && (effectiveJobPlatform === "windows" || resolvedInboundSsh === false)) {
+      const envArg = options.env ? ` --env ${options.env}` : "";
+      const repoArg = options.repo ? ` --repo ${options.repo}` : " --repo <url>";
+      return yield* Effect.fail(new Fault({
+        code: "UNSUPPORTED",
+        message: "Windows environments do not support inbound SSH for `job submit --push`.",
+        nextStep: "omit-push-or-use-run",
+        details: {
+          platform: "windows",
+          ...(options.env ? { env: options.env } : {}),
+          nextCommand: `cursor-use job submit${envArg}${repoArg} --cmd "..." --json`,
+        },
+      }));
+    }
 
     const fingerprint = computeJobFingerprint({
       command: options.command,
@@ -940,7 +1052,12 @@ export function jobSubmit(options: JobSubmitOptions) {
         ttlSeconds: 900,
       });
       if (!up.agentId) {
-        return yield* Effect.fail(new Fault({ code: "OUTCOME_UNKNOWN", message: "Staging VM launch returned no agentId.", uncertain: true }));
+        return yield* Effect.fail(new Fault({
+          code: "OUTCOME_UNKNOWN",
+          message: "Staging VM launch returned no agentId.",
+          uncertain: true,
+          details: { requestId: stageReqId },
+        }));
       }
       agentId = up.agentId;
       resolvedModel = up.resolvedModel;
@@ -953,7 +1070,7 @@ export function jobSubmit(options: JobSubmitOptions) {
         fingerprint,
         agentId,
         state: "submitted",
-        platform: classifyJobPlatform(options.env),
+        platform: effectiveJobPlatform,
         ...(options.env ? { envName: options.env } : {}),
         target: targetLabel,
         ...(validated.tier ? { tier: validated.tier } : {}),
@@ -1036,7 +1153,7 @@ export function jobSubmit(options: JobSubmitOptions) {
         agentId,
         ...(runId ? { runId } : {}),
         state: "running",
-        platform: classifyJobPlatform(options.env),
+        platform: effectiveJobPlatform,
         ...(options.env ? { envName: options.env } : {}),
         target: targetLabel,
         ...(validated.tier ? { tier: validated.tier } : {}),
@@ -1283,11 +1400,39 @@ export function jobResume(options: {
       };
     }
 
-    const dispatched = yield* operations.followUp({
+    const quotaOpt = yield* Effect.serviceOption(QuotaStore);
+    if (quotaOpt._tag === "Some" && (job.tier === "cheap" || job.tier === "tiny")) {
+      const q = yield* quotaOpt.value.inspect();
+      const bar1Ok = job.tier === "cheap" && q.bars.bar1.status === "healthy";
+      const bar2Ok = q.bars.bar2.status === "healthy";
+      if (!bar1Ok && !bar2Ok) {
+        return yield* Effect.fail(new Fault({
+          code: "QUOTA_EXHAUSTED",
+          message: `Low-cost quota bars for tier "${job.tier}" are tripped; refusing to resume job "${job.jobId}".`,
+          status: 402,
+          retryAfterSeconds: Math.max(q.bars.bar1.cooldownRemainingSec, q.bars.bar2.cooldownRemainingSec, 60),
+          details: { jobId: job.jobId, tier: job.tier },
+        }));
+      }
+    }
+
+    const dispatchedRes = yield* Effect.result(operations.followUp({
       agentId: job.agentId,
       prompt,
       requestId: resumeReqId,
-    });
+    }));
+    if (dispatchedRes._tag === "Failure") {
+      if (quotaOpt._tag === "Some" && (dispatchedRes.failure.status === 402 || dispatchedRes.failure.status === 429)) {
+        yield* Effect.ignore(quotaOpt.value.tripBar({
+          bar: job.tier === "tiny" ? "bar2" : "bar1",
+          ...(job.resolvedModel ? { modelId: job.resolvedModel } : {}),
+          errorCode: dispatchedRes.failure.code,
+          ...(dispatchedRes.failure.retryAfterSeconds ? { cooldownSeconds: dispatchedRes.failure.retryAfterSeconds } : {}),
+        }));
+      }
+      return yield* Effect.fail(dispatchedRes.failure);
+    }
+    const dispatched = dispatchedRes.success;
     const nextRunId = dispatched.receipt.runId;
 
     let updated = yield* jobStore.update(job.jobId, {

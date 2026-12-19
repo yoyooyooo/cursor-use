@@ -22,10 +22,25 @@ export function isIdempotentLifecycleWrite(method: Method, path: string, body?: 
 
 export type CursorApiOptions = ClientOptions & {
   readonly beforeRequest?: ((method: Method, path: string) => Effect.Effect<void, Fault>) | undefined;
+  readonly retryBaseDelayMs?: number | undefined;
 };
+export type CursorClientOptions = CursorApiOptions;
+
+function computeNetworkRetryDelayMs(retryIndex: number, baseDelayMs: number): number {
+  if (baseDelayMs <= 0) return 0;
+  if (retryIndex === 0) {
+    const jitter = Math.floor(Math.random() * (baseDelayMs / 3 + 1));
+    return baseDelayMs + jitter;
+  }
+  const secondBase = Math.round(baseDelayMs * (400 / 150));
+  const secondJitterMax = Math.round(baseDelayMs * (100 / 150));
+  const jitter = Math.floor(Math.random() * (secondJitterMax + 1));
+  return secondBase + jitter;
+}
 
 export function makeCursorApi(options: CursorApiOptions): typeof CursorApi.Service {
   const maxBytes = options.maxBytes ?? 8 * 1024 * 1024;
+  const retryBaseDelayMs = options.retryBaseDelayMs ?? 150;
 
   const once = (method: Method, path: string, body?: unknown) => Effect.tryPromise({
     try: async (signal) => {
@@ -39,7 +54,16 @@ export function makeCursorApi(options: CursorApiOptions): typeof CursorApi.Servi
     catch: (error) => networkFailure(error, method, options.apiKey),
   });
 
+  const isTransientGetNetworkError = (method: Method, error: Fault): boolean => {
+    if (method !== "GET" || error.code !== "NETWORK_ERROR" || error.uncertain !== false) return false;
+    // Never retry HTTP errors or caller-aborted requests
+    if (error.status !== undefined) return false;
+    if (/^(?:The operation was aborted|signal is aborted|This operation was aborted)/i.test(error.message)) return false;
+    return true;
+  };
+
   return { request: (method, path, body) => Effect.gen(function* () {
+    let networkRetries = 0;
     for (let attempt = 0; ; attempt++) {
       if (options.beforeRequest) {
         yield* options.beforeRequest(method, path);
@@ -55,11 +79,18 @@ export function makeCursorApi(options: CursorApiOptions): typeof CursorApi.Servi
         && error.uncertain === false
         && (retryAfter === undefined || retryAfter <= MAX_AUTO_RETRY_AFTER_SECONDS)
         && attempt < 4;
-      if (!server5xxRetry && !rateRetry) return yield* Effect.fail(error);
-      const delayMs = rateRetry
-        ? (retryAfter !== undefined ? Math.max(250, retryAfter * 1000) : Math.min(8_000, 500 * 2 ** attempt))
-        : 250 * 2 ** attempt;
-      yield* Effect.sleep(delayMs);
+      const networkRetry = isTransientGetNetworkError(method, error) && networkRetries < 2;
+      if (!server5xxRetry && !rateRetry && !networkRetry) return yield* Effect.fail(error);
+      let delayMs: number;
+      if (networkRetry) {
+        delayMs = computeNetworkRetryDelayMs(networkRetries, retryBaseDelayMs);
+        networkRetries++;
+      } else if (rateRetry) {
+        delayMs = retryAfter !== undefined ? Math.max(250, retryAfter * 1000) : Math.min(8_000, 500 * 2 ** attempt);
+      } else {
+        delayMs = 250 * 2 ** attempt;
+      }
+      if (delayMs > 0) yield* Effect.sleep(delayMs);
     }
   }), events: (path, lastEventId) => options.beforeRequest
     ? Stream.unwrap(options.beforeRequest("GET", path).pipe(Effect.map(() => cursorEvents(options, path, lastEventId))))

@@ -7,11 +7,13 @@ import { TestClock } from "effect/testing";
 import { ArtifactDownloader } from "../src/artifact-download.ts";
 import { CursorApi, type Method } from "../src/cursor-api.ts";
 import { Fault, FOLLOW_UP_BUSY_NEXT_STEP } from "../src/errors.ts";
+import { makeQuotaStore, QuotaStore } from "../src/quota.ts";
 import {
   agentResult,
   archiveAgent,
   bindRun,
   cancelRun,
+  deriveSubRequestId,
   followUp,
   getRun,
   launch,
@@ -792,4 +794,73 @@ test("empty result text is first-class and is not treated as accepted work", asy
   expect(await f.run(agentResult(created.receipt.agentId))).toMatchObject({ emptyResult: true, taskAccepted: false, result: "   " });
   f.setResult("done");
   expect(await f.run(agentResult(created.receipt.agentId))).toMatchObject({ emptyResult: false, result: "done", taskAccepted: false });
+});
+
+test("deriveSubRequestId is deterministic and bounded, and followUp/steer enforce QuotaStore circuit breaker", async () => {
+  expect(deriveSubRequestId("req-abc", "wake")).toBe("req-abc-wake");
+  expect(deriveSubRequestId(undefined, "wake")).toBeUndefined();
+  const longId = "r".repeat(125);
+  const derived = deriveSubRequestId(longId, "wake");
+  expect(derived).toBeDefined();
+  expect(derived!.length).toBeLessThanOrEqual(128);
+  expect(derived!).toBe(deriveSubRequestId(longId, "wake")!);
+  expect(derived!.endsWith("-wake")).toBe(true);
+
+  const dir = mkdtempSync(join(tmpdir(), "cursor-use-op-quota-"));
+  const quotaStore = makeQuotaStore(dir, { cooldownSeconds: 300 });
+  const f = fixture();
+  const created = await f.run(launch(input));
+  const agentId = created.receipt.agentId;
+
+  // Trip both bars -> followUp and steer fail fast with QUOTA_EXHAUSTED before hitting POST /runs
+  await Effect.runPromise(quotaStore.tripBar({ bar: "bar1", errorCode: "quota_exceeded" }));
+  await Effect.runPromise(quotaStore.tripBar({ bar: "bar2", errorCode: "quota_exceeded" }));
+  const callsBefore = f.calls.length;
+
+  const blockedFollow = await Effect.runPromise(Effect.result(
+    followUp({ agentId, prompt: "next", requestId: "fu-blocked-1" }).pipe(
+      Effect.provideService(QuotaStore, quotaStore),
+      Effect.provideService(CursorApi, f.api),
+      Effect.provideService(ReceiptStore, f.store),
+    ),
+  ));
+  expect(blockedFollow._tag).toBe("Failure");
+  if (blockedFollow._tag === "Failure") expect(blockedFollow.failure.code).toBe("QUOTA_EXHAUSTED");
+
+  const blockedSteer = await Effect.runPromise(Effect.result(
+    steer({ agentId, prompt: "adjust", requestId: "st-blocked-1" }).pipe(
+      Effect.provideService(QuotaStore, quotaStore),
+      Effect.provideService(CursorApi, f.api),
+      Effect.provideService(ReceiptStore, f.store),
+    ),
+  ));
+  expect(blockedSteer._tag).toBe("Failure");
+  if (blockedSteer._tag === "Failure") expect(blockedSteer.failure.code).toBe("QUOTA_EXHAUSTED");
+  expect(f.calls.slice(callsBefore).filter((c) => c.method === "POST").length).toBe(0);
+
+  // Reset bars and verify a 402/quota_exceeded on steer trips the circuit breaker
+  await Effect.runPromise(quotaStore.resetBars("all"));
+  const quotaFailApi: typeof CursorApi.Service = {
+    events: () => Stream.die("unexpected"),
+    request: (method, path, body) => method === "POST" && path.endsWith("/runs")
+      ? Effect.fail(new Fault({
+          code: "PROVIDER_ERROR",
+          message: "Quota exhausted",
+          status: 402,
+          uncertain: false,
+          providerCode: "quota_exceeded",
+        }))
+      : f.api.request(method, path, body),
+  };
+  const steerQuotaErr = await Effect.runPromise(Effect.result(
+    steer({ agentId, prompt: "adjust", requestId: "st-402" }).pipe(
+      Effect.provideService(QuotaStore, quotaStore),
+      Effect.provideService(CursorApi, quotaFailApi),
+      Effect.provideService(ReceiptStore, f.store),
+    ),
+  ));
+  expect(steerQuotaErr._tag).toBe("Failure");
+  const afterSteer = await Effect.runPromise(quotaStore.inspect());
+  expect(afterSteer.bars.bar1.status).toBe("tripped");
+  expect(afterSteer.bars.bar2.status).toBe("tripped");
 });

@@ -31,6 +31,7 @@ export {
   previewCreateEnvironment,
   previewUpdateEnvironment,
   rebuildEnvironment,
+  resolveEnvironmentCapabilities,
   resolveEnvironmentId,
   resolveSecretValueInput,
   setEnvironmentSecret,
@@ -38,9 +39,11 @@ export {
   updateEnvironment,
   type BuildSettingsPatchInput,
   type CreateEnvironmentInput,
+  type EnvironmentPlatform,
   type EnvPageOptions,
   type EnvSelector,
   type RebuildEnvironmentInput,
+  type ResolvedEnvironmentCapabilities,
   type SetEnvironmentSecretInput,
   type UpdateEnvironmentInput,
 } from "./environments.ts";
@@ -209,6 +212,17 @@ export function listRuns(agentId: string, limit = 20, cursor?: string, options: 
     yield* validate(() => { validateAgentId(agentId); pagination(limit, cursor); });
     return yield* collectPages(next => request("GET", `${agentPath(agentId)}/runs?${pagination(limit, next)}`, S.RunPage), cursor, options);
   });
+}
+
+export function deriveSubRequestId(requestId: string | undefined, suffix: string): string | undefined {
+  if (!requestId) return undefined;
+  const cleanSuffix = suffix.trim().replace(/[^A-Za-z0-9._:-]+/g, "-").replace(/^-+|-+$/g, "");
+  if (!cleanSuffix) return requestId;
+  const combined = `${requestId}-${cleanSuffix}`;
+  if (combined.length <= 128) return combined;
+  const hash = createHash("sha256").update(combined).digest("hex").slice(0, 12);
+  const maxPrefix = Math.max(1, 128 - cleanSuffix.length - hash.length - 2);
+  return `${requestId.slice(0, maxPrefix)}-${hash}-${cleanSuffix}`.slice(0, 128);
 }
 
 function newReceipt(input: {
@@ -605,6 +619,49 @@ function waitUntilFollowUpIdle(agentId: string, timeoutSeconds: number, interval
   }), () => new Fault({ code: "WAIT_TIMEOUT", message: "Stopped waiting locally. The follow-up was not sent.", details: { agentId } }));
 }
 
+function checkQuotaCircuitBreaker(quotaOpt: Option.Option<typeof QuotaStore.Service>, operation: "follow-up" | "steer") {
+  return Effect.gen(function* () {
+    if (Option.isNone(quotaOpt)) return;
+    const report = yield* quotaOpt.value.inspect();
+    const bar1Tripped = report.bars.bar1.status === "tripped" && report.bars.bar1.cooldownRemainingSec > 0;
+    const bar2Tripped = report.bars.bar2.status === "tripped" && report.bars.bar2.cooldownRemainingSec > 0;
+    if (bar1Tripped && bar2Tripped) {
+      const minWait = Math.max(1, Math.min(report.bars.bar1.cooldownRemainingSec, report.bars.bar2.cooldownRemainingSec));
+      return yield* Effect.fail(new Fault({
+        code: "QUOTA_EXHAUSTED",
+        message: `All quota bars are currently tripped (bar1, bar2); refusing to dispatch ${operation}.`,
+        status: 402,
+        uncertain: false,
+        providerCode: "quota_exceeded",
+        retryAfterSeconds: minWait,
+        nextStep: "inspect-or-reset-quota-bars",
+        details: { operation, bars: report.bars },
+      }));
+    }
+  });
+}
+
+function recordQuotaExhaustionError(
+  quotaOpt: Option.Option<typeof QuotaStore.Service>,
+  error: Fault,
+  modelId?: string,
+) {
+  return Effect.gen(function* () {
+    if (Option.isNone(quotaOpt)) return;
+    if (!isQuotaExhaustionError(error) || error.uncertain !== false) return;
+    const errorCode = error.providerCode ?? String(error.status ?? "quota_exceeded");
+    if (modelId) {
+      const barCls = classifyModelQuotaBar(modelId);
+      if (barCls === "bar1" || barCls === "bar2") {
+        yield* Effect.ignore(quotaOpt.value.tripBar({ bar: barCls, modelId, errorCode }));
+      }
+      return;
+    }
+    yield* Effect.ignore(quotaOpt.value.tripBar({ bar: "bar1", errorCode }));
+    yield* Effect.ignore(quotaOpt.value.tripBar({ bar: "bar2", errorCode }));
+  });
+}
+
 export function followUp(input: FollowUpInput) {
   return Effect.gen(function* () {
     yield* validate(() => {
@@ -613,11 +670,13 @@ export function followUp(input: FollowUpInput) {
       assertInput(input.mode === undefined || input.mode === "agent" || input.mode === "plan", "Mode must be agent or plan.");
       if (input.wait) assertInput(input.timeoutSeconds !== undefined && input.intervalSeconds !== undefined, "--wait requires timeout and interval.");
     });
+    const quotaOpt = yield* Effect.serviceOption(QuotaStore);
     const body = { prompt: { text: input.prompt }, ...(input.mode ? { mode: input.mode } : {}) };
     const me = yield* whoami();
     const candidate = yield* validate(() => newReceipt({ requestId: input.requestId, operation: "follow-up", account: String(me.userId), agentId: input.agentId, fingerprintPayload: body }));
     const existing = yield* existingReceipt(candidate);
     if (existing && existing.state !== "prepared") return yield* reconcileReceipt(existing);
+    yield* checkQuotaCircuitBreaker(quotaOpt, "follow-up");
     const readiness = input.wait && input.timeoutSeconds !== undefined && input.intervalSeconds !== undefined
       ? yield* waitUntilFollowUpIdle(input.agentId, input.timeoutSeconds, input.intervalSeconds)
       : yield* inspectFollowUpReadiness(yield* getAgent(input.agentId));
@@ -628,6 +687,9 @@ export function followUp(input: FollowUpInput) {
     return yield* saveOutcome(receipt, request("POST", `${agentPath(input.agentId)}/runs`, S.CreatedRun, body).pipe(
       Effect.flatMap((created) => created.run.agentId === input.agentId ? Effect.succeed(created) : Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: "Cursor returned a run for another agent.", uncertain: true }))),
       Effect.catch((error) => Effect.gen(function* () {
+        if (error instanceof Fault) {
+          yield* recordQuotaExhaustionError(quotaOpt, error);
+        }
         if (!(error instanceof Fault) || error.providerCode !== "agent_busy") return yield* Effect.fail(error);
         const current = yield* Effect.result(inspectFollowUpReadiness(yield* getAgent(input.agentId)));
         const latest = current._tag === "Success" ? current.success : readiness;
@@ -643,6 +705,7 @@ export function steer(input: SteerInput) {
       validateAgentId(input.agentId);
       validatePrompt(input.prompt);
     });
+    const quotaOpt = yield* Effect.serviceOption(QuotaStore);
     const body = { prompt: { text: input.prompt }, delivery: "steer" as const };
     const me = yield* whoami();
     const candidate = yield* validate(() => newReceipt({
@@ -654,12 +717,14 @@ export function steer(input: SteerInput) {
     }));
     const existing = yield* existingReceipt(candidate);
     if (existing && existing.state !== "prepared") return yield* reconcileReceipt(existing);
+    yield* checkQuotaCircuitBreaker(quotaOpt, "steer");
     const store = yield* ReceiptStore;
     const receipt = yield* store.prepare(candidate);
     if (!(yield* store.claim(receipt.requestId))) return yield* reconcileReceipt(yield* store.get(receipt.requestId));
     const result = yield* Effect.result(request("POST", `${agentPath(input.agentId)}/runs`, S.SteeredRun, body));
     if (result._tag === "Failure") {
       const error = result.failure;
+      yield* recordQuotaExhaustionError(quotaOpt, error);
       const uncertain = error.uncertain ?? true;
       const saved = yield* Effect.result(store.update(receipt.requestId, { state: uncertain ? "unknown" : "rejected", error: error.message }));
       return yield* Effect.fail(updateFault(error, {
