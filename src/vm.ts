@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { Clock, Context, Deferred, Effect, Fiber, Layer, Stream } from "effect";
 import { downloadArtifact, type DownloadOptions, type DownloadReceipt } from "./artifact-download.ts";
 import { loadUserConfig, SSH_USER_RE, tryLoadUserConfigSync, validateSshUser, validateTailscaleTag, type UserConfig } from "./config.ts";
@@ -2911,7 +2911,7 @@ export function buildDirtyWorktreeAuditCommand(): string {
     '    _cnt=$(git -C "$_r" rev-list --count @{u}..HEAD 2>/dev/null || echo 0)',
     '    case "$_cnt" in ""|*[!0-9]*) _cnt=0 ;; esac',
     '    _unpushed="$_cnt"',
-    '  elif [ -n "$(git -C "$_r" remote 2>/dev/null || true)" ]; then',
+    '  else',
     '    _log=$(git -C "$_r" log --branches --not --remotes --oneline -n 1 2>/dev/null || true)',
     '    if [ -n "$_log" ]; then _unpushed=1; fi',
     '  fi',
@@ -2988,7 +2988,10 @@ export function runDirtyWorktreeGate(options: {
 
     const outBaseDir = options.saveBundleDir ?? options.savePatchDir;
     if (outBaseDir) {
-      const vmOutDir = resolve(join(outBaseDir, options.vmId));
+      const baseDir = resolve(outBaseDir);
+      const safeVmId = options.vmId.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^\.+/, "") || "vm";
+      const vmOutDir = resolve(baseDir, safeVmId);
+      assertInput(vmOutDir.startsWith(`${baseDir}${sep}`) || vmOutDir === baseDir, `Refusing bundle path outside "${baseDir}".`);
       mkdirSync(vmOutDir, { recursive: true, mode: 0o700 });
       const savedBundles: SavedBundleEntry[] = [];
       for (const repo of dirtyRepos) {

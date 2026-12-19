@@ -497,4 +497,77 @@ describe("AH-1692 Slice B: Zero-Data-Loss, Cross-Pool Interlock & Neutral XDG", 
       rmSync(stateDir, { recursive: true, force: true });
     }
   });
+
+  test("5. adversarial regressions: bundleError JSON escaping (quotes/backslashes/tabs/newlines), remote-less git init dirty detection, and zero hardcoded 501 UID", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "cu-adv-1692-"));
+    try {
+      const homeA = join(tmp, "home-a");
+      const artA = join(tmp, "artifacts-a");
+      const workA = join(tmp, "work-a");
+      const fakeBin = join(tmp, "fakebin");
+      mkdirSync(homeA, { recursive: true });
+      mkdirSync(artA, { recursive: true });
+      mkdirSync(workA, { recursive: true });
+      mkdirSync(fakeBin, { recursive: true });
+      const realPython3 = spawnSync("which", ["python3"], { encoding: "utf8" }).stdout.trim();
+      writeFileSync(
+        join(fakeBin, "cursor-use"),
+        '#!/usr/bin/env bash\nprintf \'json killer: "foo\\\\bar"\\tbaz\\nqux %s\\n\' >&2\nexit 1\n',
+        { mode: 0o755 },
+      );
+      writeFileSync(
+        join(fakeBin, "python3"),
+        `#!/usr/bin/env bash\nif [ "$#" -eq 5 ] && [ "$1" = "-" ]; then printf 'json killer: "foo\\\\bar"\\tbaz\\nqux %s\\n' >&2; exit 28; fi\nexec ${JSON.stringify(realPython3)} "$@"\n`,
+        { mode: 0o755 },
+      );
+      const script = buildSingleTurnEntrypointScript({
+        jobId: "job_advjson01",
+        epochCurrent: 1,
+        epochMax: 1,
+        epochFence: "ep_0001_abcd1234",
+        command: `dd if=/dev/zero of="$CURSOR_JOB_ARTIFACTS_DIR/big.bin" bs=1024 count=1200 2>/dev/null`,
+        artifactsDir: artA,
+        chunkMb: 1,
+        drainAfterSeconds: 60,
+        bundleName: "advbundle",
+        remoteWorkdir: workA,
+      });
+      const epPath = join(tmp, "entrypoint.sh");
+      writeFileSync(epPath, script, { mode: 0o755 });
+      const proc = Bun.spawnSync(["bash", epPath], {
+        env: { ...process.env, HOME: homeA, PATH: `${fakeBin}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+      });
+      expect(proc.exitCode).toBe(0);
+      const parsed = JSON.parse(readFileSync(join(artA, "job_result.json"), "utf8"));
+      expect(parsed.hasBundle).toBe(false);
+      expect(typeof parsed.bundleError).toBe("string");
+      expect(parsed.bundleError).toContain('json killer: "foo\\bar"');
+
+      // (b) local-only git init repo with 1 commit and NO remote configured must be flagged as unpushed
+      const homeB = join(tmp, "home-b");
+      const localOnlyRepo = join(homeB, "work", "local-only-app");
+      mkdirSync(localOnlyRepo, { recursive: true });
+      Bun.spawnSync(["git", "init", "-b", "main"], { cwd: localOnlyRepo });
+      Bun.spawnSync(["git", "config", "user.email", "test@example.com"], { cwd: localOnlyRepo });
+      Bun.spawnSync(["git", "config", "user.name", "Test"], { cwd: localOnlyRepo });
+      writeFileSync(join(localOnlyRepo, "important.ts"), "export const x = 1;\n");
+      Bun.spawnSync(["git", "add", "."], { cwd: localOnlyRepo });
+      Bun.spawnSync(["git", "commit", "-m", "local work"], { cwd: localOnlyRepo });
+
+      const auditCmd = buildDirtyWorktreeAuditCommand();
+      const auditRes = Bun.spawnSync(["sh", "-c", auditCmd], {
+        env: { ...process.env, HOME: homeB },
+      });
+      const auditOut = auditRes.stdout.toString("utf8");
+      expect(auditOut).toContain(`DIRTY_REPO:0|1|${localOnlyRepo}`);
+
+      // (c) zero hardcoded UID 501 in src/
+      const grepRes = Bun.spawnSync(["git", "grep", "-nE", "\\b501\\b", "--", "src/"], {
+        cwd: process.cwd(),
+      });
+      expect(grepRes.stdout.toString("utf8").trim()).toBe("");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
