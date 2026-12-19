@@ -1,13 +1,24 @@
 import { Cause, Console, Effect, Exit, FileSystem, Option, Schema } from "effect";
 import { Argument, CliConfig, Command, Flag, GlobalFlag } from "effect/unstable/cli";
 import { name, version } from "../package.json";
-import { Fault } from "./errors.ts";
+import { assertInput, Fault, formatErrorEnvelope } from "./errors.ts";
 import { respond, writeJson, writeText } from "./output.ts";
 import { ReceiptStore } from "./receipts.ts";
 import * as operations from "./operations.ts";
 import { previewRunTask, runTask } from "./run-task.ts";
 import { resolveAfterEvent, streamAgent, streamRun } from "./run-stream.ts";
 import { downloadArtifact } from "./artifact-download.ts";
+import {
+  bundlePull,
+  bundlePush,
+  DEFAULT_ARTIFACTS_DIR,
+  DEFAULT_BUNDLE_CHUNK_MB,
+  DEFAULT_BUNDLE_PULL_CONCURRENCY,
+  DEFAULT_BUNDLE_PULL_MAX_BYTES,
+  DEFAULT_BUNDLE_PULL_RETRIES,
+  DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS,
+} from "./artifact-bundle.ts";
+import { QuotaStore, type QuotaBarId } from "./quota.ts";
 import { ModelParam } from "./schemas.ts";
 import { loadUserConfig } from "./config.ts";
 import * as vmOps from "./vm.ts";
@@ -35,6 +46,7 @@ const launchTargetFlags = {
   pr: optionalString("pr").pipe(Flag.withDescription("Target an existing GitHub pull request URL.")),
   scratch: Flag.boolean("scratch").pipe(Flag.withDescription("Launch a no-repo agent on the universal cloud image.")),
   model: optionalString("model").pipe(Flag.withDescription("Model ID, @role from config.json modelRoles, or <model|@role>:<level>[:fast|slow].")),
+  tier: optionalString("tier").pipe(Flag.withDescription("Low-cost quota tier guard (cheap | tiny | auto); cheap/tiny never escalate to @worker.")),
   name: optionalString("name"),
   autoPr: Flag.boolean("auto-pr"),
   pushToRef: Flag.boolean("push-to-ref").pipe(Flag.withDescription("Push commits directly to the PR branch or non-protected startingRef.")),
@@ -82,6 +94,7 @@ function buildLaunchInput(args: {
   pr: Option.Option<string>;
   scratch: boolean;
   model: Option.Option<string>;
+  tier: Option.Option<string>;
   name: Option.Option<string>;
   autoPr: boolean;
   pushToRef: boolean;
@@ -109,6 +122,7 @@ function buildLaunchInput(args: {
       pr: optional(args.pr),
       scratch: args.scratch,
       model: cliModel,
+      tier: optional(args.tier),
       modelParams,
       configModel: config.model,
       modelRoles: config.modelRoles,
@@ -443,11 +457,78 @@ const environments = Command.make("envs").pipe(Command.withSubcommands([
   envSecretsCommand,
 ]));
 
+const artifactBundleCommand = Command.make("bundle").pipe(
+  Command.withDescription("Split large directories/files into uncompressed 90 MiB POSIX USTAR shards or pull & verify them in parallel."),
+  Command.withSubcommands([
+    Command.make("push", {
+      src: Flag.string("src").pipe(Flag.withDescription("Local file or directory to package into uncompressed .tar.partNN shards.")),
+      dest: Flag.string("dest").pipe(Flag.withDefault(DEFAULT_ARTIFACTS_DIR), Flag.withDescription("Destination artifact directory (or /opt/cursor/artifacts/<name>).")),
+      name: optionalString("name").pipe(Flag.withDescription("Logical bundle name (<name>.tar.part00.. + <name>.bundle.json).")),
+      chunkMb: Flag.integer("chunk-mb").pipe(Flag.withDefault(DEFAULT_BUNDLE_CHUNK_MB), Flag.withDescription("Target uncompressed part size in MiB (default 90).")),
+    }, (args) => respond(bundlePush({
+      src: args.src,
+      dest: args.dest,
+      name: optional(args.name),
+      chunkMb: args.chunkMb,
+    }))).pipe(Command.withDescription("Package a directory or file into uncompressed .tar.partNN shards with an atomic Write-Ahead <name>.bundle.json manifest.")),
+    Command.make("pull", {
+      agentId: id,
+      name: Flag.string("name").pipe(Flag.withDescription("Bundle name matching <name>.bundle.json in /opt/cursor/artifacts.")),
+      dest: Flag.string("dest").pipe(Flag.withDescription("Local directory where verified bundle contents will be extracted.")),
+      artifactPrefix: Flag.string("artifact-prefix").pipe(Flag.withDefault("artifacts"), Flag.withDescription("Provider artifact prefix (default: artifacts).")),
+      concurrency: Flag.integer("concurrency").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_CONCURRENCY), Flag.withDescription("Parallel part downloads (1-8; default 3).")),
+      maxBytes: Flag.integer("max-bytes").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_MAX_BYTES), Flag.withDescription("Maximum bytes per part (default 512 MiB; max 2 GiB).")),
+      timeout: Flag.integer("timeout").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS), Flag.withDescription("Per-part download timeout in seconds (default 900).")),
+      retries: Flag.integer("retries").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_RETRIES), Flag.withDescription("Transient network/timeout retries per part (0-5; default 2).")),
+    }, (args) => respond(bundlePull({
+      agentId: args.agentId,
+      name: args.name,
+      dest: args.dest,
+      artifactPrefix: args.artifactPrefix,
+      concurrency: args.concurrency,
+      maxBytes: args.maxBytes,
+      timeoutSeconds: args.timeout,
+      retries: args.retries,
+    }))).pipe(Command.withDescription("Concurrently pull, SHA-256 verify, and extract a sharded bundle with automatic .dl-* staging cleanup.")),
+  ]),
+);
+
 const artifacts = Command.make("artifacts").pipe(Command.withSubcommands([
   Command.make("list", { agentId: id }, (args) => respond(operations.artifacts(args.agentId))),
   Command.make("url", { agentId: id, path: Flag.string("path") }, (args) => respond(operations.artifacts(args.agentId, args.path))),
   Command.make("download", { agentId: id, path: Flag.string("path"), output: Flag.string("output"), maxBytes: Flag.integer("max-bytes").pipe(Flag.withDefault(64 * 1024 * 1024)), timeout: Flag.integer("timeout").pipe(Flag.withDefault(120)), sha256: optionalString("sha256") }, args => respond(downloadArtifact(args.agentId, args.path, args.output, { maxBytes: args.maxBytes, timeoutSeconds: args.timeout, expectedSha256: optional(args.sha256) }))),
+  artifactBundleCommand,
 ]));
+
+const quotaCommand = Command.make("quota", {
+  reset: Flag.boolean("reset").pipe(Flag.withDescription("Reset tripped low-cost quota bar circuit breaker(s) to healthy.")),
+  bar: Flag.string("bar").pipe(Flag.withDefault("all"), Flag.withDescription("Target bar when used with --reset: bar1 | bar2 | all.")),
+  trip: optionalString("trip").pipe(Flag.withDescription("Manually trip bar1 or bar2 circuit breaker for cooldown seconds.")),
+  cooldown: Flag.integer("cooldown").pipe(Flag.optional, Flag.withDescription("Cooldown duration in seconds when --trip is passed (default 900).")),
+}, (args) => respond(Effect.gen(function* () {
+  const quota = yield* QuotaStore;
+  const tripTarget = optional(args.trip);
+  yield* operations.validate(() => {
+    assertInput(!(args.reset && tripTarget !== undefined), "Pass at most one of --reset or --trip.");
+    assertInput(args.bar === "all" || args.bar === "bar1" || args.bar === "bar2", '--bar must be "bar1", "bar2", or "all".');
+    if (tripTarget !== undefined) {
+      assertInput(tripTarget === "bar1" || tripTarget === "bar2", '--trip must be "bar1" or "bar2".');
+    }
+  });
+  if (args.reset) {
+    return yield* quota.resetBars(args.bar as QuotaBarId | "all");
+  }
+  if (tripTarget !== undefined) {
+    return yield* quota.tripBar({
+      bar: tripTarget as QuotaBarId,
+      errorCode: "manual_trip",
+      cooldownSeconds: optional(args.cooldown),
+    });
+  }
+  return yield* quota.inspect();
+}))).pipe(
+  Command.withDescription("Inspect or reset dual low-cost quota-bar circuit breakers and the shared 240/min, 4800/hr Cloud API token bucket."),
+);
 
 const statsCommand = Command.make("stats", {
   days: Flag.integer("days").pipe(Flag.withDefault(30)),
@@ -482,6 +563,7 @@ const vmClusterCommand = Command.make("cluster").pipe(
       scratch: Flag.boolean("scratch"),
       repos: optionalString("repos-file"),
       model: optionalString("model"),
+      tier: optionalString("tier").pipe(Flag.withDescription("Low-cost quota tier guard (cheap | tiny | auto).")),
       modelParams: optionalString("model-params-file"),
       label: vmLabelFlag,
       autoPr: Flag.boolean("auto-pr"),
@@ -516,6 +598,7 @@ const vmClusterCommand = Command.make("cluster").pipe(
         scratch: args.scratch,
         repos,
         model: optional(args.model),
+        tier: optional(args.tier),
         modelParams,
         labels: args.label,
         autoPr: args.autoPr,
@@ -596,6 +679,7 @@ const vmCommand = Command.make("vm").pipe(
       scratch: Flag.boolean("scratch"),
       repos: optionalString("repos-file"),
       model: optionalString("model"),
+      tier: optionalString("tier").pipe(Flag.withDescription("Low-cost quota tier guard (cheap | tiny | auto).")),
       modelParams: optionalString("model-params-file"),
       label: vmLabelFlag,
       autoPr: Flag.boolean("auto-pr"),
@@ -621,6 +705,7 @@ const vmCommand = Command.make("vm").pipe(
         scratch: args.scratch,
         repos,
         model: optional(args.model),
+        tier: optional(args.tier),
         modelParams,
         name: optional(args.name),
         labels: args.label,
@@ -849,6 +934,7 @@ const command = rootCommand.pipe(
     agents, runs, receipts, environments, artifacts,
     Command.make("usage", { agentId: id, runId: optionalString("run-id") }, (args) => respond(operations.usage(args.agentId, optional(args.runId)))),
     statsCommand,
+    quotaCommand,
     Command.make("projects").pipe(Command.withSubcommands([
       Command.make("list", {}, () => Effect.fail(new Fault({ code: "UNSUPPORTED", message: "Native Projects operations are out of cursor-use scope. Repositories and environment groups are not Projects.", details: { url: "https://cursor.com/docs/agent/projects" } }))),
     ])),
@@ -891,6 +977,6 @@ export const cli = Effect.gen(function* () {
     message: error === undefined ? "Unexpected CLI defect." : "Invalid command arguments.",
     details: error === undefined ? Cause.pretty(result.cause) : { diagnostics: diagnostics.flat().map(String) },
   });
-  yield* writeJson({ ok: false, error: { code: fault.code, message: fault.message, status: fault.status, uncertain: fault.uncertain, providerCode: fault.providerCode, retryAfterSeconds: fault.retryAfterSeconds, providerRequestId: fault.providerRequestId, nextStep: fault.nextStep, details: fault.details } }, "stderr");
+  yield* writeJson(formatErrorEnvelope(fault), "stderr");
   return yield* Effect.fail(fault);
 });

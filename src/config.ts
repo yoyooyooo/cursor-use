@@ -25,6 +25,11 @@ const ConfigVm = Schema.Struct({
   sshUsers: Schema.optional(Schema.Array(Schema.String)),
   connectTimeoutSeconds: Schema.optional(Schema.Number),
 });
+const ConfigQuota = Schema.Struct({
+  perMinuteLimit: Schema.optional(Schema.Number),
+  perHourLimit: Schema.optional(Schema.Number),
+  cooldownSeconds: Schema.optional(Schema.Number),
+});
 const ModelRoleEntry = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
 export const UserConfigSchema = Schema.Struct({
   version: Schema.Literals([1, 2]),
@@ -34,6 +39,7 @@ export const UserConfigSchema = Schema.Struct({
   wait: Schema.optional(ConfigWait),
   stream: Schema.optional(ConfigStream),
   vm: Schema.optional(ConfigVm),
+  quota: Schema.optional(ConfigQuota),
 });
 export type UserConfig = typeof UserConfigSchema.Type;
 
@@ -99,6 +105,11 @@ export function parseUserConfig(text: string, path = "~/.cursor-use/config.json"
         );
       }
       validateInteger(parsed.vm.connectTimeoutSeconds, "Config vm.connectTimeoutSeconds", 1, 30);
+    }
+    if (parsed.quota) {
+      validateInteger(parsed.quota.perMinuteLimit, "Config quota.perMinuteLimit", 1, 10000);
+      validateInteger(parsed.quota.perHourLimit, "Config quota.perHourLimit", 1, 100000);
+      validateInteger(parsed.quota.cooldownSeconds, "Config quota.cooldownSeconds", 5, 86400);
     }
     return parsed;
   } catch (error) {

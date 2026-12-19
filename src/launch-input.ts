@@ -1,11 +1,21 @@
 import { createHash } from "node:crypto";
-import { assertInput } from "./errors.ts";
+import { assertInput, Fault } from "./errors.ts";
 import {
+  parseModelSpec,
   planModelSelection,
   type ModelRolesMap,
   type ModelSelectionPlan,
+  type ResolvedCandidate,
   type ThinkingLevel,
 } from "./model-roles.ts";
+import {
+  allowedBarsForTier,
+  classifyModelQuotaBar,
+  DEFAULT_CHEAP_TIER_SPECS,
+  DEFAULT_TINY_TIER_SPECS,
+  inferLowCostTier,
+  type LowCostTier,
+} from "./quota.ts";
 
 export type RepositoryInput = {
   url: string;
@@ -22,6 +32,7 @@ export type LaunchInput = {
   repos?: ReadonlyArray<RepositoryInput> | undefined;
   scratch?: boolean | undefined;
   model?: string | undefined;
+  tier?: string | undefined;
   modelParams?: ReadonlyArray<ModelParam> | undefined;
   configModel?: { readonly id: string; readonly params?: ReadonlyArray<ModelParam> | undefined } | undefined;
   modelRoles?: ModelRolesMap | undefined;
@@ -81,6 +92,7 @@ export function validatePrompt(prompt: string) {
 export function resolveLaunchPlan(input: LaunchInput): {
   readonly body: Record<string, unknown>;
   readonly modelPlan?: ModelSelectionPlan | undefined;
+  readonly lowCostTier?: LowCostTier | undefined;
 } {
   validatePrompt(input.prompt);
   assertInput(
@@ -137,12 +149,75 @@ export function resolveLaunchPlan(input: LaunchInput): {
     for (const p of params) assertInput(p.id.length > 0 && p.id.length <= 100 && p.value.length <= 500, "Invalid model parameter ID or value.");
   }
 
-  const modelPlan = planModelSelection({
-    cliModel: input.model,
+  const lowCostTier = inferLowCostTier(input.tier, input.model);
+  let effectiveCliModel = input.model;
+  let effectiveRoles = input.modelRoles;
+  if (lowCostTier !== undefined && effectiveCliModel === undefined) {
+    effectiveCliModel = `@${lowCostTier}`;
+    if (!effectiveRoles || !Object.prototype.hasOwnProperty.call(effectiveRoles, lowCostTier)) {
+      effectiveRoles = {
+        ...(effectiveRoles ?? {}),
+        [lowCostTier]: lowCostTier === "cheap" ? [...DEFAULT_CHEAP_TIER_SPECS] : [...DEFAULT_TINY_TIER_SPECS],
+      };
+    }
+  } else if (lowCostTier !== undefined && effectiveCliModel?.startsWith(`@${lowCostTier}`)) {
+    if (!effectiveRoles || !Object.prototype.hasOwnProperty.call(effectiveRoles, lowCostTier)) {
+      effectiveRoles = {
+        ...(effectiveRoles ?? {}),
+        [lowCostTier]: lowCostTier === "cheap" ? [...DEFAULT_CHEAP_TIER_SPECS] : [...DEFAULT_TINY_TIER_SPECS],
+      };
+    }
+  }
+
+  let modelPlan = planModelSelection({
+    cliModel: effectiveCliModel,
     explicitParams: params,
     configModel: input.configModel,
-    modelRoles: input.modelRoles,
+    modelRoles: effectiveRoles,
   });
+
+  if (lowCostTier !== undefined && modelPlan !== undefined) {
+    const allowedBars = allowedBarsForTier(lowCostTier);
+    const rejected: string[] = [];
+    const kept: ResolvedCandidate[] = [];
+    for (const cand of modelPlan.candidates) {
+      const cls = classifyModelQuotaBar(cand.id);
+      if (cls === "premium" || !allowedBars.has(cls)) {
+        rejected.push(cand.id);
+      } else {
+        kept.push(cand);
+      }
+    }
+    if (kept.length === 0) {
+      throw new Fault({
+        code: "QUOTA_EXHAUSTED",
+        message: `Refusing to escalate --tier ${lowCostTier} to non-low-cost model candidates [${rejected.join(", ")}].`,
+        status: 402,
+        uncertain: false,
+        nextStep: "inspect-or-reset-quota-bars",
+        details: { tier: lowCostTier, allowEscalationToWorker: false, rejectedPremiumModels: rejected },
+      });
+    }
+    modelPlan = { ...modelPlan, candidates: kept };
+  } else if (lowCostTier !== undefined && modelPlan === undefined) {
+    const specs = lowCostTier === "cheap" ? DEFAULT_CHEAP_TIER_SPECS : DEFAULT_TINY_TIER_SPECS;
+    const cands: ResolvedCandidate[] = specs.map((raw) => {
+      const p = parseModelSpec(raw, "INVALID_INPUT");
+      return {
+        id: p.target,
+        ...(p.level ? { level: p.level } : {}),
+        ...(p.speed ? { speed: p.speed } : {}),
+        ...(params ? { explicitParams: params } : {}),
+      };
+    });
+    modelPlan = {
+      requested: `@${lowCostTier}`,
+      fromRole: true,
+      applyDefaultThinking: params === undefined,
+      candidates: cands,
+    };
+  }
+
   const primary = modelPlan?.candidates[0];
   const staticParams = primary?.explicitParams
     ? [...primary.explicitParams].map((p) => ({ id: p.id, value: p.value }))
@@ -165,7 +240,7 @@ export function resolveLaunchPlan(input: LaunchInput): {
     ...(input.name ? { name: input.name } : {}),
     ...(input.mode ? { mode: input.mode } : {}),
   };
-  return { body, modelPlan };
+  return { body, modelPlan, lowCostTier };
 }
 
 export function launchBody(input: LaunchInput): Record<string, unknown> {

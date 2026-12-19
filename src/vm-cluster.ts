@@ -53,7 +53,7 @@ function isTransientBurstRateLimit(fault: Fault): boolean {
 
 function isQuotaOrCapacityFault(fault: Fault): boolean {
   if (isTransientBurstRateLimit(fault)) return false;
-  if (fault.code === "RATE_LIMITED") return true;
+  if (fault.code === "RATE_LIMITED" || fault.code === "QUOTA_EXHAUSTED" || fault.code === "LOCAL_RATE_LIMITED") return true;
   if (fault.status === 429 || fault.status === 402) return true;
   const pcode = (fault.providerCode ?? "").toLowerCase();
   if (
@@ -106,6 +106,7 @@ export type VmClusterUpOptions = {
   readonly repos?: ReadonlyArray<{ url: string; startingRef?: string | undefined; prUrl?: string | undefined }> | undefined;
   readonly scratch?: boolean | undefined;
   readonly model?: string | undefined;
+  readonly tier?: string | undefined;
   readonly modelParams?: ReadonlyArray<{ id: string; value: string }> | undefined;
   readonly labels?: ReadonlyArray<string> | undefined;
   readonly autoPr?: boolean | undefined;
@@ -224,6 +225,7 @@ export function vmClusterUp(options: VmClusterUpOptions) {
             repos: options.repos,
             scratch: options.scratch,
             model: options.model,
+            tier: options.tier,
             modelParams: options.modelParams,
             name: spec.vmName,
             labels: spec.labelEntries,
@@ -330,6 +332,7 @@ export function vmClusterUp(options: VmClusterUpOptions) {
               repos: options.repos,
               scratch: options.scratch,
               model: options.model,
+              tier: options.tier,
               modelParams: options.modelParams,
               name: spec.vmName,
               labels: spec.labelEntries,

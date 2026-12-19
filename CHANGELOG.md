@@ -6,6 +6,12 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-19
+
+- Add `cursor-use quota` (`--reset`, `--bar bar1|bar2|all`, `--trip`, `--cooldown`), dual low-cost quota-bar SQLite circuit breakers (`bar1` proprietary `composer-*` vs. `bar2` non-proprietary low-cost `haiku`/`luna`/`flash`/`mini`), `--tier cheap|tiny|auto` strict non-escalation guard (never falling back to high-cost `@worker` coding models; emits `QUOTA_EXHAUSTED`), and a cross-process shared SQLite sliding-window Cloud API token bucket (`240 req/min`, `4,800 req/hr`).
+- Add cross-platform `cursor-use artifacts bundle push` and `cursor-use artifacts bundle pull` for uncompressed `90 MiB` POSIX USTAR/PAX `.tar.partNN` artifact sharding (zero temporary double-disk copy, automatic macOS `._*` / `.DS_Store` exclusion, atomic Write-Ahead `<name>.bundle.json` manifest, `512 MiB` / `900s` bounded-parallel part pull with transient retries, whole-archive + per-part `SHA-256` verification, and guaranteed `.dl-*` staging cleanup).
+- Upgrade CLI error responses on `stderr` to a unified `schema: "v1"` machine-readable recovery envelope (`error.retryable`, `hints[]`, `nextCommand`, `pollAfterSec`).
+
 ## 0.7.0 - 2026-12-19
 
 - Add Linux (`ubuntu`) + macOS (`lume`) dual-platform Cloud VM support across `cursor-use vm`:
