@@ -98,16 +98,23 @@ function resolvePushDestination(input: BundlePushInput, srcResolved: string): { 
 }
 
 async function ensureWritableArtifactsDir(dirPath: string): Promise<void> {
-  const insideArtifactsRoot = dirPath === DEFAULT_ARTIFACTS_DIR || dirPath.startsWith(`${DEFAULT_ARTIFACTS_DIR}/`);
+  const normalizedDir = resolve(dirPath);
+  const insideArtifactsRoot = normalizedDir === DEFAULT_ARTIFACTS_DIR || normalizedDir.startsWith(`${DEFAULT_ARTIFACTS_DIR}/`);
   try {
-    const existing = await lstat(dirPath);
+    const existing = await lstat(normalizedDir);
     if (existing.isSymbolicLink()) {
       if (insideArtifactsRoot) {
-        const targetReal = await realpath(dirPath).catch(() => "");
+        const targetReal = await realpath(normalizedDir).catch(() => "");
         const resolvedStat = targetReal ? await stat(targetReal).catch(() => null) : null;
         if (
           resolvedStat?.isDirectory()
-          && (targetReal.startsWith("/cursor/stores/") || targetReal.startsWith("/opt/cursor/"))
+          && (
+            targetReal === "/cursor/stores/self/artifacts"
+            || targetReal.startsWith("/cursor/stores/self/artifacts/")
+            || /^\/cursor\/stores\/[A-Za-z0-9._-]+\/artifacts(?:\/|$)/.test(targetReal)
+            || targetReal === DEFAULT_ARTIFACTS_DIR
+            || targetReal.startsWith(`${DEFAULT_ARTIFACTS_DIR}/`)
+          )
         ) {
           return;
         }
@@ -126,12 +133,12 @@ async function ensureWritableArtifactsDir(dirPath: string): Promise<void> {
   }
 
   try {
-    await mkdir(dirPath, { recursive: true, mode: 0o755 });
+    await mkdir(normalizedDir, { recursive: true, mode: 0o755 });
   } catch (err) {
     // On macOS VirtualMac2,1, /opt is root:wheel while guest pod-daemon watches /opt/cursor/artifacts.
     if ((err as NodeJS.ErrnoException).code === "EACCES" && insideArtifactsRoot) {
       const uid = typeof process.getuid === "function" ? String(process.getuid()) : "501";
-      const proc = Bun.spawnSync(["sudo", "-n", "install", "-d", "-m", "0755", "-o", uid, dirPath], {
+      const proc = Bun.spawnSync(["sudo", "-n", "install", "-d", "-m", "0755", "-o", uid, normalizedDir], {
         stdout: "ignore",
         stderr: "ignore",
       });
