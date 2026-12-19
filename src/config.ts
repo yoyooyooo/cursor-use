@@ -25,10 +25,21 @@ const ConfigVm = Schema.Struct({
   sshUsers: Schema.optional(Schema.Array(Schema.String)),
   connectTimeoutSeconds: Schema.optional(Schema.Number),
 });
+const ConfigEnvironment = Schema.Struct({
+  platform: Schema.optional(Schema.Literals(["linux", "macos", "windows"])),
+  sshUser: Schema.optional(Schema.String),
+  inboundSsh: Schema.optional(Schema.Boolean),
+  ephemeralRoot: Schema.optional(Schema.String),
+});
+const ConfigQuotaPool = Schema.Struct({
+  matchModels: Schema.optional(Schema.Array(Schema.String)),
+  roles: Schema.optional(Schema.Array(Schema.String)),
+});
 const ConfigQuota = Schema.Struct({
   perMinuteLimit: Schema.optional(Schema.Number),
   perHourLimit: Schema.optional(Schema.Number),
   cooldownSeconds: Schema.optional(Schema.Number),
+  pools: Schema.optional(Schema.Record(Schema.String, ConfigQuotaPool)),
 });
 const ModelRoleEntry = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
 export const UserConfigSchema = Schema.Struct({
@@ -39,9 +50,13 @@ export const UserConfigSchema = Schema.Struct({
   wait: Schema.optional(ConfigWait),
   stream: Schema.optional(ConfigStream),
   vm: Schema.optional(ConfigVm),
+  environments: Schema.optional(Schema.Record(Schema.String, ConfigEnvironment)),
   quota: Schema.optional(ConfigQuota),
 });
+export type EnvironmentConfig = typeof ConfigEnvironment.Type;
+export type QuotaPoolConfig = typeof ConfigQuotaPool.Type;
 export type UserConfig = typeof UserConfigSchema.Type;
+export type CursorUseConfig = UserConfig;
 
 export const userConfigPath = (home = process.env.HOME || homedir()) => join(home, ".cursor-use", "config.json");
 
@@ -106,6 +121,28 @@ export function parseUserConfig(text: string, path = "~/.cursor-use/config.json"
       }
       validateInteger(parsed.vm.connectTimeoutSeconds, "Config vm.connectTimeoutSeconds", 1, 30);
     }
+    if (parsed.environments) {
+      const entries = Object.entries(parsed.environments);
+      assertInput(entries.length <= 100, "Config environments must contain at most 100 entries.");
+      for (const [envName, envCfg] of entries) {
+        assertInput(
+          envName.trim() === envName && envName.length > 0 && envName.length <= 255,
+          `Config environments key "${envName}" must be 1 to 255 non-blank characters without leading or trailing whitespace.`,
+        );
+        if (envCfg.sshUser !== undefined) {
+          validateSshUser(envCfg.sshUser, `Config environments.${envName}.sshUser`);
+        }
+        if (envCfg.ephemeralRoot !== undefined) {
+          assertInput(
+            envCfg.ephemeralRoot.trim() === envCfg.ephemeralRoot
+              && envCfg.ephemeralRoot.length > 0
+              && envCfg.ephemeralRoot.length <= 512
+              && !/[\r\n\0]/.test(envCfg.ephemeralRoot),
+            `Config environments.${envName}.ephemeralRoot must be a non-empty path of at most 512 characters.`,
+          );
+        }
+      }
+    }
     if (parsed.quota) {
       const checkQuotaInt = (val: number | undefined, label: string, min: number, max: number) => {
         if (val === undefined) return;
@@ -116,6 +153,37 @@ export function parseUserConfig(text: string, path = "~/.cursor-use/config.json"
       checkQuotaInt(parsed.quota.perMinuteLimit, "Config quota.perMinuteLimit", 1, 10000);
       checkQuotaInt(parsed.quota.perHourLimit, "Config quota.perHourLimit", 1, 100000);
       checkQuotaInt(parsed.quota.cooldownSeconds, "Config quota.cooldownSeconds", 5, 86400);
+      if (parsed.quota.pools) {
+        const poolEntries = Object.entries(parsed.quota.pools);
+        if (poolEntries.length > 32) {
+          throw new Fault({ code: "INVALID_CONFIG", message: "Config quota.pools must contain at most 32 entries.", details: { path } });
+        }
+        for (const [poolId, poolCfg] of poolEntries) {
+          if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(poolId)) {
+            throw new Fault({ code: "INVALID_CONFIG", message: `Config quota.pools key "${poolId}" must be a simple identifier.`, details: { path } });
+          }
+          if (poolCfg.matchModels !== undefined) {
+            if (poolCfg.matchModels.length > 100) {
+              throw new Fault({ code: "INVALID_CONFIG", message: `Config quota.pools.${poolId}.matchModels must contain at most 100 entries.`, details: { path } });
+            }
+            for (const pattern of poolCfg.matchModels) {
+              if (pattern.trim() !== pattern || pattern.length === 0 || pattern.length > 200) {
+                throw new Fault({ code: "INVALID_CONFIG", message: `Config quota.pools.${poolId}.matchModels entries must be non-empty strings of at most 200 characters.`, details: { path } });
+              }
+            }
+          }
+          if (poolCfg.roles !== undefined) {
+            if (poolCfg.roles.length > 50) {
+              throw new Fault({ code: "INVALID_CONFIG", message: `Config quota.pools.${poolId}.roles must contain at most 50 entries.`, details: { path } });
+            }
+            for (const role of poolCfg.roles) {
+              if (role.trim() !== role || role.length === 0 || role.length > 100) {
+                throw new Fault({ code: "INVALID_CONFIG", message: `Config quota.pools.${poolId}.roles entries must be non-empty strings of at most 100 characters.`, details: { path } });
+              }
+            }
+          }
+        }
+      }
     }
     return parsed;
   } catch (error) {
@@ -141,12 +209,16 @@ export function loadUserConfig(path = userConfigPath()): Effect.Effect<UserConfi
   });
 }
 
-export function tryLoadQuotaConfigSync(path = userConfigPath()): UserConfig["quota"] | undefined {
+export function tryLoadUserConfigSync(path = userConfigPath()): UserConfig | undefined {
   try {
     const info = lstatSync(path);
     if (info.isSymbolicLink() || !info.isFile() || info.size > 64 * 1024) return undefined;
-    return parseUserConfig(readFileSync(path, "utf8"), path).quota;
+    return parseUserConfig(readFileSync(path, "utf8"), path);
   } catch {
     return undefined;
   }
+}
+
+export function tryLoadQuotaConfigSync(path = userConfigPath()): UserConfig["quota"] | undefined {
+  return tryLoadUserConfigSync(path)?.quota;
 }

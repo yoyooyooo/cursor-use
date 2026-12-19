@@ -43,11 +43,11 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
       const artifactsDir = join(sandbox, "artifacts");
       const workdir = join(sandbox, "work");
       mkdirSync(artifactsDir, { recursive: true });
-      mkdirSync(join(sandbox, ".config", "shell"), { recursive: true });
-      // Verify cursor-ephemeral.env cannot re-inject CURSOR_API_KEY
-      writeFileSync(join(sandbox, ".config", "shell", "cursor-ephemeral.env"), 'CURSOR_API_KEY="crsr_reinjected_bad"\nMY_EPHEM_VAR="ok_ephem"\n');
+      mkdirSync(join(sandbox, ".config", "cursor-use"), { recursive: true });
+      // Verify neutral env.sh cannot re-inject CURSOR_API_KEY
+      writeFileSync(join(sandbox, ".config", "cursor-use", "env.sh"), 'CURSOR_API_KEY="crsr_reinjected_bad"\nMY_EPHEM_VAR="ok_ephem"\n');
 
-      // 1. Non-zero exit 42 + CURSOR_API_KEY scrubbing (even after cursor-ephemeral.env) + heredoc breakout immunity + Bash 3.2 syntax check
+      // 1. Non-zero exit 42 + CURSOR_API_KEY scrubbing (even after env.sh) + heredoc breakout immunity + Bash 3.2 syntax check
       const script42 = buildSingleTurnEntrypointScript({
         jobId: "job_testexit42",
         command: 'if [ -n "${CURSOR_API_KEY:-}" ]; then echo LEAKED; exit 99; fi\ncat <<\'__CURSOR_JOB_WORKLOAD_EOF__\'\nsafe-heredoc-line\n__CURSOR_JOB_WORKLOAD_EOF__\necho "hello-42-${MY_EPHEM_VAR:-}"; exit 42',

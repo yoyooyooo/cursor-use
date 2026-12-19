@@ -1,3 +1,6 @@
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { Clock, Effect } from "effect";
 import type { DownloadOptions } from "./artifact-download.ts";
 import { loadUserConfig } from "./config.ts";
@@ -737,8 +740,23 @@ export type VmClusterDownOptions = {
   readonly waitTimeoutSeconds?: number | undefined;
   readonly concurrency?: number | undefined;
   readonly allowPartial?: boolean | undefined;
+  readonly excludeSelfAgentId?: string | undefined;
+  readonly saveBundleDir?: string | undefined;
+  readonly savePatchDir?: string | undefined;
+  readonly allowDirty?: boolean | undefined;
   readonly artifactOptions?: DownloadOptions | undefined;
 };
+
+function readSelfAgentIdFile(): string | undefined {
+  try {
+    const p = join(homedir(), ".cursor-use", "self-agent-id");
+    if (!existsSync(p)) return undefined;
+    const raw = readFileSync(p, "utf8").trim();
+    return /^bc-[A-Za-z0-9-]+$/.test(raw) ? raw : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export function vmClusterDown(options: VmClusterDownOptions) {
   return Effect.gen(function* () {
@@ -853,17 +871,29 @@ export function vmClusterDown(options: VmClusterDownOptions) {
       });
     }
 
-    const targets = [...targetMap.values()].sort((a, b) =>
-      (a.vmName ?? a.agentId ?? a.host ?? "").localeCompare(
-        b.vmName ?? b.agentId ?? b.host ?? "",
-        undefined,
-        { numeric: true },
-      ),
-    );
+    const effectiveExcludeSelf = options.excludeSelfAgentId ?? process.env.CURSOR_AGENT_ID ?? readSelfAgentIdFile();
+    let skippedSelfAgentId: string | undefined;
+
+    const targets = [...targetMap.values()]
+      .filter((t) => {
+        if (effectiveExcludeSelf && t.agentId && t.agentId === effectiveExcludeSelf) {
+          skippedSelfAgentId = t.agentId;
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) =>
+        (a.vmName ?? a.agentId ?? a.host ?? "").localeCompare(
+          b.vmName ?? b.agentId ?? b.host ?? "",
+          undefined,
+          { numeric: true },
+        ),
+      );
 
     if (targets.length === 0) {
       return {
         ...(validPrefix ? { prefix: validPrefix } : {}),
+        ...(skippedSelfAgentId ? { skippedSelfAgentId } : {}),
         matchedCount: 0,
         releasedCount: 0,
         archivedCount: 0,
@@ -896,6 +926,9 @@ export function vmClusterDown(options: VmClusterDownOptions) {
           agentId: target.agentId,
           requestId: target.requestId,
           archive: options.archive,
+          saveBundleDir: options.saveBundleDir,
+          savePatchDir: options.savePatchDir,
+          allowDirty: options.allowDirty,
           ...(options.sshUser !== undefined ? { sshUser: options.sshUser } : {}),
           tailscaleTag,
           waitTimeoutSeconds: options.waitTimeoutSeconds,
@@ -927,6 +960,7 @@ export function vmClusterDown(options: VmClusterDownOptions) {
         ...(downOutcome.success.terminalStatus ? { terminalStatus: downOutcome.success.terminalStatus } : {}),
         archived: downOutcome.success.archived,
         unpinned,
+        ...(downOutcome.success.savedBundles ? { savedBundles: downOutcome.success.savedBundles } : {}),
       };
     }), { concurrency });
 
@@ -937,6 +971,7 @@ export function vmClusterDown(options: VmClusterDownOptions) {
     const failedCount = items.filter((i) => !i.released).length;
     const summary = {
       ...(validPrefix ? { prefix: validPrefix } : {}),
+      ...(skippedSelfAgentId ? { skippedSelfAgentId } : {}),
       matchedCount: targets.length,
       releasedCount,
       archivedCount,

@@ -112,6 +112,7 @@ export class ReceiptStore extends Context.Service<ReceiptStore, {
   readonly upsertPin: (pin: VmPin) => Effect.Effect<VmPin, Fault>;
   readonly getPin: (agentId: string) => Effect.Effect<VmPin | undefined, Fault>;
   readonly listPins: (options?: { readonly activeOnly?: boolean | undefined }) => Effect.Effect<ReadonlyArray<VmPin>, Fault>;
+  readonly listActivePinnedVmIds: () => Effect.Effect<ReadonlyArray<string>, Fault>;
   readonly unpin: (selector: VmUnpinSelector) => Effect.Effect<ReadonlyArray<VmPin>, Fault>;
 }>()("cursor-use/ReceiptStore") {}
 
@@ -272,6 +273,9 @@ export function makeReceiptStore(directory: string): typeof ReceiptStore.Service
       return row ? parsePin(row) : undefined;
     }),
     listPins: (options) => using((db) => queryPins(db, options?.activeOnly)),
+    listActivePinnedVmIds: () => using((db) =>
+      db.query<{ agent_id: string }, []>("SELECT agent_id FROM vm_pins WHERE status = 'active' ORDER BY rowid ASC").all().map((row) => row.agent_id),
+    ),
     unpin: (selector) => using((db) => db.transaction(() => {
       const now = new Date().toISOString();
       const targetStatus = selector.status ?? "unpinned";

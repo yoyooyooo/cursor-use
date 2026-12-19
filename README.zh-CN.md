@@ -33,7 +33,7 @@ Cursor Cloud Agents 已经在云端跑。终端这边还缺一套办法：
 - 一体式 `run`（发车、等待、拉取产物、完活归档）及细粒度创建、续派、`steer` 纠偏、归档、等待、取消、查结果
 - 租约保活热云主机与多机集群编排 `cursor-use vm`（`up`/`list`/`exec`/`push`/`pull`/`ssh`/`down`/`pin`/`unpin`/`reconcile` 及 `vm cluster up/exec/down`）：原生支持 Linux（`ubuntu`）与 macOS（`lume`）双平台自动识别与用户粘性、`vm exec --detach` 后台脱钩执行、`rsync --partial` 瞬态断连重试、`~/.cursor-use-vm.json` 跨休眠与换 IP 持久化 `--name`/`--label` 命名、24h 零额外 Turn 守锁、四档确定性冻结置信度预测、防惊群错峰抖动（`22h45m..23h30m`）无缝换班与有界并发 `reconcile`、`--allow-partial` 弹性配额摸顶与零密钥分片广播 `CURSOR_VM_PEERS`（未配 Tailscale 时自动降级至控制面与最高 2 GiB S3 产物）
 - 本地 SQLite 回执与 `vm_pins` 托管账本，提交结果不明时也能恢复
-- 完整云环境与密钥生命周期管理（`envs list/show/create/update/delete/history/builds/rebuild` 及零命令行明文泄露的 `envs secrets list/set/delete`）、PR 靶向（`--pr` 与主干保护 `--push-to-ref`）及 OMP 同构 `modelRoles`（`@worker`、`@reviewer`、`@flash`、`:high`）
+- 完整云环境与密钥生命周期管理（`envs list/show/create/update/delete/history/builds/rebuild` 及零命令行明文泄露的 `envs secrets list/set/delete`）、PR 靶向（`--pr` 与主干保护 `--push-to-ref`）及角色别名 `modelRoles`（`@worker`、`@reviewer`、`@flash`、`:high`）
 - 单轮 `runs stream` 与跨轮 `agents stream` SSE 事件流，支持断线重连与 `--after-event` / `--cursor` 续读
 - 用量、`stats` 算力统计、产物列表，以及按大小和 SHA-256 校验的下载
 - 编译期内嵌于 CLI 与单文件二进制的同版 Agent Skill（`cursor-use skill` / `cursor-use skill --install`）

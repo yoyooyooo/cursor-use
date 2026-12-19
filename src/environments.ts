@@ -1,9 +1,18 @@
 import { createHash } from "node:crypto";
 import { Clock, Effect, Schema } from "effect";
+import { tryLoadUserConfigSync, type EnvironmentConfig, type UserConfig } from "./config.ts";
 import { CursorApi, type Method } from "./cursor-api.ts";
 import { assertInput, Fault, redact, updateFault } from "./errors.ts";
 import { validateRepository } from "./launch-input.ts";
 import * as S from "./schemas.ts";
+
+export type EnvironmentPlatform = "linux" | "macos" | "windows";
+export type ResolvedEnvironmentCapabilities = {
+  readonly platform: EnvironmentPlatform | "unknown";
+  readonly inboundSsh: boolean;
+  readonly sshUser?: string | undefined;
+  readonly ephemeralRoot?: string | undefined;
+};
 
 const MAX_ENVIRONMENT_JSON_BYTES = 64 * 1024;
 const MAX_ENVIRONMENT_REPOS = 300;
@@ -179,7 +188,95 @@ export type EnvPageOptions = {
   repo?: string | undefined;
 };
 
-export function listEnvironments(limit = 20, cursor?: string, options: EnvPageOptions = {}) {
+function normalizePlatformValue(raw: unknown): EnvironmentPlatform | undefined {
+  if (typeof raw !== "string") return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (lower === "linux" || lower === "macos" || lower === "windows") return lower;
+  return undefined;
+}
+
+function extractEnvOverrides(
+  name: string | undefined,
+  config?: Pick<UserConfig, "environments"> | UserConfig["environments"],
+): EnvironmentConfig | undefined {
+  if (!name || !config) return undefined;
+  if ("environments" in config && config.environments && typeof config.environments === "object") {
+    return (config.environments as Readonly<Record<string, EnvironmentConfig>>)[name];
+  }
+  return (config as Readonly<Record<string, EnvironmentConfig>>)[name];
+}
+
+export function resolveEnvironmentCapabilities(
+  envDetailOrName:
+    | string
+    | {
+        readonly name?: string | undefined;
+        readonly parsedConfiguration?: unknown;
+        readonly environmentJson?: string | undefined;
+      }
+    | undefined,
+  config?: Pick<UserConfig, "environments"> | UserConfig["environments"],
+): ResolvedEnvironmentCapabilities {
+  const name = typeof envDetailOrName === "string" ? envDetailOrName : envDetailOrName?.name;
+  let parsedConfig: Record<string, unknown> | undefined;
+  if (typeof envDetailOrName === "object" && envDetailOrName !== null) {
+    if (
+      typeof envDetailOrName.parsedConfiguration === "object"
+      && envDetailOrName.parsedConfiguration !== null
+      && !Array.isArray(envDetailOrName.parsedConfiguration)
+    ) {
+      parsedConfig = envDetailOrName.parsedConfiguration as Record<string, unknown>;
+    } else if (typeof envDetailOrName.environmentJson === "string") {
+      try {
+        const parsed = JSON.parse(envDetailOrName.environmentJson) as unknown;
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          parsedConfig = parsed as Record<string, unknown>;
+        }
+      } catch { /* ignore malformed JSON */ }
+    }
+  }
+
+  const override = extractEnvOverrides(name, config);
+  let platform: EnvironmentPlatform | "unknown" = "unknown";
+  if (override?.platform) {
+    platform = override.platform;
+  } else if (parsedConfig) {
+    const explicit = normalizePlatformValue(parsedConfig.platform);
+    if (explicit) {
+      platform = explicit;
+    } else if (parsedConfig.macos !== undefined && parsedConfig.macos !== null) {
+      platform = "macos";
+    } else if (typeof parsedConfig.user === "string" && parsedConfig.user.trim().length > 0) {
+      platform = "linux";
+    }
+  }
+
+  const inboundSsh = override?.inboundSsh !== undefined
+    ? override.inboundSsh
+    : platform === "linux" || platform === "macos";
+
+  const sshUser = override?.sshUser
+    ?? (typeof parsedConfig?.user === "string" && parsedConfig.user.trim().length > 0
+      ? parsedConfig.user.trim()
+      : undefined);
+
+  const ephemeralRoot = override?.ephemeralRoot;
+
+  return {
+    platform,
+    inboundSsh,
+    ...(sshUser !== undefined ? { sshUser } : {}),
+    ...(ephemeralRoot !== undefined ? { ephemeralRoot } : {}),
+  };
+}
+
+export function listEnvironments(
+  limit = 20,
+  cursor?: string,
+  options: EnvPageOptions = {},
+  config?: Pick<UserConfig, "environments"> | UserConfig["environments"],
+) {
+  const effectiveConfig = config ?? tryLoadUserConfigSync()?.environments;
   return collectPages((next) => Effect.gen(function* () {
     const query = yield* validate(() => {
       const params = new URLSearchParams(pagination(limit, next));
@@ -200,7 +297,18 @@ export function listEnvironments(limit = 20, cursor?: string, options: EnvPageOp
     });
     return yield* request("GET", `/v1/environments?${query}`, S.EnvironmentPage);
   }), cursor, options).pipe(
-    Effect.map((page) => ({ ...page, catalogAvailable: true })),
+    Effect.map((page) => ({
+      ...page,
+      items: page.items.map((item) => {
+        const caps = resolveEnvironmentCapabilities(item, effectiveConfig);
+        return {
+          ...item,
+          platform: caps.platform,
+          inboundSsh: caps.inboundSsh,
+        };
+      }),
+      catalogAvailable: true,
+    })),
   );
 }
 
@@ -238,8 +346,12 @@ export function resolveEnvironmentId(selector: EnvSelector) {
   });
 }
 
-export function showEnvironment(selector: EnvSelector) {
+export function showEnvironment(
+  selector: EnvSelector,
+  config?: Pick<UserConfig, "environments"> | UserConfig["environments"],
+) {
   return Effect.gen(function* () {
+    const effectiveConfig = config ?? tryLoadUserConfigSync()?.environments;
     const envId = yield* resolveEnvironmentId(selector);
     const { environment, activeBuild } = yield* Effect.all({
       environment: request("GET", envPath(envId), S.EnvironmentItem),
@@ -254,8 +366,15 @@ export function showEnvironment(selector: EnvSelector) {
     if (environment.environmentJson) {
       try { parsedConfiguration = JSON.parse(environment.environmentJson); } catch { /* leave raw string */ }
     }
+    const capabilities = resolveEnvironmentCapabilities(
+      { name: environment.name, parsedConfiguration, environmentJson: environment.environmentJson },
+      effectiveConfig,
+    );
     return {
       ...environment,
+      platform: capabilities.platform,
+      inboundSsh: capabilities.inboundSsh,
+      capabilities,
       ...(parsedConfiguration !== undefined ? { parsedConfiguration } : {}),
       activeBuild,
       ...(buildDetail ? { activeBuildDetail: buildDetail } : {}),

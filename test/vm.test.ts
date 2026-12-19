@@ -2122,7 +2122,9 @@ test("v0.6.3: self-only Tailscale --peers=false check + post-thaw re-auth script
     vmName: "canary-24h",
   });
   expect(prompt).toContain("tailscale status --peers=false --json");
-  expect(prompt).toContain("/agent/repos/agent-kit/ops/hosts/cursor-cloud/start/tailscale.sh");
+  expect(prompt).toContain('CURSOR_USE_WAKE_HOOK:-${HOME:-/nonexistent}/.config/cursor-use/hooks/on-wake');
+  expect(prompt).not.toContain("agent-kit");
+  expect(prompt).not.toContain("ops/hosts/cursor-cloud");
 
   const home = mkdtempSync(join(tmpdir(), "cursor-use-v063-home-"));
   mkdirSync(join(home, ".cursor-use"), { recursive: true });

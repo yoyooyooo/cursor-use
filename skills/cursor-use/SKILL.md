@@ -45,7 +45,7 @@ Pick exactly one: `--env`, `--repo`, `--repos-file`, `--pr`, or `--scratch`.
 
 ## One-shot batch run (`cursor-use run`)
 
-For unattended Dagu steps, CI helpers, or ephemeral sandbox jobs that should launch, wait, pull artifacts, and soft-archive in one command:
+For unattended workflow steps, CI helpers, or ephemeral sandbox jobs that should launch, wait, pull artifacts, and soft-archive in one command:
 
 ```sh
 cursor-use run \
@@ -70,11 +70,11 @@ Cursor Hosted Linux Firecracker VMs freeze RAM + Disk 15 minutes (`900s`) after 
 ```sh
 cursor-use vm up --env <env-name> --name builder --label role=ci,cluster=build --ttl 3600 --request-id <req-id> --json
 cursor-use vm list --name builder --label role=ci --json
-cursor-use vm push --name builder ./local-dir/ /tmp/remote-dir --json
-cursor-use vm exec --name builder --cwd /tmp/remote-dir -- bun test
-cursor-use vm exec --name builder --stdin-file ./patch.diff --cwd /tmp/remote-dir -- git apply --3way
-cursor-use vm exec --name builder --detach --log-file /tmp/worker.log --command 'python3 -u worker.py' --json
-cursor-use vm pull --name builder /tmp/remote-dir/report.json ./report.json --json
+cursor-use vm push --name builder ./local-dir/ '$HOME/work/project' --json
+cursor-use vm exec --name builder --cwd '$HOME/work/project' -- bun test
+cursor-use vm exec --name builder --stdin-file ./patch.diff --cwd '$HOME/work/project' -- git apply --3way
+cursor-use vm exec --name builder --detach --log-file '$HOME/work/worker.log' --command 'python3 -u worker.py' --json
+cursor-use vm pull --name builder '$HOME/work/project/report.json' ./report.json --json
 cursor-use vm pin --name builder --ttl 3600 --max-hours 72 --rollover-after 84600 --json
 cursor-use vm reconcile --json
 cursor-use vm unpin --name builder --json
@@ -121,7 +121,7 @@ Confirm the user authorized a paid cloud run. The prompt must include goal, scop
 cursor-use agents launch --env <env-name> --model @worker --prompt-file <task-file> --request-id <request-id> --json
 ```
 
-- `~/.cursor-use/config.json` (version 2) supports OMP-style `modelRoles` (`@worker`, `@planner`, `@reviewer`, `@flash`, `@default`, etc.), ordered fallback arrays, and `:<level>[:fast|slow]` modifiers (`none|minimal|low|medium|high|xhigh|max`) automatically matched against `GET /v1/models` variants.
+- `~/.cursor-use/config.json` (version 2) supports role-based `modelRoles` (`@worker`, `@planner`, `@reviewer`, `@flash`, `@default`, etc.), ordered fallback arrays, and `:<level>[:fast|slow]` modifiers (`none|minimal|low|medium|high|xhigh|max`) automatically matched against `GET /v1/models` variants.
 - Role candidate arrays fall back automatically across both catalog availability and synchronous pre-creation `usage_limit_exceeded` quota rejections.
 - `--dry-run` checks local input and `modelRoles` offline (`remoteValidated=false`).
 - Default: `autoCreatePR=false`, `workOnCurrentBranch=false`.
@@ -182,10 +182,10 @@ cursor-use stats --days 30 --remote --json
   - Inside Linux or macOS Cloud VMs, `cursor-use artifacts bundle push --src <dir-or-file> --dest /opt/cursor/artifacts --name <name> [--chunk-mb 90]` streams files directly into uncompressed POSIX USTAR `.tar.part00/.part01...` shards (avoiding wasteful double compression on media/archives and stripping macOS `._*` / `.DS_Store` noise) and atomically commits `<name>.bundle.json` (whole-stream `tarSha256` + per-part `sha256` and `bytes`) last.
   - On the client, `cursor-use artifacts bundle pull --agent-id <bc-id> --name <name> --dest <local-dir>` downloads parts concurrently (`512 MiB` / `900s` default per part, transient retry with exponential backoff), verifies per-part and whole-archive `SHA-256`, extracts safely with path-traversal/symlink guards, and unconditionally cleans `.dl-*` staging directories.
 - **Detached Single-Turn Exit-0 Batch Jobs (`cursor-use job submit | status | resume | pull | ls | cancel`)**:
-  - `cursor-use job submit --env <env> [--tier cheap] [--push <dir>] --cmd "<cmd>" [--drain-after 40m]` wraps deterministic workloads in a POSIX / Bash `3.2.57` safe single-turn `exit 0` entrypoint (`unset CURSOR_API_KEY`, zero autonomous cloud self-chaining, automatic `cursor-ephemeral.env` `0700` `tmpfs` hydration, automatic `>90 MiB` `.tar.partNN` bundling, and atomic `job_result.json` recording the true `exitCode`).
+  - `cursor-use job submit --env <env> [--tier cheap] [--push <dir>] --cmd "<cmd>" [--drain-after 40m]` wraps deterministic workloads in a POSIX / Bash `3.2.57` safe single-turn `exit 0` entrypoint (`unset CURSOR_API_KEY`, zero autonomous cloud self-chaining, automatic ephemeral `0700` `tmpfs` hydration, automatic `>90 MiB` `.tar.partNN` bundling, and atomic `job_result.json` recording the true `exitCode`).
   - Long workloads drain cleanly at `--drain-after` into `paused_epoch`; supervisors explicitly continue on the same `agentId` via `cursor-use job resume <job-id> [--max-epochs N]` (re-hydrating `0700` `tmpfs` on macOS disk-only wake) and retrieve verified outputs via `cursor-use job pull <job-id> --out <dir> [--archive]`.
 - **Multi-Platform Warm VM Pools & Zero-Key Slot Descriptors (`cursor-use pool acquire | release | status | ls`)**:
-  - `cursor-use pool acquire --env <common|tts|env-macos> --min <n> --max <m> [--owner-id <owner>] [--keep-warm 15m] [--tier cheap] [--include-self]` claims `HOT_IDLE`/`IDLE_WARM` (and wakes `FROZEN`) slots atomically in SQLite before cold-booting new instances, differentiates Linux `ram_and_disk` vs. macOS `disk_only` wake self-healing (`0700` `tmpfs` and Tailscale IP rotation re-resolution), and returns verified `cursor-use.pool.descriptor.v1` zero-key slot descriptors in `data.slots` (`--export-descriptor` also exposes singular `data.descriptor` when `slots.length === 1`).
+  - `cursor-use pool acquire --env <my-linux-env|my-macos-env|my-windows-env> --min <n> --max <m> [--owner-id <owner>] [--keep-warm 15m] [--tier cheap] [--include-self]` claims `HOT_IDLE`/`IDLE_WARM` (and wakes `FROZEN`) slots atomically in SQLite before cold-booting new instances, differentiates Linux `ram_and_disk` vs. macOS `disk_only` wake self-healing (`0700` `tmpfs` and Tailscale IP rotation re-resolution), and returns verified `cursor-use.pool.descriptor.v1` zero-key slot descriptors in `data.slots` (`--export-descriptor` also exposes singular `data.descriptor` when `slots.length === 1`).
   - Control-plane credentials (`CURSOR_API_KEY`) are required when `pool acquire` cold-launches or provider-wakes a VM and when `pool release --archive` archives an Agent; consuming exported `cursor-use.pool.descriptor.v1` descriptors on a zero-key worker host or inspecting the local ledger via `pool status --no-sync` requires zero API credentials.
   - Passing `--include-self` inside a Cloud VM registers the current sandbox as `slot-0` (`selfCompute: true`), preventing self-lock contention and protecting the calling sandbox from `pool release --archive`.
 - Multiple named environments can share the same repository (`--repo`) while storing distinct declarative `environmentJson` configurations (`--config-file`).
