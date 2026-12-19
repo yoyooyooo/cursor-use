@@ -4,13 +4,19 @@ import { httpFailure, networkFailure, openCursorResponse, readResponseText, type
 import { cursorEvents, type WireEvent } from "./cursor-events.ts";
 export type { Method } from "./http-boundary.ts";
 
-const IDEMPOTENT_LIFECYCLE_POST_RE = /^\/v1\/agents\/[^/]+\/(?:archive|unarchive|runs\/[^/]+\/cancel)$/;
-const MAX_RATE_LIMIT_RETRY_AFTER_SECONDS = 15;
-
 export class CursorApi extends Context.Service<CursorApi, {
   readonly request: (method: Method, path: string, body?: unknown) => Effect.Effect<unknown, Fault>;
   readonly events: (path: string, lastEventId?: string) => Stream.Stream<WireEvent, Fault>;
 }>()("cursor-use/CursorApi") {}
+
+export const MAX_AUTO_RETRY_AFTER_SECONDS = 30;
+
+export function isIdempotentLifecycleWrite(method: Method, path: string, body?: unknown): boolean {
+  return method === "POST" && body === undefined && (
+    /^\/v1\/agents\/[^/?#]+\/(?:archive|unarchive)$/.test(path)
+    || /^\/v1\/agents\/[^/?#]+\/runs\/[^/?#]+\/cancel$/.test(path)
+  );
+}
 
 export function makeCursorApi(options: ClientOptions): typeof CursorApi.Service {
   const maxBytes = options.maxBytes ?? 8 * 1024 * 1024;
@@ -33,14 +39,14 @@ export function makeCursorApi(options: ClientOptions): typeof CursorApi.Service 
       if (result._tag === "Success") return result.success;
       const error = result.failure;
       const retryAfter = (error.details as { retryAfterSeconds?: number } | undefined)?.retryAfterSeconds;
-      const canRateRetryMethod = method === "GET" || (method === "POST" && IDEMPOTENT_LIFECYCLE_POST_RE.test(path));
-      const rateRetry = canRateRetryMethod
+      const retrySafe = method === "GET" || isIdempotentLifecycleWrite(method, path, body);
+      const server5xxRetry = method === "GET" && Boolean(error.status && error.status >= 500) && attempt < 2;
+      const rateRetry = retrySafe
         && error.status === 429
         && error.uncertain === false
-        && (retryAfter === undefined || retryAfter <= MAX_RATE_LIMIT_RETRY_AFTER_SECONDS)
+        && (retryAfter === undefined || retryAfter <= MAX_AUTO_RETRY_AFTER_SECONDS)
         && attempt < 4;
-      const transientGet5xx = method === "GET" && Boolean(error.status && error.status >= 500) && attempt < 2;
-      if (!rateRetry && !transientGet5xx) return yield* Effect.fail(error);
+      if (!server5xxRetry && !rateRetry) return yield* Effect.fail(error);
       const delayMs = rateRetry
         ? (retryAfter !== undefined ? Math.max(250, retryAfter * 1000) : Math.min(8_000, 500 * 2 ** attempt))
         : 250 * 2 ** attempt;

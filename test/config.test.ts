@@ -58,6 +58,18 @@ test("user config parses vm discovery defaults and rejects invalid Tailscale tag
   expect(() => parseUserConfig(JSON.stringify({ version: 2, vm: { tailscaleTag: "cursor-cloud" } }))).toThrow();
   expect(() => parseUserConfig(JSON.stringify({ version: 2, vm: { sshUser: "-oProxyCommand=evil" } }))).toThrow();
   expect(() => parseUserConfig(JSON.stringify({ version: 2, vm: { defaultTtlSeconds: 10 } }))).toThrow();
+
+  const multiUserCfg = parseUserConfig(JSON.stringify({
+    version: 2,
+    vm: {
+      tailscaleTag: "tag:cursor-cloud",
+      sshUser: "ubuntu",
+      sshUsers: ["ubuntu", "lume"],
+    },
+  }));
+  expect(multiUserCfg.vm?.sshUsers).toEqual(["ubuntu", "lume"]);
+  expect(() => parseUserConfig(JSON.stringify({ version: 2, vm: { sshUsers: [] } }))).toThrow();
+  expect(() => parseUserConfig(JSON.stringify({ version: 2, vm: { sshUsers: ["ubuntu", "-bad"] } }))).toThrow();
 });
 
 test("modelRoles rejects dangling @role pointers and circular references at parse time", () => {

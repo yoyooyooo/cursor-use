@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { Clock, Context, Deferred, Effect, Fiber, Layer, Stream } from "effect";
 import { downloadArtifact, type DownloadOptions, type DownloadReceipt } from "./artifact-download.ts";
-import { loadUserConfig, validateSshUser, validateTailscaleTag, type UserConfig } from "./config.ts";
+import { loadUserConfig, SSH_USER_RE, validateSshUser, validateTailscaleTag, type UserConfig } from "./config.ts";
 import { CursorApi } from "./cursor-api.ts";
 import { assertInput, Fault, validateAgentId } from "./errors.ts";
 import * as operations from "./operations.ts";
@@ -25,6 +25,9 @@ export const VM_PHANTOM_LEASE_CHECK_WINDOW_SECONDS = 1_800;
 export const VM_DEAD_SSH_RUN_GRACE_SECONDS = 120;
 export const VM_FOREGROUND_HOLD_TIMEOUT_MS = 84_600_000;
 export const MAX_VM_EXEC_STDIN_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_VM_UP_TIMEOUT_SECONDS = 360;
+export const MAX_VM_UP_TIMEOUT_SECONDS = 900;
+export const STANDARD_VM_SSH_USERS = ["ubuntu", "lume"] as const;
 
 export function computeRolloverJitterOffsetSeconds(
   agentId: string,
@@ -139,6 +142,8 @@ type VmIdent = Pick<ReceiptVm, "vmName" | "labels" | "startedAtEpoch" | "started
 const VM_NAME_RE = /^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$/;
 const VM_LABEL_VALUE_RE = /^[A-Za-z0-9._:/@-]{1,128}$/;
 const PERSIST_PATH_SH = 'PERSIST_JSON_PATH="${HOME:-/home/ubuntu}/.cursor-use-vm.json"';
+const REMOTE_PATH_SH = 'PATH="${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}:/opt/homebrew/bin:/usr/local/bin:${HOME:-/tmp}/.local/bin:${HOME:-/tmp}/.bun/bin"; export PATH';
+const ENSURE_ARTIFACTS_DIR_SH = 'mkdir -p /opt/cursor/artifacts 2>/dev/null || sudo -n install -d -m 0755 -o "$(id -u)" /opt/cursor/artifacts 2>/dev/null || true';
 
 const invalidInput = (message: string) => new Fault({ code: "INVALID_INPUT", message });
 const tryArg = <A>(f: () => A): Effect.Effect<A, Fault> =>
@@ -418,6 +423,7 @@ export class VmTransport extends Context.Service<VmTransport, {
     readonly destination: string;
     readonly connectTimeoutSeconds?: number | undefined;
     readonly deleteExtraneous?: boolean | undefined;
+    readonly disableMux?: boolean | undefined;
   }) => Effect.Effect<ExecResult, Fault>;
   readonly scpTransfer: (options: {
     readonly source: string;
@@ -778,22 +784,35 @@ export function makeVmTransport(): typeof VmTransport.Service {
         });
       }),
 
-    rsyncTransfer: ({ source, destination, connectTimeoutSeconds = 8, deleteExtraneous = false }) =>
+    rsyncTransfer: ({ source, destination, connectTimeoutSeconds = 8, deleteExtraneous = false, disableMux = false }) =>
       Effect.tryPromise({
-        try: () => runSubprocess(
-          [
-            "rsync",
-            "-az",
-            "--partial",
-            ...(deleteExtraneous ? ["--delete"] : []),
-            "-e",
-            (() => { const a = ["ssh", ...sshBaseArgs(connectTimeoutSeconds)]; if (!a.every((x) => /^[A-Za-z0-9._/%:=-]+$/.test(x))) throw new Error("Unsafe SSH transport option token for rsync -e."); return a.join(" "); })(),
-            "--",
-            source,
-            destination,
-          ],
-          { timeoutMs: 600_000 },
-        ),
+        try: async () => {
+          if (disableMux) {
+            const muxArgs = resolveSafeSshMuxArgs();
+            const remoteMatch = [source, destination]
+              .map((op) => op.match(/^([A-Za-z_][A-Za-z0-9._-]{0,63}@[A-Za-z0-9.:-]+):/))
+              .find((m) => m !== null);
+            if (muxArgs.length > 0 && remoteMatch?.[1]) {
+              await runSubprocess(["ssh", ...muxArgs, "-O", "exit", remoteMatch[1]], { timeoutMs: 1_500 }).catch(
+                () => undefined,
+              );
+            }
+          }
+          return await runSubprocess(
+            [
+              "rsync",
+              "-az",
+              "--partial",
+              ...(deleteExtraneous ? ["--delete"] : []),
+              "-e",
+              (() => { const a = ["ssh", ...sshBaseArgs(connectTimeoutSeconds, { disableMux })]; if (!a.every((x) => /^[A-Za-z0-9._/%:=-]+$/.test(x))) throw new Error("Unsafe SSH transport option token for rsync -e."); return a.join(" "); })(),
+              "--",
+              source,
+              destination,
+            ],
+            { timeoutMs: 600_000 },
+          );
+        },
         catch: (error) => error instanceof Fault
           ? error
           : new Fault({ code: "VM_SYNC_ERROR", message: "rsync transfer failed." }),
@@ -848,23 +867,37 @@ export function buildVmLeasePrompt(options: {
   };
   const initCmd = [
     "set -eu",
-    "mkdir -p /opt/cursor/artifacts",
+    REMOTE_PATH_SH,
+    ENSURE_ARTIFACTS_DIR_SH,
     "TS_IP=''",
     "_ts_tries=0",
     "if command -v tailscale >/dev/null 2>&1; then",
     "  for _ in $(seq 1 60); do",
     "    _ts_tries=$((_ts_tries + 1))",
     "    TS_IP=$(tailscale ip -4 2>/dev/null | head -n1 || true)",
-    "    _ts_self=$(tailscale status --peers=false --json 2>/dev/null || sudo -n tailscale --socket=/run/cursor-tailscale/tailscaled.sock status --peers=false --json 2>/dev/null || true)",
+    "    _ts_sock=''",
+    "    for _cand_sock in /run/cursor-tailscale/tailscaled.sock /tmp/cursor-tailscale/tailscaled.sock /var/run/tailscale/tailscaled.sock; do",
+    "      if [ -S \"$_cand_sock\" ]; then _ts_sock=\"$_cand_sock\"; break; fi",
+    "    done",
+    "    _ts_self=$(tailscale status --peers=false --json 2>/dev/null || { [ -n \"$_ts_sock\" ] && sudo -n tailscale --socket=\"$_ts_sock\" status --peers=false --json 2>/dev/null; } || true)",
     "    if [ -n \"$TS_IP\" ] && printf '%s' \"$_ts_self\" | grep -q '\"BackendState\": *\"Running\"' && printf '%s' \"$_ts_self\" | grep -q '\"Online\": *true'; then break; fi",
     "    TS_IP=''",
     "    if [ \"$_ts_tries\" = \"3\" ] || [ \"$_ts_tries\" = \"12\" ]; then",
-    "      for _ts_script in /agent/repos/agent-kit/ops/hosts/cursor-cloud/start/tailscale.sh /workspace/agent-kit/ops/hosts/cursor-cloud/start/tailscale.sh; do",
+    "      if [ \"$(uname -s 2>/dev/null || true)\" = \"Darwin\" ]; then",
+    "        for _mac_start in \"${HOME:-/nonexistent}\"/agent/repos/agent-kit/ops/hosts/cursor-cloud/profiles/macos/start.sh \"${HOME:-/nonexistent}\"/agent/repos/*/ops/hosts/cursor-cloud/profiles/macos/start.sh; do",
+    "          if [ -f \"$_mac_start\" ]; then bash \"$_mac_start\" >/dev/null 2>&1 || true; break; fi",
+    "        done",
+    "      fi",
+    "      for _ts_script in /agent/repos/agent-kit/ops/hosts/cursor-cloud/start/tailscale.sh \"${HOME:-/nonexistent}\"/agent/repos/agent-kit/ops/hosts/cursor-cloud/start/tailscale.sh /agent/repos/*/ops/hosts/cursor-cloud/start/tailscale.sh \"${HOME:-/nonexistent}\"/agent/repos/*/ops/hosts/cursor-cloud/start/tailscale.sh /workspace/*/ops/hosts/cursor-cloud/start/tailscale.sh /workspace/ops/hosts/cursor-cloud/start/tailscale.sh; do",
     "        if [ -f \"$_ts_script\" ]; then",
     "          if [ \"$_ts_tries\" = \"12\" ]; then",
-    "            sudo -n timeout 5 tailscale --socket=/run/cursor-tailscale/tailscaled.sock logout >/dev/null 2>&1 || true",
-    "            sudo -n pkill -f '/run/cursor-tailscale/tailscaled' >/dev/null 2>&1 || true",
-    "            sudo -n rm -f /run/cursor-tailscale/tailscaled.state /run/cursor-tailscale/tailscaled.sock >/dev/null 2>&1 || true",
+    "            for _st_dir in /run/cursor-tailscale /tmp/cursor-tailscale; do",
+    "              if [ -S \"$_st_dir/tailscaled.sock\" ] || [ -f \"$_st_dir/tailscaled.state\" ]; then",
+    "                sudo -n tailscale --socket=\"$_st_dir/tailscaled.sock\" logout >/dev/null 2>&1 || true",
+    "                sudo -n pkill -f \"$_st_dir/tailscaled\" >/dev/null 2>&1 || true",
+    "                sudo -n rm -f \"$_st_dir/tailscaled.state\" \"$_st_dir/tailscaled.sock\" >/dev/null 2>&1 || true",
+    "              fi",
+    "            done",
     "          fi",
     "          bash \"$_ts_script\" >/dev/null 2>&1 || true",
     "          break",
@@ -885,7 +918,7 @@ export function buildVmLeasePrompt(options: {
     ...(identJsonSuffix ? [`READY_JSON="\${READY_JSON%\\}}"${shellQuote(`${identJsonSuffix}}`)}`] : []),
     ...atomicWriteSh(VM_LEASE_JSON_PATH, "$READY_JSON"),
     ...atomicWriteSh('"$PERSIST_JSON_PATH"', "$READY_JSON"),
-    `if [ ! -L ${VM_ARTIFACT_LEASE_PATH} ]; then cp -f ${VM_LEASE_JSON_PATH} ${VM_ARTIFACT_LEASE_PATH} 2>/dev/null || true; fi`,
+    `if [ -d /opt/cursor/artifacts ] && [ ! -L ${VM_ARTIFACT_LEASE_PATH} ]; then cp -f ${VM_LEASE_JSON_PATH} ${VM_ARTIFACT_LEASE_PATH} 2>/dev/null || true; fi`,
     "printf 'CURSOR_USE_VM_READY %s\\n' \"$READY_JSON\"",
   ].join("\n");
 
@@ -953,6 +986,7 @@ function extractReadyMarkerFromValue(value: unknown): VmLeaseMetadata | undefine
 }
 
 const PROBE_REMOTE_SCRIPT = [
+  REMOTE_PATH_SH,
   "NOW=$(date +%s)",
   "HOST_NAME=$(uname -n 2>/dev/null || hostname || echo vm)",
   "HAS_RSYNC=0; command -v rsync >/dev/null 2>&1 && HAS_RSYNC=1",
@@ -972,6 +1006,7 @@ type SshProbeResult = {
   readonly lease?: VmLeaseMetadata | undefined;
 } | {
   readonly reachable: false;
+  readonly authRejected?: boolean | undefined;
 };
 
 function sshExecIdempotentWithNoMuxRetry(
@@ -1023,7 +1058,10 @@ function probePeerOverSsh(host: string, sshUser: string, connectTimeoutSeconds: 
       retryTimeoutSeconds: Math.max(connectTimeoutSeconds + 10, 18),
     });
     if (res._tag === "Failure" || res.success.exitCode !== 0) {
-      return { reachable: false as const } satisfies SshProbeResult;
+      const authRejected = res._tag === "Success"
+        && res.success.exitCode === 255
+        && /Permission denied|lookup user|no such user|invalid user|unknown user|authentication failed/i.test(res.success.stderr);
+      return { reachable: false as const, ...(authRejected ? { authRejected: true } : {}) } satisfies SshProbeResult;
     }
     const stdout = res.success.stdout;
     let headerText = stdout;
@@ -1066,6 +1104,49 @@ function probePeerOverSsh(host: string, sshUser: string, connectTimeoutSeconds: 
   });
 }
 
+const isSafeCandidateSshUser = (u?: string): u is string =>
+  typeof u === "string" && SSH_USER_RE.test(u);
+
+function buildCandidateSshUsers(
+  baseUsers: ReadonlyArray<string>,
+  preferredFirst?: ReadonlyArray<string | undefined>,
+): string[] {
+  const out: string[] = [];
+  for (const cand of [...(preferredFirst ?? []), ...baseUsers]) {
+    if (isSafeCandidateSshUser(cand) && !out.includes(cand)) out.push(cand);
+  }
+  return out.length > 0 ? out : ["ubuntu"];
+}
+
+function probePeerOverSshCandidates(
+  host: string,
+  candidateUsers: ReadonlyArray<string>,
+  connectTimeoutSeconds: number,
+  options: { readonly allowAuthRejectionFallback?: boolean | undefined } = {},
+) {
+  return Effect.gen(function* () {
+    const initialCandidates = buildCandidateSshUsers(candidateUsers);
+    let sawAuthRejection = false;
+    for (const candUser of initialCandidates) {
+      const probe = yield* probePeerOverSsh(host, candUser, connectTimeoutSeconds);
+      if (probe.reachable) {
+        return { ...probe, sshUser: candUser };
+      }
+      if (probe.authRejected) sawAuthRejection = true;
+    }
+    if (options.allowAuthRejectionFallback !== false && sawAuthRejection) {
+      for (const stdUser of STANDARD_VM_SSH_USERS) {
+        if (initialCandidates.includes(stdUser)) continue;
+        const probe = yield* probePeerOverSsh(host, stdUser, connectTimeoutSeconds);
+        if (probe.reachable) {
+          return { ...probe, sshUser: stdUser };
+        }
+      }
+    }
+    return { reachable: false as const, sshUser: initialCandidates[0]! };
+  });
+}
+
 function stampVmLeaseOverSsh(options: {
   readonly host: string;
   readonly sshUser: string;
@@ -1102,10 +1183,11 @@ function stampVmLeaseOverSsh(options: {
     const payloadB64 = Buffer.from(JSON.stringify(payloadBase), "utf8").toString("base64");
     const script = [
       "set -eu",
+      REMOTE_PATH_SH,
       ...(options.expectedNonce
         ? [`[ -f ${VM_LEASE_JSON_PATH} ] && grep -Fq '"nonce":"${options.expectedNonce}"' ${VM_LEASE_JSON_PATH} || exit 3`]
         : []),
-      "mkdir -p /opt/cursor/artifacts",
+      ENSURE_ARTIFACTS_DIR_SH,
       "NOW=$(date +%s)",
       `EXP=$((NOW + ${options.ttlSeconds}))`,
       `printf '%s\\n' "$EXP" > ${VM_LEASE_EXPIRES_PATH}.tmp`,
@@ -1117,7 +1199,7 @@ function stampVmLeaseOverSsh(options: {
       `umask 077; ${PERSIST_PATH_SH}; STAMP="\${BASE%\\}},\\"hostname\\":\\"$CLEAN_HOST\\",\\"startedAtEpoch\\":${preservedStartedAt ?? "$NOW"},\\"expiresAtEpoch\\":$EXP}"`,
       ...atomicWriteSh(VM_LEASE_JSON_PATH, "$STAMP"),
       ...atomicWriteSh('"$PERSIST_JSON_PATH"', "$STAMP"),
-      `if [ ! -L ${VM_ARTIFACT_LEASE_PATH} ]; then cp -f ${VM_LEASE_JSON_PATH} ${VM_ARTIFACT_LEASE_PATH} 2>/dev/null || true; fi`,
+      `if [ -d /opt/cursor/artifacts ] && [ ! -L ${VM_ARTIFACT_LEASE_PATH} ]; then cp -f ${VM_LEASE_JSON_PATH} ${VM_ARTIFACT_LEASE_PATH} 2>/dev/null || true; fi`,
       "printf 'NOW=%s\\nEXP=%s\\nHOST=%s\\nRSYNC=%s\\n' \"$NOW\" \"$EXP\" \"$HOST_NAME\" \"$HAS_RSYNC\"",
     ].join("\n");
     const res = yield* sshExecIdempotentWithNoMuxRetry(
@@ -1221,15 +1303,23 @@ export function resolveVmDefaults(config: UserConfig, overrides: {
   tailscaleTag?: string | undefined;
   connectTimeoutSeconds?: number | undefined;
 }) {
+  const explicitSshUser = overrides.sshUser !== undefined;
   const ttlSeconds = overrides.ttlSeconds ?? config.vm?.defaultTtlSeconds ?? 1800;
-  const sshUser = overrides.sshUser ?? config.vm?.sshUser ?? "ubuntu";
+  const sshUser = overrides.sshUser ?? config.vm?.sshUser ?? config.vm?.sshUsers?.[0] ?? "ubuntu";
   const tailscaleTag = overrides.tailscaleTag ?? config.vm?.tailscaleTag;
   const connectTimeoutSeconds = overrides.connectTimeoutSeconds ?? config.vm?.connectTimeoutSeconds ?? 8;
   assertInput(Number.isInteger(ttlSeconds) && ttlSeconds >= 60 && ttlSeconds <= 86400, "--ttl must be an integer between 60 and 86400 seconds.");
   validateSshUser(sshUser, "--ssh-user");
+  const sshUsers: ReadonlyArray<string> = explicitSshUser
+    ? [sshUser]
+    : config.vm?.sshUsers && config.vm.sshUsers.length > 0
+      ? buildCandidateSshUsers(config.vm.sshUsers, [config.vm.sshUser])
+      : config.vm?.sshUser
+        ? [config.vm.sshUser]
+        : [...STANDARD_VM_SSH_USERS];
   if (tailscaleTag !== undefined) validateTailscaleTag(tailscaleTag, "--tailscale-tag");
   assertInput(Number.isInteger(connectTimeoutSeconds) && connectTimeoutSeconds >= 1 && connectTimeoutSeconds <= 30, "connectTimeoutSeconds must be between 1 and 30.");
-  return { ttlSeconds, sshUser, tailscaleTag, connectTimeoutSeconds };
+  return { ttlSeconds, sshUser, sshUsers, explicitSshUser, tailscaleTag, connectTimeoutSeconds };
 }
 
 export type VmListOptions = {
@@ -1249,7 +1339,7 @@ export function listVms(options: VmListOptions = {}) {
     const filterLabels = yield* optionalVmLabels(options.labels);
     const concurrency = options.concurrency ?? 12;
     const config = yield* loadUserConfig();
-    const { sshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() => {
+    const { sshUser, sshUsers, explicitSshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() => {
       assertInput(
         Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 32,
         "--concurrency on `vm list` must be an integer between 1 and 32.",
@@ -1318,7 +1408,7 @@ export function listVms(options: VmListOptions = {}) {
           online: false,
           tags: peer.tags,
           sshReachable: false,
-          sshUser,
+          sshUser: explicitSshUser ? sshUser : (cached?.vm?.sshUser ?? sshUser),
           syncDriver: "artifacts" as const,
           leased: false,
           remainingSeconds: 0,
@@ -1329,8 +1419,14 @@ export function listVms(options: VmListOptions = {}) {
           ...mergeVmIdent(cached?.vm),
         } satisfies RawDiscoveredVm;
       }
-      const probe = yield* probePeerOverSsh(peer.ip, sshUser, connectTimeoutSeconds);
       const cachedByHost = receiptByHost.get(peer.ip);
+      const pinByHost = activePins.find((p) => p.host === peer.ip);
+      const peerCandidateUsers = explicitSshUser
+        ? [sshUser]
+        : buildCandidateSshUsers(sshUsers, [pinByHost?.sshUser, cachedByHost?.vm?.sshUser]);
+      const probe = yield* probePeerOverSshCandidates(peer.ip, peerCandidateUsers, connectTimeoutSeconds, {
+        allowAuthRejectionFallback: !explicitSshUser,
+      });
       if (!probe.reachable) {
         return {
           host: peer.ip,
@@ -1339,7 +1435,7 @@ export function listVms(options: VmListOptions = {}) {
           online: peer.online,
           tags: peer.tags,
           sshReachable: false,
-          sshUser,
+          sshUser: explicitSshUser ? sshUser : (cachedByHost?.vm?.sshUser ?? sshUser),
           syncDriver: "artifacts" as const,
           leased: false,
           remainingSeconds: 0,
@@ -1361,11 +1457,12 @@ export function listVms(options: VmListOptions = {}) {
       const leased = remainingSeconds > 0;
       const syncDriver: "rsync" | "scp" = localHasRsync && probe.remoteHasRsync ? "rsync" : "scp";
       const mergedIdent = mergeVmIdent(cached?.vm, probe.lease, leased);
+      const effectiveSshUser = probe.sshUser;
       if (agentId) {
         yield* Effect.ignore(store.recordVmByAgent(agentId, {
           host: peer.ip,
           hostname: probe.remoteHostname,
-          sshUser,
+          sshUser: effectiveSshUser,
           transport: "ssh",
           syncDriver,
           expiresAtEpoch: leased && probe.expiresAtEpoch !== undefined ? probe.expiresAtEpoch : 0,
@@ -1385,7 +1482,7 @@ export function listVms(options: VmListOptions = {}) {
         online: peer.online,
         tags: peer.tags,
         sshReachable: true,
-        sshUser,
+        sshUser: effectiveSshUser,
         syncDriver,
         leased,
         ...(probe.expiresAtEpoch !== undefined ? {
@@ -1475,11 +1572,19 @@ function resolveTargetVm(selector: {
   readonly agentId?: string | undefined;
   readonly requestId?: string | undefined;
   readonly sshUser: string;
+  readonly sshUsers?: ReadonlyArray<string> | undefined;
+  readonly explicitSshUser?: boolean | undefined;
   readonly tailscaleTag?: string | undefined;
   readonly connectTimeoutSeconds: number;
 }) {
   let byAgent = new Map<string, Receipt>();
   let liveItems: ReadonlyArray<DiscoveredVm> = [];
+  const pickUser = (discoveredOrCached?: string) =>
+    selector.explicitSshUser ? selector.sshUser : (discoveredOrCached ?? selector.sshUser);
+  const candidateUsersFor = (cachedUser?: string) =>
+    selector.explicitSshUser
+      ? [selector.sshUser]
+      : buildCandidateSshUsers(selector.sshUsers ?? [selector.sshUser], [cachedUser]);
   return Effect.gen(function* () {
     const validName = selector.name !== undefined ? yield* validateVmName(selector.name) : undefined;
     const validHost = yield* operations.validate(() => {
@@ -1504,7 +1609,13 @@ function resolveTargetVm(selector: {
     const receipts = yield* store.list();
     const transport = yield* VmTransport;
     const peers = yield* transport.tailscalePeers();
-    const discovered = yield* listVms({ tailscaleTag: selector.tailscaleTag, sshUser: selector.sshUser, connectTimeoutSeconds: selector.connectTimeoutSeconds, host: validHost, all: validHost !== undefined });
+    const discovered = yield* listVms({
+      tailscaleTag: selector.tailscaleTag,
+      ...(selector.explicitSshUser ? { sshUser: selector.sshUser } : {}),
+      connectTimeoutSeconds: selector.connectTimeoutSeconds,
+      host: validHost,
+      all: validHost !== undefined,
+    });
     byAgent = activeReceiptsByAgent(receipts);
     liveItems = discovered.items;
     if (validName !== undefined) {
@@ -1532,7 +1643,7 @@ function resolveTargetVm(selector: {
         return yield* Effect.fail(invalidInput(`--name "${validName}" belongs to ${hit.agentId}, conflicting with --agent-id ${selector.agentId}.`));
       }
       if (onlineMatches[0]) {
-        return { ...onlineMatches[0], sshUser: selector.sshUser } satisfies ResolvedVmTarget;
+        return { ...onlineMatches[0], sshUser: pickUser(onlineMatches[0].sshUser) } satisfies ResolvedVmTarget;
       }
       const r = receiptMatches[0]!;
       return {
@@ -1542,7 +1653,7 @@ function resolveTargetVm(selector: {
         environmentName: r.environmentName,
         target: r.target,
         host: undefined,
-        sshUser: selector.sshUser,
+        sshUser: pickUser(r.vm?.sshUser),
         sshReachable: false,
         syncDriver: "artifacts" as const,
         leased: false,
@@ -1566,7 +1677,7 @@ function resolveTargetVm(selector: {
           environmentName: byLive.environmentName ?? cached?.environmentName,
           target: byLive.target ?? cached?.target,
           host: byLive.host,
-          sshUser: selector.sshUser,
+          sshUser: pickUser(byLive.sshUser ?? cached?.vm?.sshUser),
           sshReachable: byLive.sshReachable,
           syncDriver: byLive.syncDriver,
           leased: byLive.leased,
@@ -1576,7 +1687,12 @@ function resolveTargetVm(selector: {
         } satisfies ResolvedVmTarget;
       }
       if (cached?.vm?.host && isVerifiedTailscalePeerHost(peers, cached.vm.host, selector.tailscaleTag)) {
-        const probe = yield* probePeerOverSsh(cached.vm.host, selector.sshUser, selector.connectTimeoutSeconds);
+        const probe = yield* probePeerOverSshCandidates(
+          cached.vm.host,
+          candidateUsersFor(cached.vm.sshUser),
+          selector.connectTimeoutSeconds,
+          { allowAuthRejectionFallback: !selector.explicitSshUser },
+        );
         if (
           probe.reachable
           && (probe.lease?.agentId === selector.agentId || (cached.requestId && probe.lease?.requestId === cached.requestId))
@@ -1590,7 +1706,7 @@ function resolveTargetVm(selector: {
             environmentName: cached.environmentName,
             target: cached.target,
             host: cached.vm.host,
-            sshUser: selector.sshUser,
+            sshUser: probe.sshUser,
             sshReachable: true,
             syncDriver: localHasRsync && probe.remoteHasRsync ? "rsync" : "scp",
             leased: rem > 0,
@@ -1607,7 +1723,7 @@ function resolveTargetVm(selector: {
         environmentName: cached?.environmentName,
         target: cached?.target,
         host: undefined,
-        sshUser: selector.sshUser,
+        sshUser: pickUser(cached?.vm?.sshUser),
         sshReachable: false,
         syncDriver: "artifacts",
         leased: false,
@@ -1625,7 +1741,7 @@ function resolveTargetVm(selector: {
           environmentName: byLive.environmentName,
           target: byLive.target,
           host: byLive.host,
-          sshUser: selector.sshUser,
+          sshUser: pickUser(byLive.sshUser),
           sshReachable: byLive.sshReachable,
           syncDriver: byLive.syncDriver,
           leased: byLive.leased,
@@ -1646,7 +1762,7 @@ function resolveTargetVm(selector: {
           environmentName: localReceipt.environmentName,
           target: localReceipt.target,
           host: byAgentLive.host,
-          sshUser: selector.sshUser,
+          sshUser: pickUser(byAgentLive.sshUser ?? localReceipt.vm?.sshUser),
           sshReachable: byAgentLive.sshReachable,
           syncDriver: byAgentLive.syncDriver,
           leased: byAgentLive.leased,
@@ -1656,7 +1772,12 @@ function resolveTargetVm(selector: {
         } satisfies ResolvedVmTarget;
       }
       if (localReceipt.vm?.host && isVerifiedTailscalePeerHost(peers, localReceipt.vm.host, selector.tailscaleTag)) {
-        const probe = yield* probePeerOverSsh(localReceipt.vm.host, selector.sshUser, selector.connectTimeoutSeconds);
+        const probe = yield* probePeerOverSshCandidates(
+          localReceipt.vm.host,
+          candidateUsersFor(localReceipt.vm.sshUser),
+          selector.connectTimeoutSeconds,
+          { allowAuthRejectionFallback: !selector.explicitSshUser },
+        );
         if (
           probe.reachable
           && (probe.lease?.agentId === localReceipt.agentId || probe.lease?.requestId === localReceipt.requestId)
@@ -1670,7 +1791,7 @@ function resolveTargetVm(selector: {
             environmentName: localReceipt.environmentName,
             target: localReceipt.target,
             host: localReceipt.vm.host,
-            sshUser: selector.sshUser,
+            sshUser: probe.sshUser,
             sshReachable: true,
             syncDriver: localHasRsync && probe.remoteHasRsync ? "rsync" : "scp",
             leased: rem > 0,
@@ -1687,7 +1808,7 @@ function resolveTargetVm(selector: {
         environmentName: localReceipt.environmentName,
         target: localReceipt.target,
         host: undefined,
-        sshUser: selector.sshUser,
+        sshUser: pickUser(localReceipt.vm?.sshUser),
         sshReachable: false,
         syncDriver: "artifacts",
         leased: false,
@@ -1698,7 +1819,7 @@ function resolveTargetVm(selector: {
     if (validHost !== undefined) {
       const liveMatch = discovered.items.find((v) => v.host === validHost || v.dnsName === validHost || v.hostName === validHost);
       if (liveMatch) {
-        return { ...liveMatch, sshUser: selector.sshUser } satisfies ResolvedVmTarget;
+        return { ...liveMatch, sshUser: pickUser(liveMatch.sshUser) } satisfies ResolvedVmTarget;
       }
       const receiptMatch = [...byAgent.values()].find((r) => r.vm?.host === validHost);
       if (receiptMatch) {
@@ -1709,7 +1830,7 @@ function resolveTargetVm(selector: {
           environmentName: receiptMatch.environmentName,
           target: receiptMatch.target,
           host: undefined,
-          sshUser: selector.sshUser,
+          sshUser: pickUser(receiptMatch.vm?.sshUser),
           sshReachable: false,
           syncDriver: "artifacts" as const,
           leased: false,
@@ -1759,7 +1880,7 @@ function resolveTargetVm(selector: {
       environmentName: sole.environmentName,
       target: sole.target,
       host: sole.host,
-      sshUser: selector.sshUser,
+      sshUser: pickUser(sole.sshUser),
       sshReachable: sole.sshReachable,
       syncDriver: sole.syncDriver,
       leased: sole.leased,
@@ -1788,6 +1909,8 @@ function waitForVmReady(options: {
   readonly expectedNonce: string;
   readonly requestId?: string | undefined;
   readonly sshUser: string;
+  readonly sshUsers?: ReadonlyArray<string> | undefined;
+  readonly explicitSshUser?: boolean | undefined;
   readonly tailscaleTag?: string | undefined;
   readonly connectTimeoutSeconds: number;
   readonly timeoutSeconds: number;
@@ -1797,9 +1920,13 @@ function waitForVmReady(options: {
   return Effect.scoped(Effect.gen(function* () {
     const api = yield* CursorApi;
     const transport = yield* VmTransport;
+    const baseCandidates = options.explicitSshUser
+      ? [options.sshUser]
+      : buildCandidateSshUsers(options.sshUsers ?? [options.sshUser], [options.sshUser]);
     const found = yield* Deferred.make<{
       readonly readyMeta?: VmLeaseMetadata | undefined;
       readonly host?: string | undefined;
+      readonly sshUser?: string | undefined;
     }, Fault>();
 
     const sseWatcher = api.events(`/v1/agents/${encodeURIComponent(options.agentId)}/runs/${encodeURIComponent(options.runId)}/stream`).pipe(
@@ -1811,8 +1938,19 @@ function waitForVmReady(options: {
           if (marker.requestId && options.requestId && marker.requestId !== options.requestId) return;
           const peers = yield* transport.tailscalePeers();
           let verifiedHost: string | undefined;
+          let verifiedSshUser: string | undefined = options.explicitSshUser
+            ? options.sshUser
+            : (isSafeCandidateSshUser(marker.user) ? marker.user : options.sshUser);
           if (marker.host && isVerifiedTailscalePeerHost(peers, marker.host, options.tailscaleTag)) {
-            const probe = yield* probePeerOverSsh(marker.host, options.sshUser, options.connectTimeoutSeconds);
+            const markerCandidates = options.explicitSshUser
+              ? [options.sshUser]
+              : buildCandidateSshUsers(baseCandidates, [marker.user]);
+            const probe = yield* probePeerOverSshCandidates(
+              marker.host,
+              markerCandidates,
+              options.connectTimeoutSeconds,
+              { allowAuthRejectionFallback: !options.explicitSshUser },
+            );
             if (
               probe.reachable
               && probe.expiresAtEpoch !== undefined
@@ -1820,9 +1958,10 @@ function waitForVmReady(options: {
               && probe.lease?.nonce === options.expectedNonce
             ) {
               verifiedHost = marker.host;
+              verifiedSshUser = probe.sshUser;
             }
           }
-          yield* Deferred.succeed(found, { readyMeta: marker, host: verifiedHost });
+          yield* Deferred.succeed(found, { readyMeta: marker, host: verifiedHost, sshUser: verifiedSshUser });
           return;
         }
         if ((event.event === "status" || event.event === "result") && typeof event.data.status === "string") {
@@ -1864,7 +2003,12 @@ function waitForVmReady(options: {
           .sort((a, b) => Number(options.preExistingHosts.has(a.ip)) - Number(options.preExistingHosts.has(b.ip)));
         yield* Effect.forEach(candidates, (peer) => Effect.gen(function* () {
           if (yield* Deferred.isDone(found)) return;
-          const probe = yield* probePeerOverSsh(peer.ip, options.sshUser, options.connectTimeoutSeconds);
+          const probe = yield* probePeerOverSshCandidates(
+            peer.ip,
+            baseCandidates,
+            options.connectTimeoutSeconds,
+            { allowAuthRejectionFallback: !options.explicitSshUser },
+          );
           if (!probe.reachable) return;
           if (
             probe.expiresAtEpoch !== undefined
@@ -1876,7 +2020,7 @@ function waitForVmReady(options: {
             const freshForThisRun = probe.lease?.runId === options.runId
               || (probe.lease?.startedAtEpoch !== undefined && probe.lease.startedAtEpoch >= options.minStartedAtEpoch);
             if (matchesAgent && matchesReq && freshForThisRun) {
-              yield* Deferred.succeed(found, { readyMeta: probe.lease, host: peer.ip });
+              yield* Deferred.succeed(found, { readyMeta: probe.lease, host: peer.ip, sshUser: probe.sshUser });
             }
             return;
           }
@@ -1906,8 +2050,14 @@ function waitForVmReady(options: {
         orElse: () => Effect.fail(new Fault({
           code: "WAIT_TIMEOUT",
           message: "Timed out waiting for the Cloud VM lease handshake (CURSOR_USE_VM_READY). The remote run was not cancelled.",
-          nextStep: "check-vm-list-or-retry-vm-up",
-          details: { agentId: options.agentId, runId: options.runId, ...(options.requestId ? { requestId: options.requestId } : {}) },
+          nextStep: "recheck-vm-list-or-rerun-vm-up",
+          details: {
+            agentId: options.agentId,
+            runId: options.runId,
+            ...(options.requestId ? { requestId: options.requestId } : {}),
+            timeoutSeconds: options.timeoutSeconds,
+            mayStillBecomeReady: true,
+          },
         })),
       }),
       Effect.ensuring(Fiber.interrupt(sseFiber)),
@@ -2086,16 +2236,19 @@ export function vmUp(options: VmUpLaunchOptions) {
       const preview = yield* operations.validate(() => previewVmUp(options, config));
       return { ...preview, vm: { ...preview.vm, ...nameAndLabels(validName, parsedLabels) } };
     }
-    const { ttlSeconds, sshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
+    const { ttlSeconds, sshUser, sshUsers, explicitSshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
       resolveVmDefaults(config, {
         ttlSeconds: options.ttlSeconds,
         sshUser: options.sshUser,
         tailscaleTag: options.tailscaleTag,
       }),
     );
-    const timeoutSeconds = options.timeoutSeconds ?? 300;
+    const timeoutSeconds = options.timeoutSeconds ?? DEFAULT_VM_UP_TIMEOUT_SECONDS;
     yield* operations.validate(() => {
-      assertInput(Number.isInteger(timeoutSeconds) && timeoutSeconds >= 10 && timeoutSeconds <= 900, "--timeout must be between 10 and 900 seconds.");
+      assertInput(
+        Number.isInteger(timeoutSeconds) && timeoutSeconds >= 10 && timeoutSeconds <= MAX_VM_UP_TIMEOUT_SECONDS,
+        `--timeout must be between 10 and ${MAX_VM_UP_TIMEOUT_SECONDS} seconds.`,
+      );
     });
 
     const hasLaunchTarget = [
@@ -2119,7 +2272,7 @@ export function vmUp(options: VmUpLaunchOptions) {
         yield* checkDuplicateVmName(
           validName,
           tailscaleTag,
-          sshUser,
+          explicitSshUser ? sshUser : undefined,
           replayVal?.agentId || undefined,
           replayVal?.vm?.host,
           options.requestId,
@@ -2174,16 +2327,22 @@ export function vmUp(options: VmUpLaunchOptions) {
       // If this request-id was replayed, verify both an active run AND a live SSH lease before hot-extending!
       if ("replayed" in launched && launched.replayed && receipt.vm?.host && isVerifiedTailscalePeerHost(prePeers, receipt.vm.host, tailscaleTag)) {
         const replayRun = yield* Effect.result(operations.getRun(agentId, runId));
-        const replayProbe = yield* probePeerOverSsh(receipt.vm.host, sshUser, connectTimeoutSeconds);
+        const replayProbe = yield* probePeerOverSshCandidates(
+          receipt.vm.host,
+          explicitSshUser ? [sshUser] : buildCandidateSshUsers(sshUsers, [receipt.vm.sshUser]),
+          connectTimeoutSeconds,
+          { allowAuthRejectionFallback: !explicitSshUser },
+        );
         const liveReplayLease = replayProbe.reachable
           && replayProbe.expiresAtEpoch !== undefined
           && replayProbe.expiresAtEpoch > replayProbe.nowEpoch
           && (replayProbe.lease?.agentId === agentId || replayProbe.lease?.requestId === receipt.requestId);
         if (replayRun._tag === "Success" && operations.activeRunStatuses.has(replayRun.success.status) && liveReplayLease) {
+          const replaySshUser = replayProbe.sshUser;
           upCtx.ids = mergeVmIdent(receipt.vm, mergeVmIdent(replayProbe.lease, upCtx.ids, true), true);
           const stampedReplay = yield* stampVmLeaseOverSsh({
             host: receipt.vm.host,
-            sshUser,
+            sshUser: replaySshUser,
             connectTimeoutSeconds,
             ttlSeconds,
             agentId,
@@ -2196,7 +2355,7 @@ export function vmUp(options: VmUpLaunchOptions) {
             const vmRecord: ReceiptVm = {
               host: receipt.vm.host,
               hostname: stampedReplay.remoteHostname,
-              sshUser,
+              sshUser: replaySshUser,
               transport: "ssh",
               syncDriver: stampedReplay.syncDriver,
               expiresAtEpoch: stampedReplay.expiresAtEpoch,
@@ -2215,7 +2374,7 @@ export function vmUp(options: VmUpLaunchOptions) {
               syncDriver: stampedReplay.syncDriver,
               host: receipt.vm.host,
               hostname: stampedReplay.remoteHostname,
-              sshUser,
+              sshUser: replaySshUser,
               ttlSeconds,
               expiresAtEpoch: stampedReplay.expiresAtEpoch,
               expiresAt: new Date(stampedReplay.expiresAtEpoch * 1000).toISOString(),
@@ -2231,12 +2390,17 @@ export function vmUp(options: VmUpLaunchOptions) {
         expectedNonce: leaseNonce,
         requestId: receipt.requestId,
         sshUser,
+        sshUsers,
+        explicitSshUser,
         tailscaleTag,
         connectTimeoutSeconds,
         timeoutSeconds,
         preExistingHosts,
         minStartedAtEpoch,
       });
+      const launchedSshUser = explicitSshUser
+        ? sshUser
+        : (ready.sshUser ?? (isSafeCandidateSshUser(ready.readyMeta?.user) ? ready.readyMeta!.user : sshUser));
 
       const latestPeers = yield* transport.tailscalePeers();
       const verifiedHost = ready.host && isVerifiedTailscalePeerHost(latestPeers, ready.host, tailscaleTag)
@@ -2245,7 +2409,7 @@ export function vmUp(options: VmUpLaunchOptions) {
       if (verifiedHost) {
         const stamped = yield* stampVmLeaseOverSsh({
           host: verifiedHost,
-          sshUser,
+          sshUser: launchedSshUser,
           connectTimeoutSeconds,
           ttlSeconds,
           agentId,
@@ -2259,7 +2423,7 @@ export function vmUp(options: VmUpLaunchOptions) {
           const vmRecord: ReceiptVm = {
             host: verifiedHost,
             hostname: stamped.remoteHostname,
-            sshUser,
+            sshUser: launchedSshUser,
             transport: "ssh",
             syncDriver: stamped.syncDriver,
             expiresAtEpoch: stamped.expiresAtEpoch,
@@ -2277,7 +2441,7 @@ export function vmUp(options: VmUpLaunchOptions) {
             syncDriver: stamped.syncDriver,
             host: verifiedHost,
             hostname: stamped.remoteHostname,
-            sshUser,
+            sshUser: launchedSshUser,
             ttlSeconds,
             expiresAtEpoch: stamped.expiresAtEpoch,
             expiresAt: new Date(stamped.expiresAtEpoch * 1000).toISOString(),
@@ -2289,7 +2453,7 @@ export function vmUp(options: VmUpLaunchOptions) {
       const fallbackExpires = ready.readyMeta?.expiresAtEpoch ?? (Math.floor(Date.now() / 1000) + ttlSeconds);
       yield* Effect.ignore(store.recordVmByAgent(agentId, {
         ...(ready.readyMeta?.hostname ? { hostname: ready.readyMeta.hostname } : {}),
-        sshUser,
+        sshUser: launchedSshUser,
         transport: "control-plane-only",
         syncDriver: "artifacts",
         expiresAtEpoch: fallbackExpires,
@@ -2305,7 +2469,7 @@ export function vmUp(options: VmUpLaunchOptions) {
         transport: "control-plane-only" as const,
         syncDriver: "artifacts" as const,
         ...(ready.readyMeta?.hostname ? { hostname: ready.readyMeta.hostname } : {}),
-        sshUser,
+        sshUser: launchedSshUser,
         ttlSeconds,
         expiresAtEpoch: fallbackExpires,
         expiresAt: new Date(fallbackExpires * 1000).toISOString(),
@@ -2319,15 +2483,18 @@ export function vmUp(options: VmUpLaunchOptions) {
       agentId: options.agentId,
       requestId: options.requestId,
       sshUser,
+      sshUsers,
+      explicitSshUser,
       tailscaleTag,
       connectTimeoutSeconds,
       offOk: true,
     });
+    const targetSshUser = explicitSshUser ? sshUser : (target.sshUser ?? sshUser);
     const effectiveName = validName ?? target.vmName;
     const effectiveLabels = mergeLabels(target.labels, parsedLabels);
     upCtx.ids = extractVmIdent({ vmName: effectiveName, labels: effectiveLabels, startedAtEpoch: target.startedAtEpoch });
     if (!options.skipDuplicateNameCheck) {
-      yield* checkDuplicateVmName(effectiveName, tailscaleTag, sshUser, target.agentId, target.host);
+      yield* checkDuplicateVmName(effectiveName, tailscaleTag, explicitSshUser ? sshUser : undefined, target.agentId, target.host);
     }
 
     // Fast path: VM is SSH-reachable AND currently leased -> 0-token hot extension!
@@ -2354,7 +2521,7 @@ export function vmUp(options: VmUpLaunchOptions) {
       const agentIdForStamp = target.agentId ?? "unknown";
       const stamped = yield* stampVmLeaseOverSsh({
         host: target.host,
-        sshUser,
+        sshUser: targetSshUser,
         connectTimeoutSeconds,
         ttlSeconds,
         agentId: agentIdForStamp,
@@ -2368,7 +2535,7 @@ export function vmUp(options: VmUpLaunchOptions) {
           yield* Effect.ignore(store.recordVmByAgent(target.agentId, {
             host: target.host,
             hostname: stamped.remoteHostname,
-            sshUser,
+            sshUser: targetSshUser,
             transport: "ssh",
             syncDriver: stamped.syncDriver,
             expiresAtEpoch: stamped.expiresAtEpoch,
@@ -2385,7 +2552,7 @@ export function vmUp(options: VmUpLaunchOptions) {
           syncDriver: stamped.syncDriver,
           host: target.host,
           hostname: stamped.remoteHostname,
-          sshUser,
+          sshUser: targetSshUser,
           ttlSeconds,
           expiresAtEpoch: stamped.expiresAtEpoch,
           expiresAt: new Date(stamped.expiresAtEpoch * 1000).toISOString(),
@@ -2400,10 +2567,10 @@ export function vmUp(options: VmUpLaunchOptions) {
     if (target.sshReachable && target.host && target.leased && shouldReleasePhantomLease) {
       yield* Effect.ignore(transport.sshExec({
         host: target.host,
-        user: sshUser,
+        user: targetSshUser,
         connectTimeoutSeconds,
         timeoutSeconds: Math.max(connectTimeoutSeconds + 8, 15),
-        remoteCommand: buildIdleReleaseRemoteCommand(target, sshUser),
+        remoteCommand: buildIdleReleaseRemoteCommand(target, targetSshUser),
       }));
     }
     if (!target.agentId) {
@@ -2475,13 +2642,18 @@ export function vmUp(options: VmUpLaunchOptions) {
       runId,
       expectedNonce: wakeNonce,
       requestId: target.requestId ?? followed.receipt.requestId,
-      sshUser,
+      sshUser: targetSshUser,
+      sshUsers: explicitSshUser ? [sshUser] : buildCandidateSshUsers(sshUsers, [targetSshUser]),
+      explicitSshUser,
       tailscaleTag,
       connectTimeoutSeconds,
       timeoutSeconds,
       preExistingHosts,
       minStartedAtEpoch,
     });
+    const wokenSshUser = explicitSshUser
+      ? sshUser
+      : (ready.sshUser ?? (isSafeCandidateSshUser(ready.readyMeta?.user) ? ready.readyMeta!.user : targetSshUser));
     const latestPeers = yield* transport.tailscalePeers();
     const verifiedWakeHost = ready.host && isVerifiedTailscalePeerHost(latestPeers, ready.host, tailscaleTag)
       ? ready.host
@@ -2489,7 +2661,7 @@ export function vmUp(options: VmUpLaunchOptions) {
     if (verifiedWakeHost) {
       const stamped = yield* stampVmLeaseOverSsh({
         host: verifiedWakeHost,
-        sshUser,
+        sshUser: wokenSshUser,
         connectTimeoutSeconds,
         ttlSeconds,
         agentId: target.agentId,
@@ -2503,7 +2675,7 @@ export function vmUp(options: VmUpLaunchOptions) {
         yield* Effect.ignore(store.recordVmByAgent(target.agentId, {
           host: verifiedWakeHost,
           hostname: stamped.remoteHostname,
-          sshUser,
+          sshUser: wokenSshUser,
           transport: "ssh",
           syncDriver: stamped.syncDriver,
           expiresAtEpoch: stamped.expiresAtEpoch,
@@ -2518,7 +2690,7 @@ export function vmUp(options: VmUpLaunchOptions) {
           syncDriver: stamped.syncDriver,
           host: verifiedWakeHost,
           hostname: stamped.remoteHostname,
-          sshUser,
+          sshUser: wokenSshUser,
           ttlSeconds,
           expiresAtEpoch: stamped.expiresAtEpoch,
           expiresAt: new Date(stamped.expiresAtEpoch * 1000).toISOString(),
@@ -2534,7 +2706,7 @@ export function vmUp(options: VmUpLaunchOptions) {
       requestId: target.requestId ?? followed.receipt.requestId,
       transport: "control-plane-only" as const,
       syncDriver: "artifacts" as const,
-      sshUser,
+      sshUser: wokenSshUser,
       ttlSeconds,
       expiresAtEpoch: fallbackExpires,
       expiresAt: new Date(fallbackExpires * 1000).toISOString(),
@@ -2563,6 +2735,8 @@ function ensureSshTargetReady(selector: {
   readonly agentId?: string | undefined;
   readonly requestId?: string | undefined;
   readonly sshUser: string;
+  readonly sshUsers?: ReadonlyArray<string> | undefined;
+  readonly explicitSshUser?: boolean | undefined;
   readonly tailscaleTag?: string | undefined;
   readonly connectTimeoutSeconds: number;
 }) {
@@ -2584,7 +2758,7 @@ function ensureSshTargetReady(selector: {
       }
       const woken = yield* vmUp({
         agentId: resolved.agentId,
-        sshUser: selector.sshUser,
+        ...(selector.explicitSshUser ? { sshUser: selector.sshUser } : {}),
         tailscaleTag: selector.tailscaleTag,
       });
       if ("transport" in woken && woken.transport === "ssh" && "host" in woken && typeof woken.host === "string") {
@@ -2593,6 +2767,7 @@ function ensureSshTargetReady(selector: {
             ...resolved,
             runId: woken.runId,
             host: woken.host,
+            sshUser: woken.sshUser,
             sshReachable: true,
             syncDriver: woken.syncDriver,
             leased: true,
@@ -2650,7 +2825,7 @@ function buildDetachedLaunchCommand(shellExpr: string, logTarget: string): strin
 export function vmExec(options: VmExecOptions) {
   return Effect.gen(function* () {
     const config = yield* loadUserConfig();
-    const { sshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
+    const { sshUser, sshUsers, explicitSshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
       resolveVmDefaults(config, { sshUser: options.sshUser, tailscaleTag: options.tailscaleTag }),
     );
     const timeoutSeconds = options.timeoutSeconds ?? 600;
@@ -2659,6 +2834,12 @@ export function vmExec(options: VmExecOptions) {
       const hasArgv = options.argv !== undefined && options.argv.length > 0;
       assertInput(hasCmd !== hasArgv, "Provide either `-- <cmd...>` positional arguments or `--command <shell-cmd>`, not both.");
       assertInput(Number.isInteger(timeoutSeconds) && timeoutSeconds >= 1 && timeoutSeconds <= 3600, "--timeout must be between 1 and 3600 seconds.");
+      if (options.detach) {
+        assertInput(
+          !options.stdin && options.stdinFile === undefined && !options.raw && !options.release,
+          "--detach cannot be combined with --stdin, --stdin-file, --raw, or --release.",
+        );
+      }
       if (options.cwd !== undefined) {
         assertInput(options.cwd.length > 0 && !/[\0\r\n]/.test(options.cwd), "Invalid --cwd path.");
       }
@@ -2685,6 +2866,8 @@ export function vmExec(options: VmExecOptions) {
       agentId: options.agentId,
       requestId: options.requestId,
       sshUser,
+      sshUsers,
+      explicitSshUser,
       tailscaleTag,
       connectTimeoutSeconds,
     });
@@ -2697,18 +2880,19 @@ export function vmExec(options: VmExecOptions) {
       }));
     }
     const host = target.host;
+    const targetSshUser = explicitSshUser ? sshUser : (target.sshUser ?? sshUser);
     const transport = yield* VmTransport;
     const startMs = yield* Clock.currentTimeMillis;
     const remoteCommand = detach
-      ? buildDetachedLaunchCommand(shellExpr, logTarget!)
-      : `bash -lc ${shellQuote(shellExpr)}`;
+      ? buildDetachedLaunchCommand(`${REMOTE_PATH_SH}; ${shellExpr}`, logTarget!)
+      : `bash -lc ${shellQuote(`${REMOTE_PATH_SH}; ${shellExpr}`)}`;
     const execResult = yield* withSlidingLeaseRenewal(
       host,
-      sshUser,
+      targetSshUser,
       connectTimeoutSeconds,
       transport.sshExec({
         host,
-        user: sshUser,
+        user: targetSshUser,
         remoteCommand,
         connectTimeoutSeconds,
         timeoutSeconds: detach ? Math.min(timeoutSeconds, 30) : timeoutSeconds,
@@ -2722,8 +2906,8 @@ export function vmExec(options: VmExecOptions) {
     if (options.release) {
       const rmRes = yield* Effect.result(transport.sshExec({
         host,
-        user: sshUser,
-        remoteCommand: buildIdleReleaseRemoteCommand(target, sshUser),
+        user: targetSshUser,
+        remoteCommand: buildIdleReleaseRemoteCommand(target, targetSshUser),
         connectTimeoutSeconds,
         timeoutSeconds: 10,
       }));
@@ -2746,7 +2930,7 @@ export function vmExec(options: VmExecOptions) {
       ...(target.runId ? { runId: target.runId } : {}),
       ...(target.requestId ? { requestId: target.requestId } : {}),
       host,
-      sshUser,
+      sshUser: targetSshUser,
       exitCode: execResult.exitCode,
       stdout: execResult.stdout,
       stderr: execResult.stderr,
@@ -2818,7 +3002,7 @@ export function normalizePushSyncOperands(
 export function vmSync(options: VmSyncOptions) {
   return Effect.gen(function* () {
     const config = yield* loadUserConfig();
-    const { sshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
+    const { sshUser, sshUsers, explicitSshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
       resolveVmDefaults(config, { sshUser: options.sshUser, tailscaleTag: options.tailscaleTag }),
     );
     const localPath = yield* operations.validate(() =>
@@ -2839,6 +3023,8 @@ export function vmSync(options: VmSyncOptions) {
       agentId: options.agentId,
       requestId: options.requestId,
       sshUser,
+      sshUsers,
+      explicitSshUser,
       tailscaleTag,
       connectTimeoutSeconds,
     });
@@ -2873,6 +3059,8 @@ export function vmSync(options: VmSyncOptions) {
           agentId: options.agentId,
           requestId: options.requestId,
           sshUser,
+          sshUsers,
+          explicitSshUser,
           tailscaleTag,
           connectTimeoutSeconds,
         });
@@ -2889,6 +3077,7 @@ export function vmSync(options: VmSyncOptions) {
     }
 
     const host = target.host;
+    const targetSshUser = explicitSshUser ? sshUser : (target.sshUser ?? sshUser);
     const driver = target.syncDriver === "rsync" ? "rsync" : "scp";
     const localIsDir = options.direction === "push"
       && Boolean(statSync(localPath, { throwIfNoEntry: false })?.isDirectory());
@@ -2897,14 +3086,14 @@ export function vmSync(options: VmSyncOptions) {
       : undefined;
     const effectiveLocal = pushNorm ? pushNorm.localOperand : localPath;
     const effectiveRemote = pushNorm ? pushNorm.remoteOperand : remotePath;
-    const remoteSpec = `${sshUser}@${host}:${effectiveRemote}`;
+    const remoteSpec = `${targetSshUser}@${host}:${effectiveRemote}`;
     const transferSrc = options.direction === "push" ? effectiveLocal : remoteSpec;
     const transferDst = options.direction === "push" ? remoteSpec : effectiveLocal;
 
     if (pushNorm?.remoteParentDir && localIsDir) {
       yield* Effect.ignore(transport.sshExec({
         host,
-        user: sshUser,
+        user: targetSshUser,
         remoteCommand: `mkdir -p -- ${shellQuote(pushNorm.remoteParentDir)}`,
         connectTimeoutSeconds,
         timeoutSeconds: Math.max(connectTimeoutSeconds + 8, 15),
@@ -2918,7 +3107,7 @@ export function vmSync(options: VmSyncOptions) {
       attempts++;
       const step = yield* Effect.result(withSlidingLeaseRenewal(
         host,
-        sshUser,
+        targetSshUser,
         connectTimeoutSeconds,
         driver === "rsync"
           ? transport.rsyncTransfer({
@@ -2926,6 +3115,7 @@ export function vmSync(options: VmSyncOptions) {
               destination: transferDst,
               connectTimeoutSeconds,
               deleteExtraneous: options.deleteExtraneous,
+              ...(attempts > 1 ? { disableMux: true } : {}),
             })
           : transport.scpTransfer({
               source: transferSrc,
@@ -2949,6 +3139,9 @@ export function vmSync(options: VmSyncOptions) {
 
     if (lastFault) return yield* Effect.fail(lastFault);
     if (!lastRes || lastRes.exitCode !== 0) {
+      const hint = lastRes?.exitCode === 11 || /No such file or directory/i.test(lastRes?.stderr ?? "")
+        ? "Ensure the remote parent directory exists first (e.g. via `vm exec -- mkdir -p <parent>`); for directory trees, a trailing slash on `<local-dir>/` syncs contents directly into `<remote-dir>`."
+        : undefined;
       return yield* Effect.fail(new Fault({
         code: "VM_SYNC_FAILED",
         message: `vm ${options.direction} via ${driver} failed with exit code ${lastRes?.exitCode ?? -1} after ${attempts} attempt(s).`,
@@ -2956,7 +3149,10 @@ export function vmSync(options: VmSyncOptions) {
           direction: options.direction,
           driver,
           host,
+          sshUser: targetSshUser,
           attempts,
+          ...(driver === "rsync" ? { partialRetained: true } : {}),
+          ...(hint ? { hint } : {}),
           exitCode: lastRes?.exitCode ?? -1,
           stdout: lastRes?.stdout ?? "",
           stderr: lastRes?.stderr ?? "",
@@ -2969,9 +3165,10 @@ export function vmSync(options: VmSyncOptions) {
       ...(target.agentId ? { agentId: target.agentId } : {}),
       ...(target.requestId ? { requestId: target.requestId } : {}),
       host,
-      sshUser,
+      sshUser: targetSshUser,
       source: options.source,
       destination: options.destination,
+      ...(attempts > 1 ? { attempts } : {}),
       durationMs: Math.max(0, (yield* Clock.currentTimeMillis) - startMs),
       ...(attempts > 1 ? { attempts } : {}),
       woken,
@@ -2992,7 +3189,7 @@ export type VmSshOptions = {
 export function vmSsh(options: VmSshOptions) {
   return Effect.gen(function* () {
     const config = yield* loadUserConfig();
-    const { sshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
+    const { sshUser, sshUsers, explicitSshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
       resolveVmDefaults(config, { sshUser: options.sshUser, tailscaleTag: options.tailscaleTag }),
     );
     const transport = yield* VmTransport;
@@ -3003,6 +3200,8 @@ export function vmSsh(options: VmSshOptions) {
           agentId: options.agentId,
           requestId: options.requestId,
           sshUser,
+          sshUsers,
+          explicitSshUser,
           tailscaleTag,
           connectTimeoutSeconds,
         })
@@ -3012,6 +3211,8 @@ export function vmSsh(options: VmSshOptions) {
             agentId: options.agentId,
             requestId: options.requestId,
             sshUser,
+            sshUsers,
+            explicitSshUser,
             tailscaleTag,
             connectTimeoutSeconds,
           }),
@@ -3023,15 +3224,16 @@ export function vmSsh(options: VmSshOptions) {
         details: { agentId: target.agentId, requestId: target.requestId, host: target.host },
       }));
     }
+    const targetSshUser = explicitSshUser ? sshUser : (target.sshUser ?? sshUser);
     const connectionInfo = {
       ...(target.agentId ? { agentId: target.agentId } : {}),
       ...(target.runId ? { runId: target.runId } : {}),
       ...(target.requestId ? { requestId: target.requestId } : {}),
       host: target.host,
       ...(target.remoteHostname ? { remoteHostname: target.remoteHostname } : {}),
-      sshUser,
-      target: `${sshUser}@${target.host}`,
-      sshCommand: `ssh -o StrictHostKeyChecking=accept-new ${sshUser}@${target.host}`,
+      sshUser: targetSshUser,
+      target: `${targetSshUser}@${target.host}`,
+      sshCommand: `ssh -o StrictHostKeyChecking=accept-new ${targetSshUser}@${target.host}`,
       leased: target.leased,
       remainingSeconds: target.remainingSeconds,
       ...(target.expiresAtEpoch !== undefined ? {
@@ -3044,9 +3246,9 @@ export function vmSsh(options: VmSshOptions) {
     }
     const exitCode = yield* withSlidingLeaseRenewal(
       target.host,
-      sshUser,
+      targetSshUser,
       connectTimeoutSeconds,
-      transport.sshInteractive({ host: target.host, user: sshUser, connectTimeoutSeconds }),
+      transport.sshInteractive({ host: target.host, user: targetSshUser, connectTimeoutSeconds }),
     );
     return { ...connectionInfo, interactiveSessionRan: true, exitCode };
   });
@@ -3068,7 +3270,7 @@ export type VmDownOptions = {
 export function vmDown(options: VmDownOptions) {
   return Effect.gen(function* () {
     const config = yield* loadUserConfig();
-    const { sshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
+    const { sshUser, sshUsers, explicitSshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
       resolveVmDefaults(config, { sshUser: options.sshUser, tailscaleTag: options.tailscaleTag }),
     );
     const waitTimeoutSeconds = options.waitTimeoutSeconds ?? 35;
@@ -3085,9 +3287,12 @@ export function vmDown(options: VmDownOptions) {
       agentId: options.agentId,
       requestId: options.requestId,
       sshUser,
+      sshUsers,
+      explicitSshUser,
       tailscaleTag,
       connectTimeoutSeconds,
     }));
+    const targetSshUser = explicitSshUser ? sshUser : (target.sshUser ?? sshUser);
     const hasApiKey = Boolean(process.env.CURSOR_API_KEY);
     if (artifactsRoot !== undefined && (!target.agentId || !hasApiKey)) {
       return yield* Effect.fail(new Fault({
@@ -3109,8 +3314,8 @@ export function vmDown(options: VmDownOptions) {
     if (target.host) {
       const rmRes = yield* Effect.result(transport.sshExec({
         host: target.host,
-        user: sshUser,
-        remoteCommand: buildIdleReleaseRemoteCommand(target, sshUser),
+        user: targetSshUser,
+        remoteCommand: buildIdleReleaseRemoteCommand(target, targetSshUser),
         connectTimeoutSeconds,
         timeoutSeconds: Math.max(connectTimeoutSeconds + 12, 20),
       }));
@@ -3312,7 +3517,7 @@ export function vmPin(options: VmPinOptions = {}) {
     const rolloverAfterSeconds = options.rolloverAfterSeconds ?? 84_600;
     const maxJitterSeconds = options.rolloverJitterSeconds ?? DEFAULT_ROLLOVER_JITTER_WINDOW_SECONDS;
 
-    const { sshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() => {
+    const { sshUser, sshUsers, explicitSshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() => {
       assertInput(
         Number.isInteger(maxHours) && maxHours >= 1 && maxHours <= 720,
         "--max-hours must be an integer between 1 and 720.",
@@ -3339,10 +3544,13 @@ export function vmPin(options: VmPinOptions = {}) {
       agentId: options.agentId,
       requestId: options.requestId,
       sshUser,
+      sshUsers,
+      explicitSshUser,
       tailscaleTag,
       connectTimeoutSeconds,
       offOk: true,
     }));
+    const targetSshUser = explicitSshUser ? sshUser : (target.sshUser ?? sshUser);
 
     if (!target.agentId) {
       return yield* Effect.fail(new Fault({
@@ -3379,7 +3587,7 @@ export function vmPin(options: VmPinOptions = {}) {
     ) {
       const stamped = yield* stampAndRecordVmLease({
         host: target.host,
-        sshUser,
+        sshUser: targetSshUser,
         connectTimeoutSeconds,
         ttlSeconds,
         agentId: target.agentId,
@@ -3405,7 +3613,7 @@ export function vmPin(options: VmPinOptions = {}) {
       ...(target.environmentName ? { environmentName: target.environmentName } : {}),
       ...(target.target ? { target: target.target } : {}),
       ...(target.sshReachable && target.host ? { host: target.host } : {}),
-      sshUser,
+      sshUser: targetSshUser,
       ...(tailscaleTag ? { tailscaleTag } : {}),
       ttlSeconds,
       maxHours,
@@ -3646,12 +3854,9 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
     const discoveryTag = options.tailscaleTag
       ?? defaultTailscaleTag
       ?? livePins.find((p) => p.tailscaleTag !== undefined)?.tailscaleTag;
-    const discoverySshUser = options.sshUser
-      ?? livePins.find((p) => p.sshUser !== undefined)?.sshUser
-      ?? defaultSshUser;
     const discovered = yield* listVms({
       tailscaleTag: discoveryTag,
-      sshUser: discoverySshUser,
+      ...(options.sshUser !== undefined ? { sshUser: options.sshUser } : {}),
       connectTimeoutSeconds,
       concurrency: Math.max(6, Math.min(20, concurrency * 2)),
     });
@@ -3673,7 +3878,7 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
       const cachedReceipt = receiptsByAgent.get(pin.agentId);
       const vmName = pin.vmName ?? vm?.vmName ?? cachedReceipt?.vm?.vmName;
       const labels = mergeLabels(pin.labels, vm?.labels ?? cachedReceipt?.vm?.labels);
-      const sshUser = options.sshUser ?? pin.sshUser ?? defaultSshUser;
+      const sshUser = options.sshUser ?? vm?.sshUser ?? pin.sshUser ?? cachedReceipt?.vm?.sshUser ?? defaultSshUser;
       const tailscaleTag = options.tailscaleTag ?? pin.tailscaleTag ?? defaultTailscaleTag;
       const baseRolloverAfter = options.rolloverAfterSeconds ?? pin.rolloverAfterSeconds ?? 84_600;
       const jitterOffset = baseRolloverAfter >= 7_200
@@ -3723,7 +3928,7 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
             startedAtEpoch: liveVm.startedAtEpoch,
           });
           if (!stamped.reachable) return undefined;
-          yield* savePinProgress("extended", { host: liveVm.host });
+          yield* savePinProgress("extended", { host: liveVm.host, sshUser });
           return {
             agentId: pin.agentId,
             ...(vmName ? { vmName } : {}),
@@ -3960,7 +4165,7 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
           ...(labels ? { labels: Object.entries(labels).map(([k, v]) => `${k}=${v}`) } : {}),
           ttlSeconds: pin.ttlSeconds,
           tailscaleTag,
-          sshUser,
+          ...(options.sshUser !== undefined ? { sshUser: options.sshUser } : {}),
           skipDuplicateNameCheck: true,
           ...(relockReason ? { forceRelock: true, relockReason } : {}),
         });

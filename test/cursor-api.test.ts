@@ -141,3 +141,48 @@ test("agent_busy writes are rejected without retry and expose the provider code"
   expect(result.failure).toMatchObject({ code: "CONFLICT", status: 409, uncertain: false, providerCode: "agent_busy" });
   expect(count).toBe(1);
 });
+
+test("429 on GET and idempotent bodyless lifecycle POSTs backs off up to 30s while paid POSTs never retry", async () => {
+  let getCalls = 0;
+  const getApi = makeCursorApi({
+    apiKey: "unit-test-key",
+    fetch: async () => ++getCalls < 3
+      ? Response.json({ message: "rate limit" }, { status: 429, headers: { "retry-after": "8" } })
+      : Response.json({ userId: 7 }),
+  });
+  const getRes = await Effect.runPromise(Effect.gen(function* () {
+    const fiber = yield* Effect.forkChild(getApi.request("GET", "/v1/me"));
+    yield* TestClock.adjust("8 seconds");
+    yield* TestClock.adjust("8 seconds");
+    return yield* Fiber.join(fiber);
+  }).pipe(Effect.provide(TestClock.layer())));
+  expect(getRes).toEqual({ userId: 7 });
+  expect(getCalls).toBe(3);
+
+  let archiveCalls = 0;
+  const archiveApi = makeCursorApi({
+    apiKey: "unit-test-key",
+    fetch: async () => ++archiveCalls < 2
+      ? Response.json({ message: "rate limit" }, { status: 429 })
+      : Response.json({ id: "bc-example" }),
+  });
+  const archiveRes = await Effect.runPromise(Effect.gen(function* () {
+    const fiber = yield* Effect.forkChild(archiveApi.request("POST", "/v1/agents/bc-example/archive"));
+    yield* TestClock.adjust("2 seconds");
+    return yield* Fiber.join(fiber);
+  }).pipe(Effect.provide(TestClock.layer())));
+  expect(archiveRes).toEqual({ id: "bc-example" });
+  expect(archiveCalls).toBe(2);
+
+  let runPostCalls = 0;
+  const runPostApi = makeCursorApi({
+    apiKey: "unit-test-key",
+    fetch: async () => {
+      runPostCalls++;
+      return Response.json({ message: "rate limit" }, { status: 429, headers: { "retry-after": "1" } });
+    },
+  });
+  const runPostRes = await Effect.runPromise(Effect.result(runPostApi.request("POST", "/v1/agents/bc-example/runs", { prompt: { text: "hi" } })));
+  expect(runPostRes._tag).toBe("Failure");
+  expect(runPostCalls).toBe(1);
+});

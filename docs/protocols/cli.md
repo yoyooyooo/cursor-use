@@ -1,6 +1,6 @@
 # CLI 契约
 
-适用于 cursor-use `0.6.x`。实现与参数由 [src/cli.ts](../../src/cli.ts) 和 `--help` 提供，业务行为由[产品范围](../product/scope.md)与[领域模型](../ssot/domain-model.md)约束。此处只描述已经实现的命令；早期真实验收见[0.2 证据](../evidence/2026-09-19-cloud-v02.md)。
+适用于 cursor-use `0.7.x`。实现与参数由 [src/cli.ts](../../src/cli.ts) 和 `--help` 提供，业务行为由[产品范围](../product/scope.md)与[领域模型](../ssot/domain-model.md)约束。此处只描述已经实现的命令；早期真实验收见[0.2 证据](../evidence/2026-09-19-cloud-v02.md)。
 
 ## 调用与输出
 
@@ -19,10 +19,10 @@
 | doctor | 无 | 只读核验 API Key 身份、运行时与能力 |
 | models / repos | 无 | 读取账号模型或可访问 GitHub 仓库 |
 | run | 目标、prompt、--request-id，可选 --pull-artifacts、--archive-on-finish | 一体式幂等发车/续等、非空结果门禁、拉取全部产物并可选完活软归档 |
-| vm up | 目标或 --name/--agent-id/--request-id，可选 --label、--ttl、--verify-agent、--ssh-user、--tailscale-tag | 创建、唤醒或零 Token 热顺延租约锁定的云端 VM（自动识别并修复 `IDLE` 幻影租约），原子写入 `~/.cursor-use-vm.json` 持久化身份 |
-| vm list | 可选 --name、--label、--concurrency、--tailscale-tag、--ssh-user、--all | 基于 Tailscale Tag 与有界并发 SSH 探测零密钥跨机器发现在线云端 VM、逻辑名、标签与四档冻结置信度 |
-| vm exec | 可选 --name/--agent-id/--request-id、--cwd、--stdin/--stdin-file、--release，`-- <cmd...>` 或 `--command` | 走 Tailscale SSH 零 Token 远程执行命令（支持最大 16 MiB 标准输入流透传免落盘），附带 120s 滑动租约续期协程 |
-| vm push / vm pull | `<src> <dst>`，可选 --name/--agent-id/--request-id、--delete | `vm push` 走 rsync/scp（需 SSH）；`vm pull` 走 rsync/scp，无 SSH 时支持拉取 `/opt/cursor/artifacts/*` S3 产物 |
+| vm up | 目标或 --name/--agent-id/--request-id，可选 --label、--ttl、--timeout（默认 360s，最高 900s）、--verify-agent、--ssh-user、--tailscale-tag | 创建、唤醒或零 Token 热顺延租约锁定的 Linux/macOS 云端 VM（自动探测 `ubuntu`/`lume` 用户并修复 `IDLE` 幻影租约），原子写入 `~/.cursor-use-vm.json` 持久化身份 |
+| vm list | 可选 --name、--label、--concurrency、--tailscale-tag、--ssh-user、--all | 基于 Tailscale Tag 与有界并发多候选用户 SSH 探测零密钥跨机器发现在线云端 VM、逻辑名、标签与四档冻结置信度 |
+| vm exec | 可选 --name/--agent-id/--request-id、--cwd、--detach、--stdin/--stdin-file、--release，`-- <cmd...>` 或 `--command` | 走 Tailscale SSH 零 Token 远程执行命令（支持 `--detach` 后台守护脱钩返回 `remotePid` 及最大 16 MiB 标准输入流透传免落盘），附带 120s 滑动租约续期协程 |
+| vm push / vm pull | `<src> <dst>`，可选 --name/--agent-id/--request-id、--delete | `vm push` 走 `rsync --partial`（瞬态错误最多 3 次自动重试）/scp（需 SSH）；`vm pull` 走 rsync/scp，无 SSH 时支持拉取 `/opt/cursor/artifacts/*` S3 产物 |
 | vm ssh | 可选 --name/--agent-id/--request-id、--print | 交互式接入 Tailscale SSH（带滑动续租）或输出连接元数据 JSON |
 | vm down | 可选 --name/--agent-id/--request-id、--pull-artifacts、--archive | 删除租约锁令 Run 自然结束、回写算力遥测、可选拉取 S3 产物并归档（自动解除 pin） |
 | vm pin / vm unpin | 可选 --name/--agent-id/--request-id，pin 支持 --ttl、--max-hours、--rollover-after、--rollover-jitter；unpin 支持 --all | 在本地 SQLite `vm_pins` 表登记或解除跨天托管保活策略（自动计算确定性错峰换班偏移防惊群） |
@@ -141,7 +141,7 @@ SQLite 保存 request ID、账号、操作类型、请求摘要哈希、Agent/Ru
 
 去重范围是同一状态库。不同机器或不同 CURSOR_USE_STATE_DIR 不共享提交权，不得通过换目录或换机器重试未知结果。CLI 没有宣称提供方的重复 POST 本身具有幂等性。
 
-JSON GET 的 5xx 最多自动重试两次；对于 HTTP 429 突发限流，JSON GET 与幂等生命周期接口（`archive`、`unarchive`、`runs/.../cancel`）在未附带 Retry-After 或 Retry-After 不超过 15 秒时最多做 4 次有界指数退避重试，更长限流直接返回等待提示。计费创建/续派 POST 不在传输层盲目重试；HTTP 408、5xx 和 agent_id_conflict 也不能当作确定未创建。创建前生成 client agentId，恢复时查询该 ID。
+JSON GET 的 5xx 最多自动重试两次；GET 及无请求体幂等生命周期 POST（`/archive`、`/unarchive`、`/cancel`）遭遇 429 时在 `Retry-After <= 30s` 范围内执行最多 4 次有界指数退避重试。其他限流直接返回等待提示。付费创建/续派 POST 绝不自动重试；HTTP 408、5xx 和 agent_id_conflict 也不能当作确定未创建。创建前生成 client agentId，恢复时查询该 ID。
 
 receipt.runAttribution 持续保留 Run 来源：confirmed 是创建/续派响应确认，latest-observed 只是回查时看到的最新 Run，operator-selected 是人工指定。旧回执缺失该字段时不补造证明。晚到的超时或较弱观察不能覆盖已提交回执；较晚的确切响应可以纠正此前的观察归属。
 
@@ -180,7 +180,7 @@ runs stream 默认最长 600 秒、最多 3600 秒，断线最多重连 3 次，
 
 ## 下载与结果验收
 
-artifacts download 必须显式给 --output，父目录必须已存在。默认上限 64 MiB，可用 --max-bytes 调整至最多 2 GiB（2147483648 字节，流式落盘不占内存）；timeout 默认 120 秒、最多 3600 秒。--sha256 可指定预期摘要。
+artifacts download 必须显式给 --output，父目录必须已存在。默认上限 64 MiB，可用 --max-bytes 调整至最多 2 GiB（`2147483648` 字节，流式落盘不占内存）；timeout 默认 120 秒、最多 3600 秒。--sha256 可指定预期摘要。
 
 下载只接受文档或实测确认的 cloud-agent-artifacts / agent-stores S3 HTTPS 主机及对应 S3 path-style URL，不发送 API Authorization、Cookie 或 referrer，不跟随重定向。成功返回本地绝对路径、字节数和 SHA-256，不输出临时签名 URL。
 

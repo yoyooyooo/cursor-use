@@ -6,6 +6,13 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-19
+
+- Add Linux (`ubuntu`) + macOS (`lume`) dual-platform Cloud VM support across `cursor-use vm`:
+  - Support `vm.sshUsers` in `~/.cursor-use/config.json` (default candidate fallback `["ubuntu", "lume"]`), adopt the live `user` reported by `CURSOR_USE_VM_READY` and SSH discovery probes when `--ssh-user` is not explicitly forced, and persist `sshUser` across SQLite receipts and `vm_pins` so mixed Linux/macOS VM fleets work seamlessly without manual `--ssh-user` flags.
+  - Make remote lease initialization, sliding renewal, and `vm exec` platform-agnostic across Linux and macOS (`PATH` auto-includes `/opt/homebrew/bin` and `/usr/local/bin`, non-fatal `/opt/cursor/artifacts` setup, dual `/run/cursor-tailscale` + `/tmp/cursor-tailscale` socket probing, `$HOME/agent/repos/*` checkout discovery, and Darwin `profiles/macos/start.sh` self-healing on post-sleep wake without GNU `timeout` assumptions).
+- Tear down stale OpenSSH `ControlPersist` mux sockets (`disableMux: true`) on `vm push` / `vm pull` transient `rsync` retries, raise `vm up --timeout` default to `360s` with `mayStillBecomeReady` diagnostics on `WAIT_TIMEOUT`, and widen `Retry-After` auto-backoff on `GET` & bodyless lifecycle `POST`s up to `30s`.
+
 ## 0.6.6 - 2026-12-19
 
 - Prefer lowest-cost `modelRoles` tiers (`@cheap` -> `@tiny` -> `@flash`) for pure-compute `vm up` / `vm cluster up` lease holders, and widen `modelRoles` quota fallback triggers across `usage_limit_exceeded`, `quota_exceeded`, `resource_exhausted`, and HTTP `402`.
