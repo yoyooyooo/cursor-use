@@ -736,13 +736,19 @@ export function buildSingleTurnEntrypointScript(input: EntrypointBuildInput): st
 
 export function buildSingleTurnJobPrompt(entrypointScript: string): string {
   const cleanBody = entrypointScript.replace(/^#!\/usr\/bin\/env bash\r?\n/, "").trim();
+  let outerEof = `__CU_ENTRY_${createHash("sha256").update(cleanBody).digest("hex").slice(0, 12)}__`;
+  while (cleanBody.includes(outerEof)) {
+    outerEof = `${outerEof}_X`;
+  }
   return [
     "You are a deterministic single-turn batch runner. STRICT RULES:",
     "1. Execute the SINGLE foreground bash script below ONCE via `run_terminal_cmd` (`is_background: false`, `timeout: 84600000`). NEVER set `is_background: true`.",
     "2. Do NOT inspect repositories, read logs, debug exit codes, modify scripts, retry commands, or write prose summaries.",
     "3. Regardless of command output, reply with the exact single word `DONE` immediately after the command exits.",
     "```bash",
+    `/bin/bash <<'${outerEof}'`,
     cleanBody,
+    outerEof,
     "```",
   ].join("\n");
 }
