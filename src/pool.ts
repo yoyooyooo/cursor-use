@@ -14,6 +14,8 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Clock, Context, Effect, Layer, Schedule, Schema } from "effect";
 import { tryLoadUserConfigSync } from "./config.ts";
+import type { ArtifactDownloader } from "./artifact-download.ts";
+import type { CursorApi } from "./cursor-api.ts";
 import { resolveEnvironmentCapabilities } from "./environments.ts";
 import { assertInput, Fault, redact } from "./errors.ts";
 import * as operations from "./operations.ts";
@@ -29,6 +31,19 @@ import {
   vmUp,
   type DiscoveredVm,
 } from "./vm.ts";
+import {
+  buildPoolDelegationInjectScript,
+  callDelegatedPoolRpc,
+  handlePoolRpcRequest,
+  isDelegationProxyEnvActive,
+  makePoolDelegationStore,
+  servePoolStdio,
+  validateDelegatePoolOptions,
+  type DelegationPublicInfo,
+  type PoolDelegationRpcTransport,
+  type PoolRpcResponse,
+  type PoolServeDeps,
+} from "./pool-delegation.ts";
 
 export const POOL_PLATFORMS = ["linux", "macos"] as const;
 export type PoolPlatform = (typeof POOL_PLATFORMS)[number];
@@ -318,6 +333,7 @@ export type ClaimedWarmSlotItem = {
 };
 
 export class PoolStore extends Context.Service<PoolStore, {
+  readonly stateDir?: string | undefined;
   readonly upsertSlot: (slot: PoolSlotRecord) => Effect.Effect<PoolSlotRecord, Fault>;
   readonly discoverSlot: (input: {
     readonly slot: PoolSlotRecord;
@@ -637,6 +653,7 @@ export function makePoolStore(directory: string): typeof PoolStore.Service {
   };
 
   return {
+    stateDir: directory,
     upsertSlot: (slot) => using((db) => db.transaction(() => writeSlotRow(db, slot)).immediate()),
 
     discoverSlot: ({ slot, externallyLeased }) => using((db) => db.transaction(() => {
@@ -1396,14 +1413,91 @@ export type PoolAcquireOptions = {
   readonly descriptorOut?: string | undefined;
   readonly dryRun?: boolean | undefined;
   readonly selfEnv?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly delegatePool?: number | undefined;
+  readonly delegateEnvs?: string | ReadonlyArray<string> | undefined;
+  readonly delegateEndpoint?: string | undefined;
+  readonly __bypassDelegationProxy?: boolean | undefined;
+  readonly __rpcTransport?: PoolDelegationRpcTransport | undefined;
+  readonly __detectEndpoint?: (() => string | undefined) | undefined;
 };
 
-export function poolAcquire(options: PoolAcquireOptions) {
+export type PoolAcquireResult = {
+  readonly schema: "v1";
+  readonly dryRun: boolean;
+  readonly envName: string;
+  readonly ownerId?: string | undefined;
+  readonly priority?: PoolPriority | undefined;
+  readonly acquiredCount?: number | undefined;
+  readonly warmedCount?: number | undefined;
+  readonly coldLaunchedCount?: number | undefined;
+  readonly preemptedLeaseIds?: ReadonlyArray<string> | undefined;
+  readonly descriptorOutPath?: string | undefined;
+  readonly requestedMin?: number | undefined;
+  readonly requestedMax?: number | undefined;
+  readonly selfIncluded?: boolean | undefined;
+  readonly slots: ReadonlyArray<PoolSlotDescriptor>;
+  readonly descriptor?: PoolSlotDescriptor | undefined;
+  readonly delegation?: DelegationPublicInfo | undefined;
+  readonly events: ReadonlyArray<PoolLifecycleEvent>;
+};
+
+type PoolRuntimeEnv = CursorApi | ReceiptStore | VmTransport | ArtifactDownloader;
+
+export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcquireResult, Fault, PoolStore | PoolRuntimeEnv> {
   return Effect.gen(function* () {
+    const proxyEnv = options.selfEnv ?? process.env;
+    if (!options.__bypassDelegationProxy && !options.dryRun && isDelegationProxyEnvActive(proxyEnv)) {
+      const token = proxyEnv.CURSOR_USE_POOL_TOKEN!.trim();
+      const endpoint = proxyEnv.CURSOR_USE_POOL_ENDPOINT!.trim();
+      const localStateDir = endpoint.startsWith("local://") ? endpoint.slice("local://".length) : undefined;
+      const remoteData = yield* callDelegatedPoolRpc<PoolRuntimeEnv>({
+        endpoint,
+        token,
+        method: "acquire",
+        params: {
+          env: options.env,
+          ...(options.min !== undefined ? { min: options.min } : {}),
+          ...(options.max !== undefined ? { max: options.max } : {}),
+          ...(options.keepWarm !== undefined ? { keepWarm: options.keepWarm } : {}),
+          ...(options.ttlSeconds !== undefined ? { ttlSeconds: options.ttlSeconds } : {}),
+          ...(options.tier !== undefined ? { tier: options.tier } : {}),
+          ...(options.priority !== undefined ? { priority: options.priority } : {}),
+          ...(options.keepSimulator !== undefined ? { keepSimulator: options.keepSimulator } : {}),
+          ...(options.requestId !== undefined ? { requestId: options.requestId } : {}),
+          ...(options.exportDescriptor !== undefined ? { exportDescriptor: options.exportDescriptor } : {}),
+        },
+        rpcTransport: options.__rpcTransport,
+        localHandler: localStateDir
+          ? (rawJson) => handlePoolRpcRequest(rawJson, buildPoolServeDeps(localStateDir))
+          : undefined,
+      });
+      const result = remoteData as PoolAcquireResult;
+      if (options.descriptorOut && Array.isArray(result.slots)) {
+        const verified = result.slots.map((d) => assertZeroKeyDescriptor(d));
+        const outPath = yield* operations.validate(() => writeDescriptorFileAtomic(
+          options.descriptorOut!,
+          verified.length === 1 ? verified[0] : { schema: "cursor-use.pool.descriptors.v1", slots: verified },
+        ));
+        return { ...result, slots: verified, descriptorOutPath: outPath };
+      }
+      return result;
+    }
+
     const poolStore = yield* PoolStore;
     const quotaOpt = yield* Effect.serviceOption(QuotaStore);
     const nowMs = yield* Clock.currentTimeMillis;
     const nowIso = new Date(nowMs).toISOString();
+
+    const delegationSpec = options.delegatePool !== undefined
+      ? yield* operations.validate(() => validateDelegatePoolOptions({
+          delegatePool: options.delegatePool!,
+          delegateEnvs: options.delegateEnvs,
+          delegateEndpoint: options.delegateEndpoint,
+          defaultEnv: options.env,
+          env: proxyEnv,
+          ...(options.__detectEndpoint ? { detectEndpoint: options.__detectEndpoint } : {}),
+        }))
+      : undefined;
 
     const validated = yield* operations.validate(() => {
       assertInput(options.env.trim().length > 0, "--env is required for `pool acquire`.");
@@ -1748,6 +1842,45 @@ export function poolAcquire(options: PoolAcquireOptions) {
     }
     const { verifiedDescriptors, descriptorOutPath } = allocated.success;
 
+    let delegationInfo: DelegationPublicInfo | undefined;
+    if (delegationSpec && verifiedDescriptors.length > 0) {
+      const parentDesc = verifiedDescriptors.find((d) => !d.selfCompute) ?? verifiedDescriptors[0]!;
+      const activeLeases = yield* poolStore.listActiveLeases(validated.ownerId);
+      const parentLease = activeLeases.find((l) => l.agentId === parentDesc.agentId && l.slotId === parentDesc.slotId);
+      const dlgStore = makePoolDelegationStore(poolStore.stateDir ?? defaultStateDir());
+      const minted = yield* dlgStore.mint({
+        endpoint: delegationSpec.endpoint,
+        maxVms: delegationSpec.maxVms,
+        allowedEnvs: delegationSpec.allowedEnvs,
+        parentAgentId: parentDesc.agentId,
+        parentLeaseId: parentLease?.leaseId,
+        slidingTtlSeconds: delegationSpec.slidingTtlSeconds,
+        parentTtlSeconds: validated.ttlSeconds,
+      });
+      if (parentDesc.host && !parentDesc.selfCompute) {
+        const transport = yield* VmTransport;
+        const injectRes = yield* Effect.result(transport.sshExec({
+          host: parentDesc.host,
+          user: parentDesc.sshUser,
+          remoteCommand: buildPoolDelegationInjectScript({
+            rawToken: minted.rawToken,
+            endpoint: delegationSpec.endpoint,
+            ephemeralRoot: parentDesc.ephemeralRoot,
+          }),
+          connectTimeoutSeconds: 5,
+          timeoutSeconds: 20,
+        }));
+        if (injectRes._tag === "Failure" || injectRes.success.exitCode !== 0) {
+          yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
+          return yield* Effect.fail(new Fault({
+            code: "POOL_DELEGATION_INJECT_FAILED",
+            message: `Failed to inject delegated pool credentials into parent VM "${parentDesc.agentId}".`,
+          }));
+        }
+      }
+      delegationInfo = minted.info;
+    }
+
     return {
       schema: "v1" as const,
       dryRun: false as const,
@@ -1761,6 +1894,7 @@ export function poolAcquire(options: PoolAcquireOptions) {
       ...(descriptorOutPath ? { descriptorOutPath } : {}),
       slots: verifiedDescriptors,
       ...(options.exportDescriptor && verifiedDescriptors.length === 1 ? { descriptor: verifiedDescriptors[0] } : {}),
+      ...(delegationInfo ? { delegation: delegationInfo } : {}),
       events,
     };
   });
@@ -1802,6 +1936,23 @@ export function buildFencedWarmReleaseScript(leaseId: string, expEpoch: number):
   ].join("\n");
 }
 
+export type PoolReleaseResult = {
+  readonly schema: "v1";
+  readonly releasedCount: number;
+  readonly selfProtected: boolean;
+  readonly archivedCount: number;
+  readonly keepWarmSeconds?: number | undefined;
+  readonly revokedDelegationIds?: ReadonlyArray<string> | undefined;
+  readonly cascadeReleasedChildCount?: number | undefined;
+  readonly items: ReadonlyArray<{
+    readonly slotId: string;
+    readonly agentId?: string | undefined;
+    readonly action: string;
+    readonly archived: boolean;
+    readonly keepWarmSeconds?: number | undefined;
+  }>;
+};
+
 export function poolRelease(options: {
   readonly slotId?: string | undefined;
   readonly agentId?: string | undefined;
@@ -1813,8 +1964,34 @@ export function poolRelease(options: {
   readonly allowDirty?: boolean | undefined;
   readonly selfEnv?: Readonly<Record<string, string | undefined>> | undefined;
   readonly selfOptions?: { readonly cursorOptExists?: boolean; readonly persistJsonPath?: string } | undefined;
-}) {
+  readonly __bypassDelegationProxy?: boolean | undefined;
+  readonly __rpcTransport?: PoolDelegationRpcTransport | undefined;
+}): Effect.Effect<PoolReleaseResult, Fault, PoolStore | PoolRuntimeEnv> {
   return Effect.gen(function* () {
+    const proxyEnv = options.selfEnv ?? process.env;
+    if (!options.__bypassDelegationProxy && isDelegationProxyEnvActive(proxyEnv)) {
+      const token = proxyEnv.CURSOR_USE_POOL_TOKEN!.trim();
+      const endpoint = proxyEnv.CURSOR_USE_POOL_ENDPOINT!.trim();
+      const localStateDir = endpoint.startsWith("local://") ? endpoint.slice("local://".length) : undefined;
+      const remoteData = yield* callDelegatedPoolRpc<PoolRuntimeEnv>({
+        endpoint,
+        token,
+        method: "release",
+        params: {
+          ...(options.slotId ? { slotId: options.slotId } : {}),
+          ...(options.agentId ? { agentId: options.agentId } : {}),
+          ...(options.ownerId ? { ownerId: options.ownerId } : {}),
+          ...(options.keepWarm !== undefined ? { keepWarm: options.keepWarm } : {}),
+          ...(options.archive !== undefined ? { archive: options.archive } : {}),
+        },
+        rpcTransport: options.__rpcTransport,
+        localHandler: localStateDir
+          ? (rawJson) => handlePoolRpcRequest(rawJson, buildPoolServeDeps(localStateDir))
+          : undefined,
+      });
+      return remoteData as PoolReleaseResult;
+    }
+
     const poolStore = yield* PoolStore;
     const transport = yield* VmTransport;
     const explicitKeepWarmSeconds = yield* operations.validate(() => {
@@ -1965,12 +2142,33 @@ export function poolRelease(options: {
       }));
     }
 
+    const revokedDelegationIds: string[] = [];
+    let cascadeReleasedChildCount = 0;
+    const parentPairs: Array<{ parentAgentId?: string | undefined; parentLeaseId?: string | undefined }> = selectedRows.map(({ lease, slot }) => ({
+      parentAgentId: slot.agentId,
+      parentLeaseId: lease.leaseId,
+    }));
+    if (options.agentId && !parentPairs.some((p) => p.parentAgentId === options.agentId)) {
+      parentPairs.push({ parentAgentId: options.agentId });
+    }
+    for (const pair of parentPairs) {
+      const cascaded = yield* cascadeRevokeDelegationsForParent({
+        parentAgentId: pair.parentAgentId,
+        parentLeaseId: pair.parentLeaseId,
+        stateDir: poolStore.stateDir ?? defaultStateDir(),
+      });
+      revokedDelegationIds.push(...cascaded.revokedDelegationIds);
+      cascadeReleasedChildCount += cascaded.releasedChildCount;
+    }
+
     return {
       schema: "v1" as const,
       releasedCount: items.length,
       selfProtected: Boolean(selfInfo.inCloudSandbox && options.archive),
       archivedCount,
       keepWarmSeconds: explicitKeepWarmSeconds ?? (items[0]?.keepWarmSeconds ?? DEFAULT_POOL_KEEP_WARM_SECONDS),
+      ...(revokedDelegationIds.length > 0 ? { revokedDelegationIds } : {}),
+      ...(cascadeReleasedChildCount > 0 ? { cascadeReleasedChildCount } : {}),
       items,
     };
   });
@@ -1981,8 +2179,31 @@ export function poolStatus(options: {
   readonly state?: string | undefined;
   readonly ownerId?: string | undefined;
   readonly syncLive?: boolean | undefined;
-} = {}) {
+  readonly selfEnv?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly __bypassDelegationProxy?: boolean | undefined;
+  readonly __rpcTransport?: PoolDelegationRpcTransport | undefined;
+} = {}): Effect.Effect<any, Fault, PoolStore | PoolRuntimeEnv> {
   return Effect.gen(function* () {
+    const proxyEnv = options.selfEnv ?? process.env;
+    if (!options.__bypassDelegationProxy && isDelegationProxyEnvActive(proxyEnv)) {
+      const token = proxyEnv.CURSOR_USE_POOL_TOKEN!.trim();
+      const endpoint = proxyEnv.CURSOR_USE_POOL_ENDPOINT!.trim();
+      const localStateDir = endpoint.startsWith("local://") ? endpoint.slice("local://".length) : undefined;
+      return yield* callDelegatedPoolRpc<PoolRuntimeEnv>({
+        endpoint,
+        token,
+        method: "status",
+        params: {
+          ...(options.env ? { env: options.env } : {}),
+          ...(options.state ? { state: options.state } : {}),
+        },
+        rpcTransport: options.__rpcTransport,
+        localHandler: localStateDir
+          ? (rawJson) => handlePoolRpcRequest(rawJson, buildPoolServeDeps(localStateDir))
+          : undefined,
+      });
+    }
+
     const poolStore = yield* PoolStore;
     const stateFilter = yield* operations.validate(() => {
       if (options.state === undefined) return undefined;
@@ -2033,4 +2254,128 @@ export function poolStatus(options: {
       events,
     };
   });
+}
+
+export function cascadeRevokeDelegationsForParent(input: {
+  readonly parentAgentId?: string | undefined;
+  readonly parentLeaseId?: string | undefined;
+  readonly stateDir?: string | undefined;
+  readonly keepWarm?: string | number | undefined;
+  readonly nowMs?: number | undefined;
+}): Effect.Effect<{
+  readonly revokedDelegationIds: ReadonlyArray<string>;
+  readonly releasedChildCount: number;
+}, never, PoolRuntimeEnv> {
+  return Effect.gen(function* () {
+    if (!input.parentAgentId && !input.parentLeaseId) {
+      return { revokedDelegationIds: [], releasedChildCount: 0 };
+    }
+    const poolStoreOpt = yield* Effect.serviceOption(PoolStore);
+    const effectiveStateDir = input.stateDir
+      ?? (poolStoreOpt._tag === "Some" ? poolStoreOpt.value.stateDir : undefined)
+      ?? defaultStateDir();
+    const dlgStore = makePoolDelegationStore(effectiveStateDir);
+    const revokedRes = yield* Effect.result(dlgStore.revokeForParent({
+      parentAgentId: input.parentAgentId,
+      parentLeaseId: input.parentLeaseId,
+      nowMs: input.nowMs,
+    }));
+    if (revokedRes._tag === "Failure" || revokedRes.success.length === 0) {
+      return { revokedDelegationIds: [], releasedChildCount: 0 };
+    }
+    const revokedDelegationIds = revokedRes.success.map((r) => r.delegationId);
+    const poolStore = poolStoreOpt._tag === "Some" ? poolStoreOpt.value : makePoolStore(effectiveStateDir);
+    let releasedChildCount = 0;
+
+    for (const rec of revokedRes.success) {
+      const childLeasesRes = yield* Effect.result(poolStore.listActiveLeases(rec.ownerId, input.nowMs));
+      if (childLeasesRes._tag === "Failure" || childLeasesRes.success.length === 0) continue;
+      const releaseRes = yield* Effect.result(poolRelease({
+        ownerId: rec.ownerId,
+        keepWarm: input.keepWarm ?? "15m",
+        allowDirty: true,
+        __bypassDelegationProxy: true,
+      }).pipe(Effect.provideService(PoolStore, poolStore)));
+      if (releaseRes._tag === "Success") {
+        releasedChildCount += releaseRes.success.releasedCount;
+      } else {
+        // Fallback: ensure SQLite child leases are released to HOT_IDLE even if SSH teardown is unreachable
+        const fallback = yield* Effect.result(poolStore.releaseLeases({
+          ownerId: rec.ownerId,
+          nextSlotState: "HOT_IDLE",
+          reason: "parent-delegation-revoked",
+          nowMs: input.nowMs,
+        }));
+        if (fallback._tag === "Success") {
+          releasedChildCount += fallback.success.length;
+        }
+      }
+    }
+    return { revokedDelegationIds, releasedChildCount };
+  });
+}
+
+export function buildPoolServeDeps(
+  stateDir: string = defaultStateDir(),
+  overrides?: {
+    readonly nowMs?: number | undefined;
+  },
+): PoolServeDeps<PoolRuntimeEnv> {
+  const poolStore = makePoolStore(stateDir);
+  return {
+    stateDir,
+    nowMs: overrides?.nowMs,
+    acquire: (params) => poolAcquire({
+      env: params.env,
+      min: params.min,
+      max: params.max,
+      ownerId: params.ownerId,
+      keepWarm: params.keepWarm,
+      ttlSeconds: params.ttlSeconds,
+      tier: params.tier,
+      priority: params.priority,
+      keepSimulator: params.keepSimulator,
+      requestId: params.requestId,
+      includeSelf: false,
+      allowHostSlot0: false,
+      __bypassDelegationProxy: true,
+    }).pipe(Effect.provideService(PoolStore, poolStore)),
+    release: (params) => poolRelease({
+      slotId: params.slotId,
+      agentId: params.agentId,
+      ownerId: params.ownerId,
+      keepWarm: params.keepWarm,
+      archive: false,
+      allowDirty: true,
+      __bypassDelegationProxy: true,
+    }).pipe(Effect.provideService(PoolStore, poolStore)),
+    listActiveLeases: (ownerId, nowMs) => poolStore.listActiveLeases(ownerId, nowMs),
+    listSlots: (nowMs) => poolStore.listSlots({ nowMs }),
+  };
+}
+
+export function poolServe(options?: {
+  readonly stateDir?: string | undefined;
+  readonly stdin?: NodeJS.ReadableStream | undefined;
+  readonly writeLine?: ((line: string) => void) | undefined;
+}): Effect.Effect<void, never, PoolRuntimeEnv> {
+  return Effect.gen(function* () {
+    const poolStoreOpt = yield* Effect.serviceOption(PoolStore);
+    const effectiveStateDir = options?.stateDir
+      ?? (poolStoreOpt._tag === "Some" ? poolStoreOpt.value.stateDir : undefined)
+      ?? defaultStateDir();
+    const deps = buildPoolServeDeps(effectiveStateDir);
+    yield* servePoolStdio(deps, {
+      ...(options?.stdin ? { stdin: options.stdin } : {}),
+      ...(options?.writeLine ? { writeLine: options.writeLine } : {}),
+    });
+  });
+}
+
+export function handleLocalPoolRpc(
+  rawJson: string,
+  stateDir: string = defaultStateDir(),
+  nowMs?: number,
+): Effect.Effect<PoolRpcResponse, never, PoolRuntimeEnv> {
+  return handlePoolRpcRequest(rawJson, buildPoolServeDeps(stateDir, { nowMs }));
 }

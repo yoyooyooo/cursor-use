@@ -198,6 +198,9 @@ const oneShotRun = Command.make("run", {
   out: optionalString("out").pipe(Flag.withDescription("Normalized alias for --pull-artifacts.")),
   archiveOnFinish: Flag.boolean("archive-on-finish").pipe(Flag.withDescription("Archive the Cloud Agent once the run finishes and artifacts are verified.")),
   allowEmptyResult: Flag.boolean("allow-empty-result"),
+  delegatePool: Flag.integer("delegate-pool").pipe(Flag.optional, Flag.withDescription("Mint a parent-lease-bound delegated pool capability allowing up to <N> (1-32) child VMs with zero CURSOR_API_KEY.")),
+  delegateEnvs: optionalString("delegate-envs").pipe(Flag.withDescription("Comma-separated allowed environments for --delegate-pool (defaults to target --env).")),
+  delegateEndpoint: optionalString("delegate-endpoint").pipe(Flag.withDescription("Control-plane SSH endpoint (ssh://user@host) for --delegate-pool (defaults to CURSOR_USE_POOL_ENDPOINT or auto-detected Tailscale host).")),
 }, (args) => respond(Effect.gen(function* () {
   const { input, config } = yield* buildLaunchInput(args);
   const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
@@ -213,6 +216,9 @@ const oneShotRun = Command.make("run", {
     pullArtifactsDir,
     archiveOnFinish: args.archiveOnFinish,
     allowEmptyResult: args.allowEmptyResult,
+    delegatePool: optional(args.delegatePool),
+    delegateEnvs: optional(args.delegateEnvs),
+    delegateEndpoint: optional(args.delegateEndpoint),
   };
   return yield* args.dryRun ? operations.validate(() => previewRunTask(taskInput)) : runTask(taskInput);
 }))).pipe(Command.withDescription("One-shot batch lifecycle: idempotent launch, wait, artifact pull, and optional archive-on-finish."));
@@ -667,6 +673,9 @@ const jobCommand = Command.make("job").pipe(
       timeout: waitTimeout,
       interval: waitInterval,
       dryRun: Flag.boolean("dry-run"),
+      delegatePool: Flag.integer("delegate-pool").pipe(Flag.optional, Flag.withDescription("Mint a parent-lease-bound delegated pool capability allowing up to <N> (1-32) child VMs with zero CURSOR_API_KEY.")),
+      delegateEnvs: optionalString("delegate-envs").pipe(Flag.withDescription("Comma-separated allowed environments for --delegate-pool (defaults to target --env).")),
+      delegateEndpoint: optionalString("delegate-endpoint").pipe(Flag.withDescription("Control-plane SSH endpoint (ssh://user@host) for --delegate-pool (defaults to CURSOR_USE_POOL_ENDPOINT or auto-detected Tailscale host).")),
     }, (args) => respond(Effect.gen(function* () {
       const cmdStr = yield* operations.validate(() => resolveAlias([
         ["--cmd", optional(args.cmd)],
@@ -700,6 +709,9 @@ const jobCommand = Command.make("job").pipe(
         timeoutSeconds,
         intervalSeconds: optional(args.interval),
         dryRun: args.dryRun,
+        delegatePool: optional(args.delegatePool),
+        delegateEnvs: optional(args.delegateEnvs),
+        delegateEndpoint: optional(args.delegateEndpoint),
       });
     }))).pipe(Command.withDescription("Submit a detached single-turn Exit-0 cloud batch job without autonomous self-chaining.")),
     Command.make("status", {
@@ -811,6 +823,9 @@ const poolCommand = Command.make("pool").pipe(
       format: Flag.string("format").pipe(Flag.withDefault("json"), Flag.withDescription("Output format: json (default) or ndjson lifecycle events.")),
       verbose: Flag.boolean("verbose").pipe(Flag.withDescription("Include full lifecycle events[] array in JSON output (omitted by default to save tokens).")),
       dryRun: Flag.boolean("dry-run"),
+      delegatePool: Flag.integer("delegate-pool").pipe(Flag.optional, Flag.withDescription("Mint a parent-lease-bound delegated pool capability allowing up to <N> (1-32) child VMs with zero CURSOR_API_KEY.")),
+      delegateEnvs: optionalString("delegate-envs").pipe(Flag.withDescription("Comma-separated allowed environments for --delegate-pool (defaults to target --env).")),
+      delegateEndpoint: optionalString("delegate-endpoint").pipe(Flag.withDescription("Control-plane SSH endpoint (ssh://user@host) for --delegate-pool (defaults to CURSOR_USE_POOL_ENDPOINT or auto-detected Tailscale host).")),
     }, (args) => Effect.gen(function* () {
       yield* operations.validate(() => {
         assertInput(args.format === "json" || args.format === "ndjson", '--format must be "json" or "ndjson".');
@@ -833,6 +848,9 @@ const poolCommand = Command.make("pool").pipe(
         exportDescriptor: args.exportDescriptor,
         descriptorOut: optional(args.descriptorOut),
         dryRun: args.dryRun,
+        delegatePool: optional(args.delegatePool),
+        delegateEnvs: optional(args.delegateEnvs),
+        delegateEndpoint: optional(args.delegateEndpoint),
       });
       if (args.format === "ndjson") {
         for (const ev of res.events) {
@@ -883,6 +901,9 @@ const poolCommand = Command.make("pool").pipe(
     }))).pipe(Command.withDescription("Release pool lease(s) back to HOT_IDLE/IDLE_WARM or optionally archive.")),
     poolStatusSubcommand("status"),
     poolStatusSubcommand("ls"),
+    Command.make("serve", {}, () => poolOps.poolServe()).pipe(
+      Command.withDescription("Run the bounded stdio JSON-RPC server (cursor-use.pool.rpc.v1) for delegated zero-key pool clients."),
+    ),
   ]),
 );
 
@@ -1058,6 +1079,9 @@ const vmCommand = Command.make("vm").pipe(
       timeout: waitTimeout,
       verifyAgent: Flag.boolean("verify-agent").pipe(Flag.withDescription("Verify authoritative Cloud Agent run liveness via API before SSH hot-extension.")),
       dryRun: Flag.boolean("dry-run"),
+      delegatePool: Flag.integer("delegate-pool").pipe(Flag.optional, Flag.withDescription("Mint a parent-lease-bound delegated pool capability allowing up to <N> (1-32) child VMs with zero CURSOR_API_KEY.")),
+      delegateEnvs: optionalString("delegate-envs").pipe(Flag.withDescription("Comma-separated allowed environments for --delegate-pool (defaults to target --env).")),
+      delegateEndpoint: optionalString("delegate-endpoint").pipe(Flag.withDescription("Control-plane SSH endpoint (ssh://user@host) for --delegate-pool (defaults to CURSOR_USE_POOL_ENDPOINT or auto-detected Tailscale host).")),
     }, (args) => respond(Effect.gen(function* () {
       const ttlSeconds = yield* operations.validate(() => parseDur(args.ttl, "--ttl", 60, 86_400));
       const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
@@ -1090,6 +1114,9 @@ const vmCommand = Command.make("vm").pipe(
         timeoutSeconds,
         verifyAgent: args.verifyAgent,
         dryRun: args.dryRun,
+        delegatePool: optional(args.delegatePool),
+        delegateEnvs: optional(args.delegateEnvs),
+        delegateEndpoint: optional(args.delegateEndpoint),
       });
     }))).pipe(Command.withDescription("Launch, wake, or 0-token hot-extend a lease-locked Cloud VM against the 15m Firecracker freeze.")),
     Command.make("list", {
