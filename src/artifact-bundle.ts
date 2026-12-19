@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { open, readdir, lstat, mkdir, rename, rm, chmod, realpath } from "node:fs/promises";
+import { open, readdir, lstat, stat, mkdir, rename, rm, chmod, realpath } from "node:fs/promises";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { Effect, Schema } from "effect";
 import { ArtifactDownloader, downloadArtifact, MAX_ARTIFACT_DOWNLOAD_BYTES } from "./artifact-download.ts";
@@ -98,9 +98,23 @@ function resolvePushDestination(input: BundlePushInput, srcResolved: string): { 
 }
 
 async function ensureWritableArtifactsDir(dirPath: string): Promise<void> {
+  const insideArtifactsRoot = dirPath === DEFAULT_ARTIFACTS_DIR || dirPath.startsWith(`${DEFAULT_ARTIFACTS_DIR}/`);
   try {
     const existing = await lstat(dirPath);
-    if (existing.isSymbolicLink() || !existing.isDirectory()) {
+    if (existing.isSymbolicLink()) {
+      if (insideArtifactsRoot) {
+        const targetReal = await realpath(dirPath).catch(() => "");
+        const resolvedStat = targetReal ? await stat(targetReal).catch(() => null) : null;
+        if (
+          resolvedStat?.isDirectory()
+          && (targetReal.startsWith("/cursor/stores/") || targetReal.startsWith("/opt/cursor/"))
+        ) {
+          return;
+        }
+      }
+      throw new Fault({ code: "LOCAL_FILE_ERROR", message: `Bundle destination "${dirPath}" must be a real directory (not a symlink).`, uncertain: false });
+    }
+    if (!existing.isDirectory()) {
       throw new Fault({ code: "LOCAL_FILE_ERROR", message: `Bundle destination "${dirPath}" must be a real directory (not a symlink).`, uncertain: false });
     }
     return;
@@ -115,7 +129,6 @@ async function ensureWritableArtifactsDir(dirPath: string): Promise<void> {
     await mkdir(dirPath, { recursive: true, mode: 0o755 });
   } catch (err) {
     // On macOS VirtualMac2,1, /opt is root:wheel while guest pod-daemon watches /opt/cursor/artifacts.
-    const insideArtifactsRoot = dirPath === DEFAULT_ARTIFACTS_DIR || dirPath.startsWith(`${DEFAULT_ARTIFACTS_DIR}/`);
     if ((err as NodeJS.ErrnoException).code === "EACCES" && insideArtifactsRoot) {
       const uid = typeof process.getuid === "function" ? String(process.getuid()) : "501";
       const proc = Bun.spawnSync(["sudo", "-n", "install", "-d", "-m", "0755", "-o", uid, dirPath], {
