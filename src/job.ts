@@ -15,6 +15,12 @@ import { join, relative, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { Clock, Context, Effect, Layer, Schedule, Schema } from "effect";
 import {
+  buildDelegationEnvSnippetForPrompt,
+  makePoolDelegationStore,
+  validateDelegatePoolOptions,
+  type DelegationPublicInfo,
+} from "./pool-delegation.ts";
+import {
   bundlePull,
   DEFAULT_ARTIFACTS_DIR,
   DEFAULT_BUNDLE_CHUNK_MB,
@@ -870,6 +876,9 @@ export type JobSubmitOptions = {
   readonly timeoutSeconds?: number | undefined;
   readonly intervalSeconds?: number | undefined;
   readonly dryRun?: boolean | undefined;
+  readonly delegatePool?: number | undefined;
+  readonly delegateEnvs?: string | ReadonlyArray<string> | undefined;
+  readonly delegateEndpoint?: string | undefined;
 };
 
 function computeJobFingerprint(payload: Record<string, unknown>): string {
@@ -979,9 +988,38 @@ export function jobSubmit(options: JobSubmitOptions) {
       ? "none"
       : (validated.pushPack !== null && validated.pushPack !== undefined ? "inline" : "vm-push");
 
+    let delegationInfo: DelegationPublicInfo | undefined;
+    let effectiveCommand = options.command;
+    if (options.delegatePool !== undefined && !options.dryRun) {
+      const dlgSpec = yield* operations.validate(() => validateDelegatePoolOptions({
+        delegatePool: options.delegatePool!,
+        delegateEnvs: options.delegateEnvs,
+        delegateEndpoint: options.delegateEndpoint,
+        defaultEnv: options.env,
+      }));
+      const dlgStore = makePoolDelegationStore(defaultStateDir());
+      const minted = yield* dlgStore.mint({
+        endpoint: dlgSpec.endpoint,
+        maxVms: dlgSpec.maxVms,
+        allowedEnvs: dlgSpec.allowedEnvs,
+        parentLeaseId: jobId,
+        slidingTtlSeconds: dlgSpec.slidingTtlSeconds,
+        parentTtlSeconds: validated.drainAfterSeconds,
+      });
+      delegationInfo = minted.info;
+      effectiveCommand = `${buildDelegationEnvSnippetForPrompt(minted.rawToken, dlgSpec.endpoint)}\n${options.command}`;
+    } else if (options.delegatePool !== undefined && options.dryRun) {
+      yield* operations.validate(() => validateDelegatePoolOptions({
+        delegatePool: options.delegatePool!,
+        delegateEnvs: options.delegateEnvs,
+        delegateEndpoint: options.delegateEndpoint,
+        defaultEnv: options.env,
+      }));
+    }
+
     const entrypoint = buildSingleTurnEntrypointScript({
       jobId,
-      command: options.command,
+      command: effectiveCommand,
       artifactsDir: validated.artifactsDir,
       bundleName,
       chunkMb: validated.chunkMb,
@@ -1193,6 +1231,14 @@ export function jobSubmit(options: JobSubmitOptions) {
       ));
       const refreshed = yield* jobStatus({ jobId, refresh: true });
       record = refreshed.job;
+      if (delegationInfo) {
+        const poolMod = yield* Effect.promise(() => import("./pool.ts"));
+        yield* poolMod.cascadeRevokeDelegationsForParent({
+          parentAgentId: agentId,
+          parentLeaseId: jobId,
+          stateDir: defaultStateDir(),
+        });
+      }
     }
 
     return {
@@ -1201,6 +1247,7 @@ export function jobSubmit(options: JobSubmitOptions) {
       replayed: false,
       costTargetCents: 3.14,
       job: record,
+      ...(delegationInfo ? { delegation: delegationInfo } : {}),
       pollAfterSec: 15,
       nextCommand: `cursor-use job status ${jobId} --json`,
     };
@@ -1555,6 +1602,19 @@ export function jobPull(options: {
       yield* operations.archiveAgent(job.agentId);
       archived = true;
       job = yield* jobStore.update(job.jobId, { state: "archived", archived: true });
+      const dlgStore = makePoolDelegationStore(defaultStateDir());
+      const activeForJob = yield* Effect.orElseSucceed(
+        dlgStore.listActiveForParent({ parentAgentId: job.agentId, parentLeaseId: job.jobId }),
+        () => [] as const,
+      );
+      if (activeForJob.length > 0) {
+        const poolMod = yield* Effect.promise(() => import("./pool.ts"));
+        yield* poolMod.cascadeRevokeDelegationsForParent({
+          parentAgentId: job.agentId,
+          parentLeaseId: job.jobId,
+          stateDir: defaultStateDir(),
+        });
+      }
     }
 
     return {
@@ -1609,6 +1669,21 @@ export function jobCancel(options: {
       }
     }
     job = yield* jobStore.update(job.jobId, { state: "cancelled" });
+    {
+      const dlgStore = makePoolDelegationStore(defaultStateDir());
+      const activeForJob = yield* Effect.orElseSucceed(
+        dlgStore.listActiveForParent({ parentAgentId: job.agentId, parentLeaseId: job.jobId }),
+        () => [] as const,
+      );
+      if (activeForJob.length > 0) {
+        const poolMod = yield* Effect.promise(() => import("./pool.ts"));
+        yield* poolMod.cascadeRevokeDelegationsForParent({
+          parentAgentId: job.agentId,
+          parentLeaseId: job.jobId,
+          stateDir: defaultStateDir(),
+        });
+      }
+    }
     let archived = job.archived;
     if (options.archive && !archived) {
       yield* operations.archiveAgent(job.agentId);
