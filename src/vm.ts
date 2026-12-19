@@ -872,19 +872,31 @@ export function buildVmLeasePrompt(options: {
     "TS_IP=''",
     "_ts_tries=0",
     "if command -v tailscale >/dev/null 2>&1; then",
+    "  _ts_bounded() {",
+    "    if command -v python3 >/dev/null 2>&1; then",
+    "      python3 -c 'import subprocess,sys; p=subprocess.run(sys.argv[1:],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=2); sys.stdout.buffer.write(p.stdout); sys.exit(p.returncode)' \"$@\" 2>/dev/null",
+    "    else",
+    "      \"$@\" 2>/dev/null",
+    "    fi",
+    "  }",
     "  for _ in $(seq 1 60); do",
     "    _ts_tries=$((_ts_tries + 1))",
-    "    TS_IP=$(tailscale ip -4 2>/dev/null | head -n1 || true)",
     "    _ts_sock=''",
-    "    for _cand_sock in /run/cursor-tailscale/tailscaled.sock /tmp/cursor-tailscale/tailscaled.sock /var/run/tailscale/tailscaled.sock; do",
-    "      if [ -S \"$_cand_sock\" ]; then _ts_sock=\"$_cand_sock\"; break; fi",
+    "    for _cand_sock in /run/cursor-tailscale/tailscaled.sock /private/tmp/cursor-tailscale/tailscaled.sock /tmp/cursor-tailscale/tailscaled.sock /var/run/tailscaled.socket /var/run/tailscale/tailscaled.sock; do",
+    "      if [ -S \"$_cand_sock\" ] || sudo -n test -S \"$_cand_sock\" 2>/dev/null; then _ts_sock=\"$_cand_sock\"; break; fi",
     "    done",
-    "    _ts_self=$(tailscale status --peers=false --json 2>/dev/null || { [ -n \"$_ts_sock\" ] && sudo -n tailscale --socket=\"$_ts_sock\" status --peers=false --json 2>/dev/null; } || true)",
+    "    if [ -n \"$_ts_sock\" ]; then",
+    "      TS_IP=$(tailscale --socket=\"$_ts_sock\" ip -4 2>/dev/null | head -n1 || sudo -n tailscale --socket=\"$_ts_sock\" ip -4 2>/dev/null | head -n1 || true)",
+    "      _ts_self=$(tailscale --socket=\"$_ts_sock\" status --peers=false --json 2>/dev/null || sudo -n tailscale --socket=\"$_ts_sock\" status --peers=false --json 2>/dev/null || true)",
+    "    else",
+      "      TS_IP=$(_ts_bounded tailscale ip -4 | head -n1 || true)",
+      "      _ts_self=$(_ts_bounded tailscale status --peers=false --json || true)",
+    "    fi",
     "    if [ -n \"$TS_IP\" ] && printf '%s' \"$_ts_self\" | grep -q '\"BackendState\": *\"Running\"' && printf '%s' \"$_ts_self\" | grep -q '\"Online\": *true'; then break; fi",
     "    TS_IP=''",
     "    if [ \"$_ts_tries\" = \"3\" ] || [ \"$_ts_tries\" = \"12\" ]; then",
     "      if [ \"$(uname -s 2>/dev/null || true)\" = \"Darwin\" ]; then",
-    "        for _mac_start in \"${HOME:-/nonexistent}\"/agent/repos/agent-kit/ops/hosts/cursor-cloud/profiles/macos/start.sh \"${HOME:-/nonexistent}\"/agent/repos/*/ops/hosts/cursor-cloud/profiles/macos/start.sh; do",
+    "        for _mac_start in /agent/repos/agent-kit/ops/hosts/cursor-cloud/profiles/macos/start.sh \"${HOME:-/nonexistent}\"/agent/repos/agent-kit/ops/hosts/cursor-cloud/profiles/macos/start.sh /agent/repos/*/ops/hosts/cursor-cloud/profiles/macos/start.sh \"${HOME:-/nonexistent}\"/agent/repos/*/ops/hosts/cursor-cloud/profiles/macos/start.sh; do",
     "          if [ -f \"$_mac_start\" ]; then bash \"$_mac_start\" >/dev/null 2>&1 || true; break; fi",
     "        done",
     "      fi",
@@ -1060,7 +1072,7 @@ function probePeerOverSsh(host: string, sshUser: string, connectTimeoutSeconds: 
     if (res._tag === "Failure" || res.success.exitCode !== 0) {
       const authRejected = res._tag === "Success"
         && res.success.exitCode === 255
-        && /Permission denied|lookup user|no such user|invalid user|unknown user|authentication failed/i.test(res.success.stderr);
+        && /Permission denied|look\s*up(?:\s+local)?\s+user|does not permit you to SSH as user|no such user|invalid user|unknown user|authentication failed/i.test(res.success.stderr);
       return { reachable: false as const, ...(authRejected ? { authRejected: true } : {}) } satisfies SshProbeResult;
     }
     const stdout = res.success.stdout;
@@ -2266,7 +2278,7 @@ export function vmUp(options: VmUpLaunchOptions) {
       yield* operations.validate(() => {
         assertInput(options.agentId === undefined, "Do not combine --agent-id with a fresh VM launch target.");
       });
-      const replayReceipt = validName && options.requestId ? yield* Effect.option(store.get(options.requestId)) : undefined;
+      const replayReceipt = options.requestId ? yield* Effect.option(store.get(options.requestId)) : undefined;
       const replayVal = replayReceipt?._tag === "Some" ? replayReceipt.value : undefined;
       if (!options.skipDuplicateNameCheck) {
         yield* checkDuplicateVmName(
@@ -2281,7 +2293,7 @@ export function vmUp(options: VmUpLaunchOptions) {
       upCtx.ids = nameAndLabels(validName, parsedLabels);
       const prePeers = yield* transport.tailscalePeers();
       const preExistingHosts = new Set(prePeers.filter((p) => p.online).map((p) => p.ip));
-      const minStartedAtEpoch = Math.floor(Date.now() / 1000) - 5;
+      const minStartedAtEpoch = Math.floor((yield* Clock.currentTimeMillis) / 1000) - 5;
       const leaseNonce = deriveRequestNonce(options.requestId) ?? randomUUID();
       const targetSummary = options.env ?? options.pr ?? options.repo ?? (options.repos ? "multiple-repositories" : "scratch");
       const prompt = buildVmLeasePrompt({
@@ -2384,6 +2396,13 @@ export function vmUp(options: VmUpLaunchOptions) {
         }
       }
 
+      const isReplayedLaunch = "replayed" in launched && launched.replayed;
+      const receiptCreatedMs = Date.parse(receipt.createdAt);
+      const effectiveMinStartedAtEpoch = isReplayedLaunch && Number.isFinite(receiptCreatedMs)
+        ? Math.min(minStartedAtEpoch, Math.floor(receiptCreatedMs / 1000) - 5)
+        : minStartedAtEpoch;
+      const effectivePreExistingHosts = isReplayedLaunch ? new Set<string>() : preExistingHosts;
+
       const ready = yield* waitForVmReady({
         agentId,
         runId,
@@ -2395,8 +2414,8 @@ export function vmUp(options: VmUpLaunchOptions) {
         tailscaleTag,
         connectTimeoutSeconds,
         timeoutSeconds,
-        preExistingHosts,
-        minStartedAtEpoch,
+        preExistingHosts: effectivePreExistingHosts,
+        minStartedAtEpoch: effectiveMinStartedAtEpoch,
       });
       const launchedSshUser = explicitSshUser
         ? sshUser
