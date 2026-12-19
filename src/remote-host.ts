@@ -371,7 +371,92 @@ function pullRemoteRelayPathToLocal(
   }
 }
 
+function findVmSyncPositionalIndices(args: ReadonlyArray<string>): [number, number] | undefined {
+  const valueFlags = new Set([
+    "--name", "--id", "--agent-id", "--request-id", "--ssh-user", "--tailscale-tag",
+    "--host", "--timeout", "--connect-timeout",
+  ]);
+  const pos: number[] = [];
+  for (let i = 2; i < args.length; i += 1) {
+    const tok = args[i]!;
+    if (tok === "--") {
+      for (let j = i + 1; j < args.length; j += 1) pos.push(j);
+      break;
+    }
+    if (tok.startsWith("--")) {
+      if (!tok.includes("=") && valueFlags.has(tok) && i + 1 < args.length) {
+        i += 1;
+      }
+      continue;
+    }
+    if (tok.startsWith("-") && tok.length > 1) continue;
+    pos.push(i);
+  }
+  return pos.length >= 2 ? [pos[0]!, pos[1]!] : undefined;
+}
+
+function stageLocalPathToRemote(
+  sshBin: string,
+  host: ParsedSshHost,
+  localSrc: string,
+  remoteStageBase: string,
+  env?: NodeJS.ProcessEnv,
+): string {
+  const hasTrailingSlash = localSrc.endsWith("/") && localSrc.length > 1;
+  const resolvedLocal = isAbsolute(localSrc) ? localSrc : resolve(process.cwd(), localSrc);
+  if (!existsSync(resolvedLocal)) {
+    throw new Fault({ code: "INVALID_INPUT", message: `Local vm push source does not exist: ${localSrc}` });
+  }
+  const st = lstatSync(resolvedLocal);
+  if (st.isDirectory()) {
+    stageLocalDirToRemote(sshBin, host, resolvedLocal, remoteStageBase, env);
+    return hasTrailingSlash ? `${remoteStageBase}/` : remoteStageBase;
+  }
+  if (!st.isFile()) {
+    throw new Fault({ code: "INVALID_INPUT", message: `Local vm push source must be a regular file or directory: ${localSrc}` });
+  }
+  const baseName = resolvedLocal.split("/").pop() || "payload.bin";
+  const remoteFile = join(remoteStageBase, baseName);
+  const bytes = readFileSync(resolvedLocal);
+  const res = runSshCommand(
+    sshBin,
+    host,
+    `mkdir -p ${shellQuote(remoteStageBase)} && cat > ${shellQuote(remoteFile)}`,
+    { input: bytes, env },
+  );
+  if (res.exitCode !== 0) {
+    throw new Fault({
+      code: "REMOTE_RELAY_ERROR",
+      message: `Failed to stage local file into ${host.target}:${remoteFile}.`,
+      details: { stderr: res.stderr.trim() },
+    });
+  }
+  return remoteFile;
+}
+
+function pullAutoRemoteRelayToLocal(
+  sshBin: string,
+  host: ParsedSshHost,
+  remotePath: string,
+  localPath: string,
+  env?: NodeJS.ProcessEnv,
+): void {
+  const kindRes = runSshCommand(
+    sshBin,
+    host,
+    `if [ -d ${shellQuote(remotePath)} ]; then echo dir; elif [ -f ${shellQuote(remotePath)} ]; then echo file; else echo missing; fi`,
+    { env },
+  );
+  const kind = kindRes.stdout.trim();
+  if (kind === "file") {
+    pullRemoteRelayPathToLocal(sshBin, host, remotePath, localPath, true, env);
+  } else if (kind === "dir") {
+    pullRemoteRelayPathToLocal(sshBin, host, remotePath, localPath, false, env);
+  }
+}
+
 interface OutputRelayMapping {
+  readonly autoDetectKind?: boolean;
   readonly remotePath: string;
   readonly localPath: string;
   readonly isFile: boolean;
@@ -467,6 +552,27 @@ export function forwardToRemoteHost(
       }
     }
 
+    if (key2 === "vm push") {
+      const pos = findVmSyncPositionalIndices(forwardedArgs);
+      if (pos) {
+        const [srcIdx] = pos;
+        const root = ensureRelayRoot();
+        const staged = stageLocalPathToRemote(sshBin, host, forwardedArgs[srcIdx]!, join(root, "vm-push"), env);
+        forwardedArgs[srcIdx] = staged;
+      }
+    } else if (key2 === "vm pull") {
+      const pos = findVmSyncPositionalIndices(forwardedArgs);
+      if (pos) {
+        const [, dstIdx] = pos;
+        const localDst = forwardedArgs[dstIdx]!;
+        const root = ensureRelayRoot();
+        const trailing = localDst.endsWith("/") ? "/" : "";
+        const remoteDst = join(root, "vm-pull", "target") + trailing;
+        outputMappings.push({ remotePath: join(root, "vm-pull", "target"), localPath: localDst, isFile: false, autoDetectKind: true });
+        forwardedArgs[dstIdx] = remoteDst;
+      }
+    }
+
     if (key2 === "job submit") {
       const pushFlag = extractFlagValue(forwardedArgs, ["--push"]);
       if (pushFlag.value !== undefined) {
@@ -519,7 +625,11 @@ export function forwardToRemoteHost(
 
     if (outputMappings.length > 0 && res.exitCode === 0) {
       for (const mapping of outputMappings) {
-        pullRemoteRelayPathToLocal(sshBin, host, mapping.remotePath, mapping.localPath, mapping.isFile, env);
+        if (mapping.autoDetectKind) {
+          pullAutoRemoteRelayToLocal(sshBin, host, mapping.remotePath, mapping.localPath, env);
+        } else {
+          pullRemoteRelayPathToLocal(sshBin, host, mapping.remotePath, mapping.localPath, mapping.isFile, env);
+        }
       }
     }
 
