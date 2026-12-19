@@ -1,0 +1,1459 @@
+import { Database } from "bun:sqlite";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative, resolve } from "node:path";
+import { gzipSync } from "node:zlib";
+import { Clock, Context, Effect, Layer, Schedule, Schema } from "effect";
+import {
+  bundlePull,
+  DEFAULT_ARTIFACTS_DIR,
+  DEFAULT_BUNDLE_CHUNK_MB,
+  DEFAULT_BUNDLE_PULL_CONCURRENCY,
+  DEFAULT_BUNDLE_PULL_MAX_BYTES,
+  DEFAULT_BUNDLE_PULL_RETRIES,
+  DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS,
+  validateBundleName,
+} from "./artifact-bundle.ts";
+import { ArtifactDownloader, downloadArtifact, type DownloadOptions } from "./artifact-download.ts";
+import { loadUserConfig } from "./config.ts";
+import { CursorApi } from "./cursor-api.ts";
+import { assertInput, Fault, redact } from "./errors.ts";
+import * as operations from "./operations.ts";
+import { defaultStateDir } from "./quota.ts";
+import { prepareArtifactsRoot, resolveSafeArtifactOutput } from "./run-task.ts";
+import { shellQuote, vmDown, vmSync, vmUp } from "./vm.ts";
+
+export const JOB_STATES = [
+  "submitted",
+  "running",
+  "paused_epoch",
+  "succeeded",
+  "failed",
+  "pulled",
+  "cancelled",
+  "archived",
+] as const;
+export type JobState = (typeof JOB_STATES)[number];
+export type JobPlatform = "linux" | "macos" | "unknown";
+
+export const DEFAULT_JOB_DRAIN_AFTER_SECONDS = 40 * 60; // 40m safe single-turn window
+export const MAX_INLINE_PUSH_TAR_GZ_BYTES = 192 * 1024; // 192 KiB inline threshold
+export const SINGLE_TURN_FOREGROUND_TIMEOUT_MS = 84_600_000;
+
+const JOB_ID_RE = /^job_[a-z0-9]{8,32}$/;
+const EPOCH_FENCE_RE = /^ep_\d{4}_[a-f0-9]{8}$/;
+
+export const JobResultArtifactSchema = Schema.Struct({
+  schema: Schema.Literal("v1"),
+  jobId: Schema.String,
+  epoch: Schema.Number,
+  epochFence: Schema.String,
+  exitCode: Schema.Number,
+  pausedEpoch: Schema.Boolean,
+  drainTimedOut: Schema.optional(Schema.Boolean),
+  platform: Schema.Literals(["linux", "macos", "unknown"]),
+  durationMs: Schema.Number,
+  bundleName: Schema.String,
+  hasBundle: Schema.Boolean,
+  completedAt: Schema.String,
+});
+export type JobResultArtifact = typeof JobResultArtifactSchema.Type;
+
+export const JobRecordSchema = Schema.Struct({
+  schema: Schema.Literal("v1"),
+  jobId: Schema.String,
+  requestId: Schema.String,
+  account: Schema.String,
+  fingerprint: Schema.String,
+  agentId: Schema.String,
+  runId: Schema.optional(Schema.String),
+  state: Schema.Literals(JOB_STATES),
+  platform: Schema.Literals(["linux", "macos", "unknown"]),
+  envName: Schema.optional(Schema.String),
+  target: Schema.String,
+  tier: Schema.optional(Schema.String),
+  resolvedModel: Schema.optional(Schema.String),
+  command: Schema.String,
+  artifactsDir: Schema.String,
+  bundleName: Schema.String,
+  chunkMb: Schema.Number,
+  drainAfterSeconds: Schema.Number,
+  epochCurrent: Schema.Number,
+  epochMax: Schema.Number,
+  epochFence: Schema.String,
+  resumeCount: Schema.Number,
+  stagedMode: Schema.Literals(["none", "inline", "vm-push"]),
+  remoteWorkdir: Schema.String,
+  exitCode: Schema.optional(Schema.Number),
+  pausedEpoch: Schema.optional(Schema.Boolean),
+  hasBundle: Schema.optional(Schema.Boolean),
+  durationMs: Schema.optional(Schema.Number),
+  rawCostCents: Schema.optional(Schema.Number),
+  chargedCents: Schema.optional(Schema.Number),
+  pulledDir: Schema.optional(Schema.String),
+  pulledTarSha256: Schema.optional(Schema.String),
+  archived: Schema.Boolean,
+  error: Schema.optional(Schema.String),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+export type JobRecord = typeof JobRecordSchema.Type;
+
+const ALLOWED_JOB_TRANSITIONS: Readonly<Record<JobState, ReadonlySet<JobState>>> = {
+  submitted: new Set(["submitted", "running", "paused_epoch", "succeeded", "failed", "cancelled", "archived"]),
+  running: new Set(["running", "paused_epoch", "succeeded", "failed", "cancelled", "archived"]),
+  paused_epoch: new Set(["paused_epoch", "running", "failed", "cancelled", "pulled", "archived"]),
+  succeeded: new Set(["succeeded", "pulled", "archived"]),
+  failed: new Set(["failed", "running", "pulled", "archived"]),
+  pulled: new Set(["pulled", "archived"]),
+  cancelled: new Set(["cancelled", "pulled", "archived"]),
+  archived: new Set(["archived"]),
+};
+
+export function isValidJobTransition(from: JobState, to: JobState): boolean {
+  return ALLOWED_JOB_TRANSITIONS[from].has(to);
+}
+
+export function parseDurationSeconds(raw: string | number | undefined, flagName = "--drain-after"): number {
+  if (raw === undefined) return DEFAULT_JOB_DRAIN_AFTER_SECONDS;
+  if (typeof raw === "number") {
+    assertInput(Number.isInteger(raw) && raw >= 1 && raw <= 84_600, `${flagName} must be between 1s and 84600s.`);
+    return raw;
+  }
+  const trimmed = raw.trim().toLowerCase();
+  const match = trimmed.match(/^(\d+)(s|m|h)?$/);
+  assertInput(match !== null, `Invalid duration "${raw}" for ${flagName}. Expected e.g. "40m", "120s", or "1h".`);
+  const amount = Number.parseInt(match![1]!, 10);
+  const unit = match![2] ?? "s";
+  const mult = unit === "h" ? 3600 : unit === "m" ? 60 : 1;
+  const seconds = amount * mult;
+  assertInput(Number.isInteger(seconds) && seconds >= 1 && seconds <= 84_600, `${flagName} must resolve between 1s and 84600s.`);
+  return seconds;
+}
+
+export function mintJobId(): string {
+  return `job_${Date.now().toString(36)}${randomBytes(4).toString("hex")}`;
+}
+
+export function mintEpochFence(epoch: number): string {
+  assertInput(Number.isInteger(epoch) && epoch >= 1 && epoch <= 9999, "Epoch must be between 1 and 9999.");
+  return `ep_${String(epoch).padStart(4, "0")}_${randomBytes(4).toString("hex")}`;
+}
+
+export function validateJobId(id: string): string {
+  const trimmed = id.trim();
+  assertInput(JOB_ID_RE.test(trimmed), `Invalid job ID "${id}". Expected job_<alnum>.`);
+  return trimmed;
+}
+
+export function classifyJobPlatform(raw: string | undefined): JobPlatform {
+  const lower = (raw ?? "").trim().toLowerCase();
+  if (lower === "darwin" || lower === "macos" || lower.includes("macos")) return "macos";
+  if (lower === "linux") return "linux";
+  return "unknown";
+}
+
+type JobRow = {
+  job_id: string;
+  request_id: string;
+  account: string;
+  fingerprint: string;
+  agent_id: string;
+  run_id: string | null;
+  state: string;
+  platform: string;
+  bundle_name: string;
+  epoch_current: number;
+  epoch_max: number;
+  epoch_fence: string;
+  resume_count: number;
+  updated_at: string;
+  data: string;
+};
+
+export class JobStore extends Context.Service<JobStore, {
+  readonly insert: (record: JobRecord) => Effect.Effect<JobRecord, Fault>;
+  readonly get: (jobId: string) => Effect.Effect<JobRecord, Fault>;
+  readonly getByRequestId: (requestId: string) => Effect.Effect<JobRecord | undefined, Fault>;
+  readonly latest: () => Effect.Effect<JobRecord, Fault>;
+  readonly update: (jobId: string, patch: Partial<JobRecord>, allowedFrom?: ReadonlyArray<JobState>) => Effect.Effect<JobRecord, Fault>;
+  readonly list: (options?: { readonly state?: JobState | undefined; readonly limit?: number | undefined }) => Effect.Effect<ReadonlyArray<JobRecord>, Fault>;
+}>()("cursor-use/JobStore") {}
+
+export function makeJobStore(directory: string): typeof JobStore.Service {
+  const databasePath = join(directory, "state.sqlite");
+
+  const storageFault = (error: unknown) => {
+    if (error instanceof Fault) return error;
+    const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "UNKNOWN";
+    return new Fault({
+      code: code.startsWith("SQLITE_BUSY") || code === "SQLITE_LOCKED" ? "LOCAL_STORE_BUSY" : "LOCAL_STORE_ERROR",
+      message: "Unable to read or update cursor-use job ledger.",
+      uncertain: false,
+      details: { storageCode: code },
+    });
+  };
+
+  const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> => Effect.acquireUseRelease(
+    Effect.try({
+      try: () => {
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
+        const db = new Database(databasePath, { create: true });
+        try {
+          chmodSync(databasePath, 0o600);
+          db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
+          db.exec(`
+            CREATE TABLE IF NOT EXISTS jobs (
+              job_id TEXT PRIMARY KEY,
+              request_id TEXT NOT NULL UNIQUE,
+              account TEXT NOT NULL,
+              fingerprint TEXT NOT NULL,
+              agent_id TEXT NOT NULL,
+              run_id TEXT,
+              state TEXT NOT NULL,
+              platform TEXT NOT NULL DEFAULT 'unknown',
+              bundle_name TEXT NOT NULL,
+              epoch_current INTEGER NOT NULL DEFAULT 1,
+              epoch_max INTEGER NOT NULL DEFAULT 1,
+              epoch_fence TEXT NOT NULL,
+              resume_count INTEGER NOT NULL DEFAULT 0,
+              updated_at TEXT NOT NULL,
+              data TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_jobs_agent ON jobs(agent_id);
+          `);
+          return db;
+        } catch (error) {
+          db.close();
+          throw error;
+        }
+      },
+      catch: storageFault,
+    }),
+    (db) => Effect.try({ try: () => body(db), catch: storageFault }),
+    (db) => Effect.sync(() => db.close()),
+  ).pipe(Effect.retry({ times: 4, while: (e) => e.code === "LOCAL_STORE_BUSY", schedule: Schedule.spaced("50 millis") }));
+
+  const decodeRow = (row: JobRow): JobRecord => Schema.decodeUnknownSync(JobRecordSchema)(JSON.parse(row.data));
+
+  return {
+    insert: (record) => using((db) => db.transaction(() => {
+      const safe: JobRecord = {
+        ...record,
+        ...(record.error !== undefined ? { error: redact(record.error) } : {}),
+      };
+      db.query(`
+        INSERT INTO jobs (
+          job_id, request_id, account, fingerprint, agent_id, run_id, state, platform,
+          bundle_name, epoch_current, epoch_max, epoch_fence, resume_count, updated_at, data
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        safe.jobId,
+        safe.requestId,
+        safe.account,
+        safe.fingerprint,
+        safe.agentId,
+        safe.runId ?? null,
+        safe.state,
+        safe.platform,
+        safe.bundleName,
+        safe.epochCurrent,
+        safe.epochMax,
+        safe.epochFence,
+        safe.resumeCount,
+        safe.updatedAt,
+        JSON.stringify(safe),
+      );
+      return safe;
+    }).immediate()),
+
+    get: (jobId) => using((db) => {
+      const row = db.query<JobRow, [string]>("SELECT * FROM jobs WHERE job_id = ?").get(jobId);
+      if (!row) throw new Fault({ code: "JOB_NOT_FOUND", message: `Job "${jobId}" was not found in local ledger.` });
+      return decodeRow(row);
+    }),
+
+    getByRequestId: (requestId) => using((db) => {
+      const row = db.query<JobRow, [string]>("SELECT * FROM jobs WHERE request_id = ?").get(requestId);
+      return row ? decodeRow(row) : undefined;
+    }),
+
+    latest: () => using((db) => {
+      const row = db.query<JobRow, []>("SELECT * FROM jobs ORDER BY updated_at DESC LIMIT 1").get();
+      if (!row) throw new Fault({ code: "JOB_NOT_FOUND", message: "No recorded jobs found in local ledger." });
+      return decodeRow(row);
+    }),
+
+    update: (jobId, patch, allowedFrom) => using((db) => db.transaction(() => {
+      const row = db.query<JobRow, [string]>("SELECT * FROM jobs WHERE job_id = ?").get(jobId);
+      if (!row) throw new Fault({ code: "JOB_NOT_FOUND", message: `Job "${jobId}" was not found in local ledger.` });
+      const current = decodeRow(row);
+      if (allowedFrom && !allowedFrom.includes(current.state)) {
+        throw new Fault({
+          code: "JOB_STATE_CONFLICT",
+          message: `Job "${jobId}" is in state "${current.state}", expected one of: ${allowedFrom.join(", ")}.`,
+          details: { jobId, currentState: current.state, allowedFrom },
+        });
+      }
+      const nextState = patch.state ?? current.state;
+      if (!isValidJobTransition(current.state, nextState)) {
+        throw new Fault({
+          code: "JOB_STATE_CONFLICT",
+          message: `Illegal job state transition ${current.state} -> ${nextState} for "${jobId}".`,
+          details: { jobId, from: current.state, to: nextState },
+        });
+      }
+      const updatedAt = patch.updatedAt ?? new Date().toISOString();
+      const hasExplicitErrorKey = Object.prototype.hasOwnProperty.call(patch, "error");
+      const nextError = hasExplicitErrorKey
+        ? (patch.error !== undefined ? redact(patch.error) : undefined)
+        : current.error;
+      const { error: _prevErr, ...restCurrent } = current;
+      const { error: _patchErr, ...restPatch } = patch;
+      const merged: JobRecord = {
+        ...restCurrent,
+        ...restPatch,
+        state: nextState,
+        updatedAt,
+        ...(nextError !== undefined ? { error: nextError } : {}),
+      };
+      db.query(`
+        UPDATE jobs
+        SET run_id = ?, state = ?, platform = ?, epoch_current = ?, epoch_max = ?,
+            epoch_fence = ?, resume_count = ?, updated_at = ?, data = ?
+        WHERE job_id = ?
+      `).run(
+        merged.runId ?? null,
+        merged.state,
+        merged.platform,
+        merged.epochCurrent,
+        merged.epochMax,
+        merged.epochFence,
+        merged.resumeCount,
+        merged.updatedAt,
+        JSON.stringify(merged),
+        jobId,
+      );
+      return merged;
+    }).immediate()),
+
+    list: (options = {}) => using((db) => {
+      const limit = options.limit ?? 50;
+      const rows = options.state !== undefined
+        ? db.query<JobRow, [string, number]>("SELECT * FROM jobs WHERE state = ? ORDER BY updated_at DESC LIMIT ?").all(options.state, limit)
+        : db.query<JobRow, [number]>("SELECT * FROM jobs ORDER BY updated_at DESC LIMIT ?").all(limit);
+      return rows.map(decodeRow);
+    }),
+  };
+}
+
+export const JobStoreLive = Layer.sync(JobStore, () => makeJobStore(defaultStateDir()));
+
+function packInlinePushDirectory(srcDir: string): { readonly base64TarGz: string; readonly rawBytes: number } | null {
+  const target = resolve(srcDir);
+  const info = lstatSync(target);
+  assertInput(!info.isSymbolicLink() && info.isDirectory(), "--push must point to a regular directory, not a file or symlink.");
+
+  // Build a clean deterministic POSIX ustar archive in memory excluding macOS AppleDouble / .DS_Store and symlinks.
+  const files: Array<{ readonly relPath: string; readonly bytes: Uint8Array; readonly mode: number }> = [];
+  let totalRaw = 0;
+  const walk = (cur: string): boolean => {
+    const entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.name === ".DS_Store" || entry.name.startsWith("._") || entry.name === ".git") continue;
+      const full = join(cur, entry.name);
+      const st = lstatSync(full);
+      assertInput(!st.isSymbolicLink(), `Refusing symlink inside --push directory: ${full}`);
+      if (st.isDirectory()) {
+        if (!walk(full)) return false;
+        continue;
+      }
+      if (!st.isFile()) continue;
+      totalRaw += st.size;
+      if (totalRaw > 2 * 1024 * 1024) return false; // Over 2 MiB raw -> delegate to 0-token vm push
+      const rel = relative(target, full).split("\\").join("/");
+      assertInput(rel.length > 0 && !rel.startsWith("..") && Buffer.byteLength(rel) <= 100, `Path "${rel}" exceeds inline tar limit; use shorter relative paths or large-dir staging.`);
+      files.push({ relPath: rel, bytes: new Uint8Array(readFileSync(full)), mode: st.mode & 0o777 });
+    }
+    return true;
+  };
+  if (!walk(target)) return null;
+
+  const blocks: Uint8Array[] = [];
+  const enc = new TextEncoder();
+  const nowOct = Math.floor(Date.now() / 1000).toString(8).padStart(11, "0");
+  const writeOct = (buf: Uint8Array, off: number, len: number, val: number) => {
+    const s = Math.max(0, Math.trunc(val)).toString(8).padStart(len - 1, "0");
+    for (let i = 0; i < len - 1 && i < s.length; i++) buf[off + i] = s.charCodeAt(i);
+    buf[off + len - 1] = 0;
+  };
+  for (const f of files) {
+    const hdr = new Uint8Array(512);
+    hdr.set(enc.encode(f.relPath).subarray(0, 100), 0);
+    writeOct(hdr, 100, 8, f.mode || 0o644);
+    writeOct(hdr, 108, 8, 0);
+    writeOct(hdr, 116, 8, 0);
+    writeOct(hdr, 124, 12, f.bytes.byteLength);
+    for (let i = 0; i < 11; i++) hdr[136 + i] = nowOct.charCodeAt(i);
+    hdr[147] = 0;
+    hdr.fill(0x20, 148, 156);
+    hdr[156] = "0".charCodeAt(0);
+    hdr.set(enc.encode("ustar\0"), 257);
+    hdr.set(enc.encode("00"), 263);
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += hdr[i]!;
+    const chk = sum.toString(8).padStart(6, "0");
+    for (let i = 0; i < 6; i++) hdr[148 + i] = chk.charCodeAt(i);
+    hdr[154] = 0;
+    hdr[155] = 0x20;
+    blocks.push(hdr, f.bytes);
+    const rem = f.bytes.byteLength % 512;
+    if (rem !== 0) blocks.push(new Uint8Array(512 - rem));
+  }
+  blocks.push(new Uint8Array(1024));
+  const tarLen = blocks.reduce((acc, b) => acc + b.byteLength, 0);
+  const tar = new Uint8Array(tarLen);
+  let off = 0;
+  for (const b of blocks) {
+    tar.set(b, off);
+    off += b.byteLength;
+  }
+  const gz = gzipSync(tar);
+  if (gz.byteLength > MAX_INLINE_PUSH_TAR_GZ_BYTES) return null;
+  return { base64TarGz: Buffer.from(gz).toString("base64"), rawBytes: totalRaw };
+}
+
+export type EntrypointBuildInput = {
+  readonly jobId: string;
+  readonly command: string;
+  readonly artifactsDir: string;
+  readonly bundleName: string;
+  readonly chunkMb: number;
+  readonly drainAfterSeconds: number;
+  readonly epochCurrent: number;
+  readonly epochMax: number;
+  readonly epochFence: string;
+  readonly remoteWorkdir: string;
+  readonly inlinePushBase64TarGz?: string | undefined;
+};
+
+/**
+ * Generates a strict POSIX / Bash 3.2.57 compatible single-turn Exit-0 entrypoint script.
+ * - Forbids Bash 4+ associative arrays (`declare -A`), `mapfile`, `readarray`, `wait -n`, `|&`, `${var^^}`, and GNU-only `timeout`.
+ * - Enforces Zero-Key sandbox (`unset CURSOR_API_KEY`) to prohibit autonomous cloud self-chaining.
+ * - Hydrates cross-platform PATH and `~/.config/shell/cursor-ephemeral.env` (re-running macOS `profiles/macos/start.sh` after disk-only sleep if needed).
+ * - Captures real exit code, enforces `--drain-after` graceful checkpoint window, runs Write-Ahead `artifacts bundle push` for >chunkMb payloads, writes `job_result.json`, and exits 0.
+ */
+export function buildSingleTurnEntrypointScript(input: EntrypointBuildInput): string {
+  validateJobId(input.jobId);
+  validateBundleName(input.bundleName);
+  assertInput(EPOCH_FENCE_RE.test(input.epochFence), `Invalid epoch fence "${input.epochFence}".`);
+  assertInput(input.command.trim().length > 0, "--cmd must be a non-empty command string.");
+  assertInput(
+    Number.isInteger(input.chunkMb) && input.chunkMb >= 1 && input.chunkMb <= 512,
+    "--chunk-mb must be an integer between 1 and 512.",
+  );
+  assertInput(
+    Number.isInteger(input.drainAfterSeconds) && input.drainAfterSeconds >= 1 && input.drainAfterSeconds <= 84_600,
+    "--drain-after must be between 1 and 84600 seconds.",
+  );
+
+  const inlineExtractLines = input.inlinePushBase64TarGz
+    ? [
+        'mkdir -p "$JOB_WORKDIR"',
+        `python3 - "$JOB_WORKDIR" ${shellQuote(input.inlinePushBase64TarGz)} <<'__CU_INLINE_EXTRACT_EOF__'`,
+        "import base64, io, os, sys, tarfile",
+        "dest = os.path.realpath(sys.argv[1])",
+        "raw = base64.b64decode(sys.argv[2])",
+        'with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:',
+        "    for m in tf.getmembers():",
+        "        if not (m.isfile() or m.isdir()):",
+        '            raise ValueError(f"Refusing non-regular tar entry: {m.name}")',
+        "        if m.issym() or m.islnk() or m.name.startswith('/'):",
+        '            raise ValueError(f"Refusing unsafe tar member: {m.name}")',
+        "        parts = [p for p in m.name.replace('\\\\', '/').split('/') if p and p != '.']",
+        "        if not parts or any(p == '..' for p in parts):",
+        '            raise ValueError(f"Refusing path traversal tar member: {m.name}")',
+        "        target = os.path.realpath(os.path.join(dest, *parts))",
+        "        if target != dest and not target.startswith(dest + os.sep):",
+        '            raise ValueError(f"Tar member escapes destination: {m.name}")',
+        '    kw = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}',
+        "    tf.extractall(dest, **kw)",
+        "__CU_INLINE_EXTRACT_EOF__",
+      ]
+    : [];
+
+  const workloadScriptText = `#!/usr/bin/env bash\nset -e\n${input.command}\n`;
+  const workloadBase64 = Buffer.from(workloadScriptText, "utf8").toString("base64");
+  const isRelWorkdir = !input.remoteWorkdir.startsWith("/") && !input.remoteWorkdir.startsWith("$");
+  const workdirAssignLine = isRelWorkdir
+    ? `JOB_WORKDIR="\${HOME:-/tmp}/${input.remoteWorkdir.replace(/^\/+/, "")}"`
+    : `JOB_WORKDIR=${shellQuote(input.remoteWorkdir)}`;
+
+  return [
+    "#!/usr/bin/env bash",
+    "set -eu",
+    "unset CURSOR_API_KEY",
+    'PATH="${HOME:-/tmp}/.local/bin:${HOME:-/tmp}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"',
+    "export PATH",
+    'UNAME_S=$(uname -s 2>/dev/null || echo Linux)',
+    'UID_NUM=$(id -u 2>/dev/null || echo 1000)',
+    'if [ "$UNAME_S" = "Darwin" ]; then',
+    '  JOB_PLATFORM="macos"',
+    '  EPHEM_BASE="/private/tmp/cursor-ephemeral-${UID_NUM}"',
+    '  if [ ! -d "$EPHEM_BASE" ] || [ -L "$EPHEM_BASE" ]; then',
+    '    for _mac_start in /agent/repos/*/ops/hosts/cursor-cloud/profiles/macos/start.sh "${HOME:-/nonexistent}"/agent/repos/*/ops/hosts/cursor-cloud/profiles/macos/start.sh; do',
+    '      if [ -f "$_mac_start" ]; then bash "$_mac_start" >/dev/null 2>&1 || true; break; fi',
+    '    done',
+    '  fi',
+    '  if [ -L "$EPHEM_BASE" ]; then echo "Refusing symlinked ephemeral root $EPHEM_BASE" >&2; exit 0; fi',
+    '  mkdir -p -m 0700 "$EPHEM_BASE" 2>/dev/null || true',
+    '  chmod 0700 "$EPHEM_BASE" 2>/dev/null || true',
+    "else",
+    '  JOB_PLATFORM="linux"',
+    '  if [ -d "/dev/shm" ] && [ -w "/dev/shm" ] && [ ! -L "/dev/shm" ]; then',
+    '    EPHEM_BASE="/dev/shm/cursor-ephemeral-${UID_NUM}"',
+    "  else",
+    '    EPHEM_BASE="/tmp/cursor-ephemeral-${UID_NUM}"',
+    "  fi",
+    '  if [ -L "$EPHEM_BASE" ]; then echo "Refusing symlinked ephemeral root $EPHEM_BASE" >&2; exit 0; fi',
+    '  mkdir -p -m 0700 "$EPHEM_BASE"',
+    '  chmod 0700 "$EPHEM_BASE"',
+    "fi",
+    'if [ -f "${HOME:-/nonexistent}/.config/shell/cursor-ephemeral.env" ] && [ ! -L "${HOME:-/nonexistent}/.config/shell/cursor-ephemeral.env" ]; then',
+    "  set +u",
+    "  set -a",
+    '  . "${HOME}/.config/shell/cursor-ephemeral.env"',
+    "  set +a",
+    "  set -u",
+    "fi",
+    "unset CURSOR_API_KEY",
+    `JOB_ID=${shellQuote(input.jobId)}`,
+    `BUNDLE_NAME=${shellQuote(input.bundleName)}`,
+    `CHUNK_MB=${String(input.chunkMb)}`,
+    `ARTIFACTS_DIR=${shellQuote(input.artifactsDir)}`,
+    `EPOCH_CUR=${String(input.epochCurrent)}`,
+    `EPOCH_MAX=${String(input.epochMax)}`,
+    `EPOCH_FENCE=${shellQuote(input.epochFence)}`,
+    `DRAIN_AFTER=${String(input.drainAfterSeconds)}`,
+    workdirAssignLine,
+    'mkdir -p "$ARTIFACTS_DIR" 2>/dev/null || sudo -n install -d -m 0755 -o "$UID_NUM" "$ARTIFACTS_DIR" 2>/dev/null || true',
+    'rm -f "$ARTIFACTS_DIR"/.*.tmp-* "$ARTIFACTS_DIR"/*.tmp-* 2>/dev/null || true',
+    'JOB_SCRATCH="$EPHEM_BASE/$JOB_ID"',
+    'JOB_STAGE_DIR="$JOB_SCRATCH/stage"',
+    'mkdir -p -m 0700 "$JOB_SCRATCH" "$JOB_STAGE_DIR"',
+    'mkdir -p "$JOB_WORKDIR"',
+    ...inlineExtractLines,
+    'cleanup_job_tmp() {',
+    '  rm -rf "$JOB_SCRATCH" 2>/dev/null || true',
+    '  rm -f "$ARTIFACTS_DIR"/.*.tmp-* 2>/dev/null || true',
+    '}',
+    'trap cleanup_job_tmp EXIT',
+    'START_SEC=$(date +%s)',
+    'DEADLINE_SEC=$((START_SEC + DRAIN_AFTER))',
+    'export CURSOR_JOB_ID="$JOB_ID"',
+    'export CURSOR_JOB_EPOCH="$EPOCH_CUR"',
+    'export CURSOR_JOB_MAX_EPOCHS="$EPOCH_MAX"',
+    'export CURSOR_JOB_EPOCH_FENCE="$EPOCH_FENCE"',
+    'export CURSOR_JOB_ARTIFACTS_DIR="$ARTIFACTS_DIR"',
+    'export CURSOR_JOB_STAGE_DIR="$JOB_STAGE_DIR"',
+    'export CURSOR_JOB_CHECKPOINT_FILE="$ARTIFACTS_DIR/resume_epoch.json"',
+    'export CURSOR_JOB_DRAIN_AFTER_SEC="$DRAIN_AFTER"',
+    'export CURSOR_JOB_DRAIN_DEADLINE_EPOCH="$DEADLINE_SEC"',
+    'RUN_LOG="$ARTIFACTS_DIR/run.log"',
+    'DRAIN_MARKER="$JOB_SCRATCH/drain_triggered"',
+    'WORK_SCRIPT="$JOB_SCRATCH/workload.sh"',
+    `python3 -c 'import base64,os,sys; raw=base64.b64decode(sys.argv[1]); fd=os.open(sys.argv[2],os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o700); os.write(fd,raw); os.close(fd)' ${shellQuote(workloadBase64)} "$WORK_SCRIPT"`,
+    "set +e",
+    '( cd "$JOB_WORKDIR" && bash "$WORK_SCRIPT" ) >"$RUN_LOG" 2>&1 &',
+    'WORK_PID=$!',
+    '(',
+    '  _elapsed=0',
+    '  while [ "$_elapsed" -lt "$DRAIN_AFTER" ]; do',
+    '    if ! kill -0 "$WORK_PID" 2>/dev/null; then exit 0; fi',
+    '    sleep 1',
+    '    _elapsed=$((_elapsed + 1))',
+    '  done',
+    '  if kill -0 "$WORK_PID" 2>/dev/null; then',
+    '    printf "1" > "$DRAIN_MARKER"',
+    '    pkill -TERM -P "$WORK_PID" 2>/dev/null || true',
+    '    kill -TERM "$WORK_PID" 2>/dev/null || true',
+    '    _grace=0',
+    '    while [ "$_grace" -lt 15 ]; do',
+    '      if ! kill -0 "$WORK_PID" 2>/dev/null; then exit 0; fi',
+    '      sleep 1',
+    '      _grace=$((_grace + 1))',
+    '    done',
+    '    pkill -KILL -P "$WORK_PID" 2>/dev/null || true',
+    '    kill -KILL "$WORK_PID" 2>/dev/null || true',
+    '  fi',
+    ') &',
+    'WATCH_PID=$!',
+    'wait "$WORK_PID" 2>/dev/null',
+    'REAL_EXIT=$?',
+    'kill -TERM "$WATCH_PID" 2>/dev/null || true',
+    'wait "$WATCH_PID" 2>/dev/null || true',
+    "set -e",
+    'END_SEC=$(date +%s)',
+    'DUR_MS=$(( (END_SEC - START_SEC) * 1000 ))',
+    'DRAIN_TIMED_OUT="false"',
+    'if [ -f "$DRAIN_MARKER" ]; then DRAIN_TIMED_OUT="true"; fi',
+    'PAUSED_EPOCH="false"',
+    'if [ "$DRAIN_TIMED_OUT" = "true" ] || [ "$REAL_EXIT" = "75" ] || [ -f "$ARTIFACTS_DIR/resume_epoch.json" ]; then',
+    '  if [ "$REAL_EXIT" = "0" ] || [ "$REAL_EXIT" = "75" ] || [ "$DRAIN_TIMED_OUT" = "true" ]; then',
+    '    PAUSED_EPOCH="true"',
+    '  fi',
+    'fi',
+    'HAS_BUNDLE="false"',
+    'STAGE_COUNT=$(ls -A "$JOB_STAGE_DIR" 2>/dev/null | wc -l | tr -d " ")',
+    'CHUNK_BYTES=$((CHUNK_MB * 1024 * 1024))',
+    'if [ "$STAGE_COUNT" = "0" ] && [ ! -f "$ARTIFACTS_DIR/${BUNDLE_NAME}.bundle.json" ]; then',
+    '  DIRECT_BYTES=$(python3 - "$ARTIFACTS_DIR" <<\'__CU_SIZE_EOF__\' 2>/dev/null || echo 0',
+    'import os, sys',
+    'root = sys.argv[1]',
+    'skip = {"run.log", "resume_epoch.json", "cursor-use-lease.json", "assets"}',
+    'tot = 0',
+    'for name in os.listdir(root):',
+    '    if name in skip or name.endswith("job_result.json") or name.endswith(".bundle.json") or ".tar.part" in name:',
+    '        continue',
+    '    p = os.path.join(root, name)',
+    '    if os.path.islink(p):',
+    '        continue',
+    '    if os.path.isfile(p):',
+    '        tot += os.path.getsize(p)',
+    '    elif os.path.isdir(p):',
+    '        for r, _, fs in os.walk(p):',
+    '            for fn in fs:',
+    '                fp = os.path.join(r, fn)',
+    '                if not os.path.islink(fp) and os.path.isfile(fp):',
+    '                    tot += os.path.getsize(fp)',
+    'print(tot)',
+    '__CU_SIZE_EOF__',
+    '  )',
+    '  if [ "$DIRECT_BYTES" -gt "$CHUNK_BYTES" ]; then',
+    '    for _f in "$ARTIFACTS_DIR"/*; do',
+    '      [ -e "$_f" ] || continue',
+    '      _bn=$(basename "$_f")',
+    '      case "$_bn" in run.log|*job_result.json|resume_epoch.json|*.bundle.json|*.tar.part*|cursor-use-lease.json|assets) continue ;; esac',
+    '      mv "$_f" "$JOB_STAGE_DIR/$_bn"',
+    '    done',
+    '    STAGE_COUNT=$(ls -A "$JOB_STAGE_DIR" 2>/dev/null | wc -l | tr -d " ")',
+    '  fi',
+    'fi',
+    'if [ -f "$ARTIFACTS_DIR/${BUNDLE_NAME}.bundle.json" ]; then',
+    '  HAS_BUNDLE="true"',
+    'elif [ "$STAGE_COUNT" != "0" ]; then',
+    '  if command -v cursor-use >/dev/null 2>&1; then',
+    '    cursor-use artifacts bundle push --src "$JOB_STAGE_DIR" --dest "$ARTIFACTS_DIR" --name "$BUNDLE_NAME" --chunk-mb "$CHUNK_MB" --json >>"$RUN_LOG" 2>&1 && HAS_BUNDLE="true" || true',
+    '  fi',
+    '  if [ "$HAS_BUNDLE" != "true" ] && command -v python3 >/dev/null 2>&1; then',
+    '    python3 - "$JOB_STAGE_DIR" "$ARTIFACTS_DIR" "$BUNDLE_NAME" "$CHUNK_BYTES" >>"$RUN_LOG" 2>&1 <<\'__CU_PY_BUNDLE_EOF__\' && HAS_BUNDLE="true"',
+    'import hashlib, json, os, secrets, sys, tarfile, time',
+    'src, dest, name, chunk = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])',
+    'gen = "g" + hex(int(time.time()*1000))[2:] + secrets.token_hex(3)',
+    'class StreamingPartWriter:',
+    '    def __init__(self):',
+    '        self.total = 0; self.parts = []; self.idx = 0; self.cur_bytes = 0',
+    '        self.cur_hash = None; self.cur_fp = None; self.cur_tmp = None; self.cur_pfn = None',
+    '    def _open_next(self):',
+    '        self.cur_pfn = f"{name}.{gen}.tar.part{self.idx:02d}"',
+    '        self.cur_tmp = os.path.join(dest, f".{self.cur_pfn}.tmp")',
+    '        self.cur_fp = open(self.cur_tmp, "wb")',
+    '        self.cur_hash = hashlib.sha256(); self.cur_bytes = 0',
+    '    def _close_cur(self):',
+    '        if self.cur_fp is None: return',
+    '        self.cur_fp.flush(); os.fsync(self.cur_fp.fileno()); self.cur_fp.close()',
+    '        os.chmod(self.cur_tmp, 0o644); os.replace(self.cur_tmp, os.path.join(dest, self.cur_pfn))',
+    '        self.parts.append({"index": self.idx, "filename": self.cur_pfn, "artifactPath": f"artifacts/{self.cur_pfn}", "bytes": self.cur_bytes, "sha256": self.cur_hash.hexdigest()})',
+    '        self.idx += 1; self.cur_fp = None',
+    '    def write(self, data):',
+    '        mv = memoryview(data); off = 0',
+    '        while off < len(mv):',
+    '            if self.cur_fp is None: self._open_next()',
+    '            room = chunk - self.cur_bytes',
+    '            piece = mv[off:off+room]',
+    '            self.cur_fp.write(piece); self.cur_hash.update(piece); tar_hash.update(piece)',
+    '            n = len(piece); self.cur_bytes += n; self.total += n; off += n',
+    '            if self.cur_bytes >= chunk: self._close_cur()',
+    '        return len(mv)',
+    '    def finish(self):',
+    '        if self.cur_fp is None and not self.parts: self._open_next()',
+    '        self._close_cur()',
+    'tar_hash = hashlib.sha256(); sink = StreamingPartWriter()',
+    'entries = 0',
+    'payload = 0',
+    'with tarfile.open(fileobj=sink, mode="w|", format=tarfile.USTAR_FORMAT) as tf:',
+    '    for root, dirs, files in os.walk(src):',
+    '        dirs.sort(); files.sort()',
+    '        for fn in files:',
+    '            if fn == ".DS_Store" or fn.startswith("._"): continue',
+    '            fp = os.path.join(root, fn)',
+    '            if os.path.islink(fp): continue',
+    '            rel = os.path.relpath(fp, src).replace(os.sep, "/")',
+    '            st = os.stat(fp); payload += st.st_size; entries += 1',
+    '            tf.add(fp, arcname=rel, recursive=False)',
+    'sink.finish()',
+    'man = {"schema":"v1","name":name,"format":"ustar","compression":"none","sourceKind":"directory","chunkBytes":chunk,"totalBytes":sink.total,"payloadBytes":payload,"tarSha256":tar_hash.hexdigest(),"entryCount":entries,"partCount":len(sink.parts),"createdAt":time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()),"parts":sink.parts}',
+    'mtmp = os.path.join(dest, f".{name}.bundle.json.tmp")',
+    'with open(mtmp, "w", encoding="utf-8") as f: json.dump(man, f); f.flush(); os.fsync(f.fileno())',
+    'os.chmod(mtmp, 0o644); os.replace(mtmp, os.path.join(dest, f"{name}.bundle.json"))',
+    '__CU_PY_BUNDLE_EOF__',
+    '  fi',
+    'fi',
+    'COMPLETED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)',
+    'RESULT_JSON=$(printf \'{"schema":"v1","jobId":"%s","epoch":%s,"epochFence":"%s","exitCode":%s,"pausedEpoch":%s,"drainTimedOut":%s,"platform":"%s","durationMs":%s,"bundleName":"%s","hasBundle":%s,"completedAt":"%s"}\\n\' "$JOB_ID" "$EPOCH_CUR" "$EPOCH_FENCE" "$REAL_EXIT" "$PAUSED_EPOCH" "$DRAIN_TIMED_OUT" "$JOB_PLATFORM" "$DUR_MS" "$BUNDLE_NAME" "$HAS_BUNDLE" "$COMPLETED_AT")',
+    'TMP_RES="$ARTIFACTS_DIR/.job_result.json.tmp-$$"',
+    'TMP_SCOPED="$ARTIFACTS_DIR/.${JOB_ID}.job_result.json.tmp-$$"',
+    'printf "%s" "$RESULT_JSON" > "$TMP_RES"',
+    'chmod 0644 "$TMP_RES" 2>/dev/null || true',
+    'mv "$TMP_RES" "$ARTIFACTS_DIR/job_result.json"',
+    'printf "%s" "$RESULT_JSON" > "$TMP_SCOPED"',
+    'chmod 0644 "$TMP_SCOPED" 2>/dev/null || true',
+    'mv "$TMP_SCOPED" "$ARTIFACTS_DIR/${JOB_ID}.job_result.json"',
+    'chmod 0644 "$RUN_LOG" 2>/dev/null || true',
+    'printf "DONE\\n"',
+    "exit 0",
+    "",
+  ].join("\n");
+}
+
+export function buildSingleTurnJobPrompt(entrypointScript: string): string {
+  const encoded = Buffer.from(entrypointScript, "utf8").toString("base64");
+  const runnerLine = `python3 -c 'import base64,os,subprocess,sys,tempfile; fd,p=tempfile.mkstemp(prefix="cu-job-",suffix=".sh"); os.write(fd,base64.b64decode(sys.argv[1])); os.close(fd); os.chmod(p,0o700);\ntry: sys.exit(subprocess.call(["bash",p]))\nfinally:\n try: os.unlink(p)\n except OSError: pass' ${shellQuote(encoded)}`;
+  return [
+    "You are a deterministic single-turn batch runner. STRICT RULES:",
+    "1. Execute the SINGLE foreground terminal command below ONCE (`is_background: false`, `timeout: 84600000`).",
+    "2. Do NOT inspect repositories, read logs, debug exit codes, modify scripts, retry commands, or write prose summaries.",
+    "3. Regardless of command output, reply with the exact single word `DONE` immediately after the command exits.",
+    "```bash",
+    runnerLine,
+    "```",
+  ].join("\n");
+}
+
+export type JobSubmitOptions = {
+  readonly command: string;
+  readonly env?: string | undefined;
+  readonly repo?: string | undefined;
+  readonly ref?: string | undefined;
+  readonly pr?: string | undefined;
+  readonly repos?: ReadonlyArray<{ url: string; startingRef?: string | undefined; prUrl?: string | undefined }> | undefined;
+  readonly scratch?: boolean | undefined;
+  readonly tier?: string | undefined;
+  readonly model?: string | undefined;
+  readonly pushDir?: string | undefined;
+  readonly artifactsDir?: string | undefined;
+  readonly bundleName?: string | undefined;
+  readonly chunkMb?: number | undefined;
+  readonly drainAfter?: string | number | undefined;
+  readonly maxEpochs?: number | undefined;
+  readonly requestId?: string | undefined;
+  readonly wait?: boolean | undefined;
+  readonly timeoutSeconds?: number | undefined;
+  readonly intervalSeconds?: number | undefined;
+  readonly dryRun?: boolean | undefined;
+};
+
+function computeJobFingerprint(payload: Record<string, unknown>): string {
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+}
+
+export function jobSubmit(options: JobSubmitOptions) {
+  return Effect.gen(function* () {
+    const config = yield* loadUserConfig();
+    const jobStore = yield* JobStore;
+
+    const validated = yield* operations.validate(() => {
+      assertInput(options.command.trim().length > 0, "--cmd requires a non-empty deterministic command.");
+      const hasTarget = Boolean(
+        options.env !== undefined
+        || options.repo !== undefined
+        || (options.repos && options.repos.length > 0)
+        || options.pr !== undefined
+        || options.scratch === true,
+      );
+      assertInput(hasTarget, "Provide a target (--env, --repo, --repos-file, --pr, or --scratch) for `job submit`.");
+      const drainAfterSeconds = parseDurationSeconds(options.drainAfter, "--drain-after");
+      const chunkMb = options.chunkMb ?? DEFAULT_BUNDLE_CHUNK_MB;
+      assertInput(Number.isInteger(chunkMb) && chunkMb >= 1 && chunkMb <= 512, "--chunk-mb must be 1..512.");
+      const maxEpochs = options.maxEpochs ?? 1;
+      assertInput(Number.isInteger(maxEpochs) && maxEpochs >= 1 && maxEpochs <= 64, "--max-epochs must be 1..64.");
+      const tier = options.tier ?? (options.model === undefined ? "cheap" : undefined);
+      const artifactsDir = (options.artifactsDir ?? DEFAULT_ARTIFACTS_DIR).trim();
+      assertInput(artifactsDir.startsWith("/") && !artifactsDir.includes(".."), "--artifacts must be an absolute normalized remote path.");
+      const pushPack = options.pushDir !== undefined ? packInlinePushDirectory(options.pushDir) : undefined;
+      return { drainAfterSeconds, chunkMb, maxEpochs, tier, artifactsDir, pushPack };
+    });
+
+    const fingerprint = computeJobFingerprint({
+      command: options.command,
+      env: options.env ?? null,
+      repo: options.repo ?? null,
+      ref: options.ref ?? null,
+      pr: options.pr ?? null,
+      repos: options.repos ?? null,
+      scratch: Boolean(options.scratch),
+      tier: validated.tier ?? null,
+      model: options.model ?? null,
+      artifactsDir: validated.artifactsDir,
+      chunkMb: validated.chunkMb,
+      drainAfterSeconds: validated.drainAfterSeconds,
+      maxEpochs: validated.maxEpochs,
+      pushDir: options.pushDir ? resolve(options.pushDir) : null,
+    });
+
+    let preExistingSubmitted: JobRecord | undefined;
+    if (options.requestId !== undefined) {
+      const existing = yield* jobStore.getByRequestId(options.requestId);
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) {
+          return yield* Effect.fail(new Fault({
+            code: "REQUEST_CONFLICT",
+            message: `Request ID "${options.requestId}" belongs to a different job specification.`,
+          }));
+        }
+        if (existing.state !== "submitted" || existing.runId !== undefined) {
+          return {
+            schema: "v1" as const,
+            replayed: true,
+            dryRun: false as const,
+            costTargetCents: 3.14,
+            job: existing,
+          };
+        }
+        preExistingSubmitted = existing;
+      }
+    }
+
+    const jobId = preExistingSubmitted?.jobId ?? mintJobId();
+    const bundleName = validateBundleName(preExistingSubmitted?.bundleName ?? options.bundleName ?? `${jobId}-bundle`);
+    const epochFence = preExistingSubmitted?.epochFence ?? mintEpochFence(1);
+    const requestId = options.requestId ?? `req_${jobId}`;
+    const relWorkdir = `.cursor-use-jobs/${jobId}/workspace`;
+    const remoteWorkdir = `\${HOME:-/tmp}/${relWorkdir}`;
+    const stagedMode: "none" | "inline" | "vm-push" = options.pushDir === undefined
+      ? "none"
+      : (validated.pushPack !== null && validated.pushPack !== undefined ? "inline" : "vm-push");
+
+    const entrypoint = buildSingleTurnEntrypointScript({
+      jobId,
+      command: options.command,
+      artifactsDir: validated.artifactsDir,
+      bundleName,
+      chunkMb: validated.chunkMb,
+      drainAfterSeconds: validated.drainAfterSeconds,
+      epochCurrent: 1,
+      epochMax: validated.maxEpochs,
+      epochFence,
+      remoteWorkdir: relWorkdir,
+      inlinePushBase64TarGz: validated.pushPack?.base64TarGz,
+    });
+    const prompt = buildSingleTurnJobPrompt(entrypoint);
+
+    if (options.dryRun) {
+      const launchPreview = yield* operations.validate(() => operations.previewLaunch({
+        prompt,
+        env: options.env,
+        repo: options.repo,
+        ref: options.ref,
+        pr: options.pr,
+        repos: options.repos,
+        scratch: options.scratch,
+        tier: validated.tier,
+        model: options.model,
+        configModel: config.model,
+        modelRoles: config.modelRoles,
+        defaultThinkingLevel: config.defaultThinkingLevel,
+        name: jobId.replace(/_/g, "-"),
+        requestId,
+      }));
+      return {
+        schema: "v1" as const,
+        dryRun: true as const,
+        replayed: false,
+        costTargetCents: 3.14,
+        jobPreview: {
+          jobId,
+          requestId,
+          bundleName,
+          stagedMode,
+          drainAfterSeconds: validated.drainAfterSeconds,
+          maxEpochs: validated.maxEpochs,
+          epochFence,
+          promptBytes: Buffer.byteLength(prompt, "utf8"),
+          entrypointPreview: entrypoint,
+        },
+        launchPreview,
+      };
+    }
+
+    const me = yield* operations.whoami();
+    const nowIso = new Date(yield* Clock.currentTimeMillis).toISOString();
+    const targetLabel = options.env ?? options.pr ?? options.repo ?? (options.repos ? "multiple-repositories" : "scratch");
+
+    let record: JobRecord;
+    let agentId: string;
+    let runId: string | undefined;
+    let resolvedModel: string | undefined;
+
+    if (stagedMode === "vm-push" && options.pushDir !== undefined) {
+      // Large --push directory (>192 KiB compressed):
+      // 1. Boot or replay 0-token staging hold;
+      // 2. Persist `jobs` row in `submitted` state IMMEDIATELY so any subsequent failure or OUTCOME_UNKNOWN is durably tracked;
+      // 3. Rsync payload over Tailscale SSH (cleaning up staging hold via vmDown if sync fails);
+      // 4. Release staging hold via vmDown and dispatch single-turn follow-up (`wait: true` only waits ~1-3s for the released hold run to turn IDLE before POSTing once, then returns immediately).
+      const stageReqId = `${requestId}-stage`;
+      const up = yield* vmUp({
+        name: jobId.replace(/_/g, "-"),
+        env: options.env,
+        repo: options.repo,
+        ref: options.ref,
+        pr: options.pr,
+        repos: options.repos,
+        scratch: options.scratch,
+        tier: validated.tier,
+        model: options.model,
+        requestId: stageReqId,
+        ttlSeconds: 900,
+      });
+      if (!up.agentId) {
+        return yield* Effect.fail(new Fault({ code: "OUTCOME_UNKNOWN", message: "Staging VM launch returned no agentId.", uncertain: true }));
+      }
+      agentId = up.agentId;
+      resolvedModel = up.resolvedModel;
+
+      record = preExistingSubmitted ?? (yield* jobStore.insert({
+        schema: "v1",
+        jobId,
+        requestId,
+        account: String(me.userId),
+        fingerprint,
+        agentId,
+        state: "submitted",
+        platform: classifyJobPlatform(options.env),
+        ...(options.env ? { envName: options.env } : {}),
+        target: targetLabel,
+        ...(validated.tier ? { tier: validated.tier } : {}),
+        ...(resolvedModel ? { resolvedModel } : {}),
+        command: options.command,
+        artifactsDir: validated.artifactsDir,
+        bundleName,
+        chunkMb: validated.chunkMb,
+        drainAfterSeconds: validated.drainAfterSeconds,
+        epochCurrent: 1,
+        epochMax: validated.maxEpochs,
+        epochFence,
+        resumeCount: 0,
+        stagedMode,
+        remoteWorkdir,
+        archived: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      }));
+
+      const syncAndRelease = yield* Effect.result(
+        vmSync({
+          direction: "push",
+          agentId,
+          source: resolve(options.pushDir),
+          destination: relWorkdir,
+        }).pipe(Effect.andThen(vmDown({ agentId }))),
+      );
+      if (syncAndRelease._tag === "Failure") {
+        yield* Effect.ignore(vmDown({ agentId }));
+        yield* Effect.ignore(jobStore.update(jobId, { error: syncAndRelease.failure.message }));
+        return yield* Effect.fail(syncAndRelease.failure);
+      }
+
+      const dispatched = yield* Effect.result(operations.followUp({
+        agentId,
+        prompt,
+        requestId,
+        wait: true,
+        timeoutSeconds: 45,
+        intervalSeconds: 1,
+      }));
+      if (dispatched._tag === "Failure") {
+        yield* Effect.ignore(jobStore.update(jobId, { error: dispatched.failure.message }));
+        return yield* Effect.fail(dispatched.failure);
+      }
+      runId = dispatched.success.receipt.runId;
+      record = yield* jobStore.update(jobId, {
+        state: "running",
+        ...(runId ? { runId } : {}),
+        error: undefined,
+      });
+    } else {
+      const launched = yield* operations.launch({
+        prompt,
+        env: options.env,
+        repo: options.repo,
+        ref: options.ref,
+        pr: options.pr,
+        repos: options.repos,
+        scratch: options.scratch,
+        tier: validated.tier,
+        model: options.model,
+        configModel: config.model,
+        modelRoles: config.modelRoles,
+        defaultThinkingLevel: config.defaultThinkingLevel,
+        name: jobId.replace(/_/g, "-"),
+        requestId,
+      });
+      agentId = launched.receipt.agentId;
+      runId = launched.receipt.runId;
+      resolvedModel = launched.receipt.resolvedModel;
+
+      record = yield* jobStore.insert({
+        schema: "v1",
+        jobId,
+        requestId,
+        account: String(me.userId),
+        fingerprint,
+        agentId,
+        ...(runId ? { runId } : {}),
+        state: "running",
+        platform: classifyJobPlatform(options.env),
+        ...(options.env ? { envName: options.env } : {}),
+        target: targetLabel,
+        ...(validated.tier ? { tier: validated.tier } : {}),
+        ...(resolvedModel ? { resolvedModel } : {}),
+        command: options.command,
+        artifactsDir: validated.artifactsDir,
+        bundleName,
+        chunkMb: validated.chunkMb,
+        drainAfterSeconds: validated.drainAfterSeconds,
+        epochCurrent: 1,
+        epochMax: validated.maxEpochs,
+        epochFence,
+        resumeCount: 0,
+        stagedMode,
+        remoteWorkdir,
+        archived: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+
+    if (options.wait && runId) {
+      yield* Effect.ignore(operations.waitRun(
+        agentId,
+        runId,
+        options.timeoutSeconds ?? config.wait?.timeoutSeconds ?? 900,
+        options.intervalSeconds ?? config.wait?.intervalSeconds ?? 5,
+      ));
+      const refreshed = yield* jobStatus({ jobId, refresh: true });
+      record = refreshed.job;
+    }
+
+    return {
+      schema: "v1" as const,
+      dryRun: false as const,
+      replayed: false,
+      costTargetCents: 3.14,
+      job: record,
+      pollAfterSec: 15,
+      nextCommand: `cursor-use job status ${jobId} --json`,
+    };
+  });
+}
+
+function resolveJobRecord(jobStore: typeof JobStore.Service, selector?: {
+  readonly jobId?: string | undefined;
+  readonly requestId?: string | undefined;
+}) {
+  return Effect.gen(function* () {
+    if (selector?.jobId) return yield* jobStore.get(validateJobId(selector.jobId));
+    if (selector?.requestId) {
+      const found = yield* jobStore.getByRequestId(selector.requestId);
+      if (!found) return yield* Effect.fail(new Fault({ code: "JOB_NOT_FOUND", message: `No job found for request ID "${selector.requestId}".` }));
+      return found;
+    }
+    return yield* jobStore.latest();
+  });
+}
+
+function fetchJobResultArtifact(
+  agentId: string,
+  jobId: string,
+  artifactPaths: ReadonlySet<string>,
+): Effect.Effect<JobResultArtifact | undefined, Fault, CursorApi | ArtifactDownloader> {
+  return Effect.gen(function* () {
+    const scopedPath = `artifacts/${jobId}.job_result.json`;
+    const genericPath = "artifacts/job_result.json";
+    const chosen = artifactPaths.has(scopedPath) ? scopedPath : (artifactPaths.has(genericPath) ? genericPath : undefined);
+    if (!chosen) return undefined;
+    const tmpDir = mkdtempSync(join(tmpdir(), "cursor-use-jobres-"));
+    const destFile = join(tmpDir, "job_result.json");
+    return yield* downloadArtifact(agentId, chosen, destFile, { maxBytes: 1024 * 1024, timeoutSeconds: 60 }).pipe(
+      Effect.flatMap(() => Effect.try({
+        try: () => Schema.decodeUnknownSync(JobResultArtifactSchema)(JSON.parse(readFileSync(destFile, "utf8"))),
+        catch: (e) => new Fault({ code: "JOB_CHECKPOINT_CORRUPT", message: `Malformed job_result.json for ${jobId}: ${String(e)}` }),
+      })),
+      Effect.ensuring(Effect.sync(() => {
+        try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      })),
+    );
+  });
+}
+
+export function jobStatus(options: {
+  readonly jobId?: string | undefined;
+  readonly requestId?: string | undefined;
+  readonly refresh?: boolean | undefined;
+} = {}) {
+  return Effect.gen(function* () {
+    const jobStore = yield* JobStore;
+    let job = yield* resolveJobRecord(jobStore, options);
+    const shouldRefresh = options.refresh !== false && job.state !== "pulled" && job.state !== "archived";
+    if (!shouldRefresh) {
+      return {
+        schema: "v1" as const,
+        job,
+        remoteRunStatus: null,
+        jobResult: null,
+        artifacts: undefined,
+      };
+    }
+
+    const summary = yield* operations.agentResult(job.agentId, job.runId);
+    const runStatus = summary.run?.status;
+    const artifactItems = summary.artifacts.items;
+    const artifactSet = new Set(artifactItems.map((a) => a.path));
+    const rawCostCents = (summary.usage as { cost?: { rawCostCents?: number } } | undefined)?.cost?.rawCostCents;
+    const chargedCents = (summary.usage as { cost?: { chargedCents?: number } } | undefined)?.cost?.chargedCents;
+
+    let resultJson: JobResultArtifact | undefined;
+    if (runStatus && operations.terminalRunStatuses.has(runStatus)) {
+      resultJson = yield* fetchJobResultArtifact(job.agentId, job.jobId, artifactSet);
+    }
+
+    let nextState: JobState = job.state;
+    let errorText = job.error;
+    if (summary.agent.status === "ARCHIVED" && job.state !== "pulled") {
+      nextState = "archived";
+    } else if (runStatus === "CANCELLED") {
+      nextState = "cancelled";
+    } else if (runStatus && operations.activeRunStatuses.has(runStatus)) {
+      nextState = "running";
+    } else if (runStatus === "FINISHED") {
+      if (resultJson) {
+        if (resultJson.pausedEpoch) {
+          nextState = "paused_epoch";
+        } else if (resultJson.exitCode === 0) {
+          nextState = "succeeded";
+          errorText = undefined;
+        } else {
+          nextState = "failed";
+          errorText = `Deterministic command exited with code ${resultJson.exitCode}.`;
+        }
+      } else {
+        nextState = "failed";
+        errorText = "Cloud run finished without committing job_result.json.";
+      }
+    } else if (runStatus === "ERROR" || runStatus === "EXPIRED") {
+      nextState = resultJson?.pausedEpoch ? "paused_epoch" : "failed";
+      errorText = `Cloud run ended with ${runStatus}.`;
+    }
+
+    job = yield* jobStore.update(job.jobId, {
+      state: nextState,
+      ...(summary.run?.id ? { runId: summary.run.id } : {}),
+      ...(resultJson ? {
+        platform: resultJson.platform,
+        exitCode: resultJson.exitCode,
+        pausedEpoch: resultJson.pausedEpoch,
+        hasBundle: resultJson.hasBundle,
+        durationMs: resultJson.durationMs,
+      } : {}),
+      ...(rawCostCents !== undefined ? { rawCostCents } : {}),
+      ...(chargedCents !== undefined ? { chargedCents } : {}),
+      archived: summary.agent.status === "ARCHIVED" || job.archived,
+      error: errorText,
+    });
+
+    const nextCommand = job.state === "paused_epoch"
+      ? `cursor-use job resume ${job.jobId} --json`
+      : (job.state === "succeeded" || job.state === "failed"
+          ? `cursor-use job pull ${job.jobId} --out ./out-${job.jobId} --json`
+          : `cursor-use job status ${job.jobId} --json`);
+
+    return {
+      schema: "v1" as const,
+      job,
+      remoteRunStatus: runStatus ?? null,
+      jobResult: resultJson ?? null,
+      artifacts: artifactItems,
+      ...(job.state === "running" ? { pollAfterSec: 15 } : {}),
+      nextCommand,
+    };
+  });
+}
+
+export function jobResume(options: {
+  readonly jobId: string;
+  readonly requestId?: string | undefined;
+  readonly maxEpochs?: number | undefined;
+  readonly drainAfter?: string | number | undefined;
+  readonly wait?: boolean | undefined;
+  readonly timeoutSeconds?: number | undefined;
+  readonly intervalSeconds?: number | undefined;
+  readonly dryRun?: boolean | undefined;
+}) {
+  return Effect.gen(function* () {
+    const config = yield* loadUserConfig();
+    const jobStore = yield* JobStore;
+    const refreshed = yield* jobStatus({ jobId: options.jobId, refresh: true });
+    const job = refreshed.job;
+
+    if (job.state !== "paused_epoch" && job.state !== "failed") {
+      return yield* Effect.fail(new Fault({
+        code: "JOB_STATE_CONFLICT",
+        message: `Job "${job.jobId}" is in state "${job.state}"; only "paused_epoch" or interrupted "failed" jobs can be resumed.`,
+        details: { jobId: job.jobId, state: job.state },
+      }));
+    }
+
+    const effectiveMaxEpochs = options.maxEpochs ?? job.epochMax;
+    assertInput(Number.isInteger(effectiveMaxEpochs) && effectiveMaxEpochs >= 1 && effectiveMaxEpochs <= 64, "--max-epochs must be 1..64.");
+    const nextEpoch = job.epochCurrent + 1;
+    if (nextEpoch > effectiveMaxEpochs) {
+      return yield* Effect.fail(new Fault({
+        code: "EPOCH_CEILING",
+        message: `Job "${job.jobId}" reached epoch ceiling (${job.epochCurrent}/${effectiveMaxEpochs}); pass a higher --max-epochs to authorize continuation.`,
+        details: { jobId: job.jobId, epochCurrent: job.epochCurrent, epochMax: effectiveMaxEpochs },
+      }));
+    }
+
+    const drainAfterSeconds = options.drainAfter !== undefined
+      ? parseDurationSeconds(options.drainAfter, "--drain-after")
+      : job.drainAfterSeconds;
+    const nextFence = mintEpochFence(nextEpoch);
+    const resumeReqId = options.requestId ?? `req_${job.jobId}_ep${nextEpoch}_${nextFence.slice(-4)}`;
+    const recoveryMode = job.platform === "macos" ? "rehydrate-followup" as const : "thaw-in-place" as const;
+
+    const entrypoint = buildSingleTurnEntrypointScript({
+      jobId: job.jobId,
+      command: job.command,
+      artifactsDir: job.artifactsDir,
+      bundleName: job.bundleName,
+      chunkMb: job.chunkMb,
+      drainAfterSeconds,
+      epochCurrent: nextEpoch,
+      epochMax: effectiveMaxEpochs,
+      epochFence: nextFence,
+      remoteWorkdir: `.cursor-use-jobs/${job.jobId}/workspace`,
+    });
+    const prompt = buildSingleTurnJobPrompt(entrypoint);
+
+    if (options.dryRun) {
+      return {
+        schema: "v1" as const,
+        dryRun: true as const,
+        jobId: job.jobId,
+        agentId: job.agentId,
+        nextEpoch,
+        epochMax: effectiveMaxEpochs,
+        epochFence: nextFence,
+        recoveryMode,
+        requestId: resumeReqId,
+      };
+    }
+
+    const dispatched = yield* operations.followUp({
+      agentId: job.agentId,
+      prompt,
+      requestId: resumeReqId,
+    });
+    const nextRunId = dispatched.receipt.runId;
+
+    let updated = yield* jobStore.update(job.jobId, {
+      state: "running",
+      ...(nextRunId ? { runId: nextRunId } : {}),
+      epochCurrent: nextEpoch,
+      epochMax: effectiveMaxEpochs,
+      epochFence: nextFence,
+      drainAfterSeconds,
+      resumeCount: job.resumeCount + 1,
+      pausedEpoch: false,
+      error: undefined,
+    }, ["paused_epoch", "failed"]);
+
+    if (options.wait && nextRunId) {
+      yield* Effect.ignore(operations.waitRun(
+        job.agentId,
+        nextRunId,
+        options.timeoutSeconds ?? config.wait?.timeoutSeconds ?? 900,
+        options.intervalSeconds ?? config.wait?.intervalSeconds ?? 5,
+      ));
+      updated = (yield* jobStatus({ jobId: job.jobId, refresh: true })).job;
+    }
+
+    return {
+      schema: "v1" as const,
+      dryRun: false as const,
+      recoveryMode,
+      job: updated,
+      pollAfterSec: 15,
+      nextCommand: `cursor-use job status ${job.jobId} --json`,
+    };
+  });
+}
+
+export function jobPull(options: {
+  readonly jobId?: string | undefined;
+  readonly outDir: string;
+  readonly concurrency?: number | undefined;
+  readonly maxBytes?: number | undefined;
+  readonly timeoutSeconds?: number | undefined;
+  readonly retries?: number | undefined;
+  readonly archive?: boolean | undefined;
+}) {
+  return Effect.gen(function* () {
+    const jobStore = yield* JobStore;
+    const status = yield* jobStatus({ jobId: options.jobId, refresh: true });
+    let job = status.job;
+    if (job.state === "running" || job.state === "submitted") {
+      return yield* Effect.fail(new Fault({
+        code: "JOB_STATE_CONFLICT",
+        message: `Job "${job.jobId}" is still active (${job.state}); wait until terminal or paused_epoch before pulling.`,
+        retryAfterSeconds: 15,
+      }));
+    }
+
+    const outRoot = yield* operations.validate(() => prepareArtifactsRoot(options.outDir));
+    const artifacts = status.artifacts ?? (yield* operations.agentResult(job.agentId, job.runId)).artifacts.items;
+    const artifactPaths = new Set(artifacts.map((a: { readonly path: string }) => a.path));
+    const bundleManifestPath = `artifacts/${job.bundleName}.bundle.json`;
+    const dlOpts: DownloadOptions = {
+      maxBytes: options.maxBytes ?? DEFAULT_BUNDLE_PULL_MAX_BYTES,
+      timeoutSeconds: options.timeoutSeconds ?? DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS,
+    };
+
+    let bundleResult: { readonly tarSha256: string; readonly partCount: number; readonly extractedEntries: number } | null = null;
+    const pulledFiles: Array<{ readonly artifactPath: string; readonly output: string; readonly bytes: number; readonly sha256: string }> = [];
+
+    if (artifactPaths.has(bundleManifestPath)) {
+      const bundleDest = join(outRoot, "bundle");
+      const pulledBundle = yield* bundlePull({
+        agentId: job.agentId,
+        name: job.bundleName,
+        dest: bundleDest,
+        concurrency: options.concurrency ?? DEFAULT_BUNDLE_PULL_CONCURRENCY,
+        maxBytes: options.maxBytes ?? DEFAULT_BUNDLE_PULL_MAX_BYTES,
+        timeoutSeconds: options.timeoutSeconds ?? DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS,
+        retries: options.retries ?? DEFAULT_BUNDLE_PULL_RETRIES,
+      });
+      bundleResult = {
+        tarSha256: pulledBundle.tarSha256,
+        partCount: pulledBundle.partCount,
+        extractedEntries: pulledBundle.extractedEntries,
+      };
+    }
+
+    // Pull control metadata & any non-shard regular artifacts (never globbing stale unreferenced .tar.part* shards)
+    for (const item of artifacts) {
+      if (item.path === bundleManifestPath) continue;
+      if (/\.tar\.part\d+$/.test(item.path)) continue;
+      if (/\/\.[^/]+\.tmp-/.test(item.path)) continue;
+      const destPath = yield* operations.validate(() => resolveSafeArtifactOutput(outRoot, item.path));
+      if (existsSync(destPath)) rmSync(destPath, { force: true });
+      const dl = yield* downloadArtifact(job.agentId, item.path, destPath, dlOpts);
+      pulledFiles.push({
+        artifactPath: dl.artifactPath,
+        output: dl.output,
+        bytes: dl.bytes,
+        sha256: dl.sha256,
+      });
+    }
+
+    job = yield* jobStore.update(job.jobId, {
+      state: "pulled",
+      pulledDir: outRoot,
+      ...(bundleResult ? { pulledTarSha256: bundleResult.tarSha256 } : {}),
+    });
+
+    let archived = job.archived;
+    if (options.archive && !archived) {
+      yield* operations.archiveAgent(job.agentId);
+      archived = true;
+      job = yield* jobStore.update(job.jobId, { state: "archived", archived: true });
+    }
+
+    return {
+      schema: "v1" as const,
+      job,
+      outDir: outRoot,
+      bundle: bundleResult,
+      pulledFiles,
+      archived,
+    };
+  });
+}
+
+export function jobList(options: {
+  readonly state?: string | undefined;
+  readonly limit?: number | undefined;
+} = {}) {
+  return Effect.gen(function* () {
+    const jobStore = yield* JobStore;
+    const stateFilter = yield* operations.validate(() => {
+      if (options.state === undefined) return undefined;
+      assertInput(
+        (JOB_STATES as ReadonlyArray<string>).includes(options.state),
+        `--state must be one of: ${JOB_STATES.join(", ")}.`,
+      );
+      return options.state as JobState;
+    });
+    const limit = options.limit ?? 20;
+    assertInput(Number.isInteger(limit) && limit >= 1 && limit <= 500, "--limit must be 1..500.");
+    const items = yield* jobStore.list({ state: stateFilter, limit });
+    return {
+      schema: "v1" as const,
+      count: items.length,
+      items,
+    };
+  });
+}
+
+export function jobCancel(options: {
+  readonly jobId?: string | undefined;
+  readonly archive?: boolean | undefined;
+}) {
+  return Effect.gen(function* () {
+    const jobStore = yield* JobStore;
+    let job = yield* resolveJobRecord(jobStore, { jobId: options.jobId });
+    let cancelledRunId: string | null = null;
+    if (job.runId && (job.state === "submitted" || job.state === "running")) {
+      const summary = yield* operations.agentResult(job.agentId, job.runId);
+      if (summary.run && operations.activeRunStatuses.has(summary.run.status)) {
+        yield* operations.cancelRun(job.agentId, summary.run.id);
+        cancelledRunId = summary.run.id;
+      }
+    }
+    job = yield* jobStore.update(job.jobId, { state: "cancelled" });
+    let archived = job.archived;
+    if (options.archive && !archived) {
+      yield* operations.archiveAgent(job.agentId);
+      archived = true;
+      job = yield* jobStore.update(job.jobId, { state: "archived", archived: true });
+    }
+    return {
+      schema: "v1" as const,
+      job,
+      cancelledRunId,
+      archived,
+    };
+  });
+}

@@ -164,6 +164,10 @@ cursor-use artifacts bundle push --src <dir-or-file> --dest /opt/cursor/artifact
 cursor-use artifacts bundle pull --agent-id <bc-id> --name <bundle-name> --dest <local-dir> --concurrency 3 --json
 cursor-use quota --json
 cursor-use quota --reset --bar all --json
+cursor-use job submit --env <env-name> --tier cheap --cmd "<deterministic-cmd>" --chunk-mb 90 --drain-after 40m --json
+cursor-use job status <job-id> --json
+cursor-use job resume <job-id> --max-epochs 2 --json
+cursor-use job pull <job-id> --out <local-dir> --archive --json
 cursor-use pool acquire --env <env-name> --min 1 --max 4 --owner-id <owner> --keep-warm 15m --tier cheap --json
 cursor-use pool acquire --env <env-name> --min 1 --max 1 --owner-id <owner> --export-descriptor --json
 cursor-use pool status --json
@@ -177,6 +181,9 @@ cursor-use stats --days 30 --remote --json
 - **Cross-Platform Uncompressed Artifact Sharding (`artifacts bundle push | pull`)**:
   - Inside Linux or macOS Cloud VMs, `cursor-use artifacts bundle push --src <dir-or-file> --dest /opt/cursor/artifacts --name <name> [--chunk-mb 90]` streams files directly into uncompressed POSIX USTAR `.tar.part00/.part01...` shards (avoiding wasteful double compression on media/archives and stripping macOS `._*` / `.DS_Store` noise) and atomically commits `<name>.bundle.json` (whole-stream `tarSha256` + per-part `sha256` and `bytes`) last.
   - On the client, `cursor-use artifacts bundle pull --agent-id <bc-id> --name <name> --dest <local-dir>` downloads parts concurrently (`512 MiB` / `900s` default per part, transient retry with exponential backoff), verifies per-part and whole-archive `SHA-256`, extracts safely with path-traversal/symlink guards, and unconditionally cleans `.dl-*` staging directories.
+- **Detached Single-Turn Exit-0 Batch Jobs (`cursor-use job submit | status | resume | pull | ls | cancel`)**:
+  - `cursor-use job submit --env <env> [--tier cheap] [--push <dir>] --cmd "<cmd>" [--drain-after 40m]` wraps deterministic workloads in a POSIX / Bash `3.2.57` safe single-turn `exit 0` entrypoint (`unset CURSOR_API_KEY`, zero autonomous cloud self-chaining, automatic `cursor-ephemeral.env` `0700` `tmpfs` hydration, automatic `>90 MiB` `.tar.partNN` bundling, and atomic `job_result.json` recording the true `exitCode`).
+  - Long workloads drain cleanly at `--drain-after` into `paused_epoch`; supervisors explicitly continue on the same `agentId` via `cursor-use job resume <job-id> [--max-epochs N]` (re-hydrating `0700` `tmpfs` on macOS disk-only wake) and retrieve verified outputs via `cursor-use job pull <job-id> --out <dir> [--archive]`.
 - **Multi-Platform Warm VM Pools & Zero-Key Slot Descriptors (`cursor-use pool acquire | release | status | ls`)**:
   - `cursor-use pool acquire --env <common|tts|env-macos> --min <n> --max <m> [--owner-id <owner>] [--keep-warm 15m] [--tier cheap] [--include-self]` claims `HOT_IDLE`/`IDLE_WARM` (and wakes `FROZEN`) slots atomically in SQLite before cold-booting new instances, differentiates Linux `ram_and_disk` vs. macOS `disk_only` wake self-healing (`0700` `tmpfs` and Tailscale IP rotation re-resolution), and returns verified `cursor-use.pool.descriptor.v1` zero-key slot descriptors in `data.slots` (`--export-descriptor` also exposes singular `data.descriptor` when `slots.length === 1`).
   - Control-plane credentials (`CURSOR_API_KEY`) are required when `pool acquire` cold-launches or provider-wakes a VM and when `pool release --archive` archives an Agent; consuming exported `cursor-use.pool.descriptor.v1` descriptors on a zero-key worker host or inspecting the local ledger via `pool status --no-sync` requires zero API credentials.

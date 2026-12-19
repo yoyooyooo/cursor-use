@@ -18,6 +18,7 @@ import {
   DEFAULT_BUNDLE_PULL_RETRIES,
   DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS,
 } from "./artifact-bundle.ts";
+import * as jobOps from "./job.ts";
 import * as poolOps from "./pool.ts";
 import { QuotaStore, type QuotaBarId } from "./quota.ts";
 import { ModelParam } from "./schemas.ts";
@@ -539,6 +540,138 @@ const statsCommand = Command.make("stats", {
   Command.withDescription("Summarize local receipt token/cost telemetry and optional remote account usage."),
 );
 
+const jobIdArg = Argument.string("job-id").pipe(Argument.optional);
+const jobListSubcommand = (subName: string) => Command.make(subName, {
+  state: optionalString("state").pipe(Flag.withDescription("Filter by job state (submitted | running | paused_epoch | succeeded | failed | pulled | cancelled | archived).")),
+  limit: Flag.integer("limit").pipe(Flag.withDefault(20)),
+}, (args) => respond(jobOps.jobList({
+  state: optional(args.state),
+  limit: args.limit,
+}))).pipe(Command.withDescription("List detached single-turn cloud batch jobs recorded in local SQLite state."));
+
+const jobCommand = Command.make("job").pipe(
+  Command.withDescription("Detached single-turn Exit-0 cloud batch runner with bounded epoch checkpointing and verified bundle pull."),
+  Command.withSubcommands([
+    Command.make("submit", {
+      cmd: Flag.string("cmd").pipe(Flag.withDescription("Deterministic POSIX/Bash command to execute inside the single-turn Exit-0 wrapper.")),
+      env: optionalString("env"),
+      repo: optionalString("repo"),
+      ref: optionalString("ref"),
+      pr: optionalString("pr"),
+      repos: optionalString("repos-file"),
+      scratch: Flag.boolean("scratch"),
+      tier: optionalString("tier").pipe(Flag.withDescription("Low-cost quota tier guard (default: cheap; never escalates to @worker).")),
+      model: optionalString("model"),
+      push: optionalString("push").pipe(Flag.withDescription("Local directory to stage into job workspace before executing --cmd.")),
+      artifacts: optionalString("artifacts").pipe(Flag.withDescription(`Remote artifacts directory (default: ${DEFAULT_ARTIFACTS_DIR}).`)),
+      bundleName: optionalString("bundle-name").pipe(Flag.withDescription("Logical bundle name when outputs are sharded into .tar.partNN.")),
+      chunkMb: Flag.integer("chunk-mb").pipe(Flag.withDefault(DEFAULT_BUNDLE_CHUNK_MB), Flag.withDescription("Uncompressed shard ceiling in MiB (default: 90).")),
+      drainAfter: optionalString("drain-after").pipe(Flag.withDescription("Bounded compute window before graceful checkpoint drain (e.g. 40m, 120s; default: 40m).")),
+      maxEpochs: Flag.integer("max-epochs").pipe(Flag.withDefault(1), Flag.withDescription("Maximum supervisor-resumable epochs (default: 1).")),
+      requestId: optionalString("request-id"),
+      wait: Flag.boolean("wait").pipe(Flag.withDescription("Wait synchronously for the single-turn run to finish.")),
+      timeout: waitTimeout,
+      interval: waitInterval,
+      dryRun: Flag.boolean("dry-run"),
+    }, (args) => respond(Effect.gen(function* () {
+      const repos = yield* readJson(args.repos, Schema.Array(Schema.Struct({
+        url: Schema.String,
+        startingRef: Schema.optional(Schema.String),
+        prUrl: Schema.optional(Schema.String),
+      })));
+      return yield* jobOps.jobSubmit({
+        command: args.cmd,
+        env: optional(args.env),
+        repo: optional(args.repo),
+        ref: optional(args.ref),
+        pr: optional(args.pr),
+        repos,
+        scratch: args.scratch,
+        tier: optional(args.tier),
+        model: optional(args.model),
+        pushDir: optional(args.push),
+        artifactsDir: optional(args.artifacts),
+        bundleName: optional(args.bundleName),
+        chunkMb: args.chunkMb,
+        drainAfter: optional(args.drainAfter),
+        maxEpochs: args.maxEpochs,
+        requestId: optional(args.requestId),
+        wait: args.wait,
+        timeoutSeconds: optional(args.timeout),
+        intervalSeconds: optional(args.interval),
+        dryRun: args.dryRun,
+      });
+    }))).pipe(Command.withDescription("Submit a detached single-turn Exit-0 cloud batch job without autonomous self-chaining.")),
+    Command.make("status", {
+      positionalJobId: jobIdArg,
+      jobId: optionalString("job-id"),
+      requestId: optionalString("request-id"),
+      noRefresh: Flag.boolean("no-refresh").pipe(Flag.withDescription("Read cached local job state without polling remote API.")),
+    }, (args) => respond(jobOps.jobStatus({
+      jobId: optional(args.jobId) ?? optional(args.positionalJobId),
+      requestId: optional(args.requestId),
+      refresh: !args.noRefresh,
+    }))).pipe(Command.withDescription("Inspect job state and restore true deterministic exitCode from job_result.json.")),
+    Command.make("resume", {
+      positionalJobId: jobIdArg,
+      jobId: optionalString("job-id"),
+      requestId: optionalString("request-id"),
+      maxEpochs: Flag.integer("max-epochs").pipe(Flag.optional, Flag.withDescription("Authorize additional epoch ceiling (1-64).")),
+      drainAfter: optionalString("drain-after"),
+      wait: Flag.boolean("wait"),
+      timeout: waitTimeout,
+      interval: waitInterval,
+      dryRun: Flag.boolean("dry-run"),
+    }, (args) => respond(Effect.gen(function* () {
+      const idVal = optional(args.jobId) ?? optional(args.positionalJobId);
+      if (!idVal) return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "Provide <jobId> or --job-id for `job resume`." }));
+      return yield* jobOps.jobResume({
+        jobId: idVal,
+        requestId: optional(args.requestId),
+        maxEpochs: optional(args.maxEpochs),
+        drainAfter: optional(args.drainAfter),
+        wait: args.wait,
+        timeoutSeconds: optional(args.timeout),
+        intervalSeconds: optional(args.interval),
+        dryRun: args.dryRun,
+      });
+    }))).pipe(Command.withDescription("Supervisor-driven epoch continuation on the same agentId (with macOS tmpfs re-hydration).")),
+    Command.make("pull", {
+      positionalJobId: jobIdArg,
+      jobId: optionalString("job-id"),
+      out: optionalString("out").pipe(Flag.withDescription("Local destination directory for job outputs and logs.")),
+      dest: optionalString("dest").pipe(Flag.withDescription("Alias for --out.")),
+      concurrency: Flag.integer("concurrency").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_CONCURRENCY)),
+      maxBytes: Flag.integer("max-bytes").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_MAX_BYTES)),
+      timeout: Flag.integer("timeout").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS)),
+      retries: Flag.integer("retries").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_RETRIES)),
+      archive: Flag.boolean("archive").pipe(Flag.withDescription("Archive the Cloud Agent only after verified SHA-256 artifact pull.")),
+    }, (args) => respond(Effect.gen(function* () {
+      const outDir = optional(args.out) ?? optional(args.dest);
+      if (!outDir) return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "Provide --out <dir> for `job pull`." }));
+      return yield* jobOps.jobPull({
+        jobId: optional(args.jobId) ?? optional(args.positionalJobId),
+        outDir,
+        concurrency: args.concurrency,
+        maxBytes: args.maxBytes,
+        timeoutSeconds: args.timeout,
+        retries: args.retries,
+        archive: args.archive,
+      });
+    }))).pipe(Command.withDescription("Pull job_result.json, run.log, and verified .tar.partNN bundles into a local directory.")),
+    jobListSubcommand("ls"),
+    jobListSubcommand("list"),
+    Command.make("cancel", {
+      positionalJobId: jobIdArg,
+      jobId: optionalString("job-id"),
+      archive: Flag.boolean("archive"),
+    }, (args) => respond(jobOps.jobCancel({
+      jobId: optional(args.jobId) ?? optional(args.positionalJobId),
+      archive: args.archive,
+    }))).pipe(Command.withDescription("Cancel an active detached job run and optionally archive the agent.")),
+  ]),
+);
+
 const poolStatusSubcommand = (subName: string) => Command.make(subName, {
   env: optionalString("env"),
   state: optionalString("state").pipe(Flag.withDescription("Filter by slot state (HOT_IDLE | IDLE_WARM | LEASED | FROZEN | ARCHIVED | DEAD).")),
@@ -1033,6 +1166,7 @@ const command = rootCommand.pipe(
     Command.make("usage", { agentId: id, runId: optionalString("run-id") }, (args) => respond(operations.usage(args.agentId, optional(args.runId)))),
     statsCommand,
     quotaCommand,
+    jobCommand,
     poolCommand,
     Command.make("projects").pipe(Command.withSubcommands([
       Command.make("list", {}, () => Effect.fail(new Fault({ code: "UNSUPPORTED", message: "Native Projects operations are out of cursor-use scope. Repositories and environment groups are not Projects.", details: { url: "https://cursor.com/docs/agent/projects" } }))),
