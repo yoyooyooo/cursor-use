@@ -359,14 +359,8 @@ export function launch(input: LaunchInput) {
   return Effect.gen(function* () {
     const { body, modelPlan: initialPlan, lowCostTier } = yield* validate(() => resolveLaunchPlan(input));
     const quotaOpt = yield* Effect.serviceOption(QuotaStore);
-    let modelPlan = initialPlan;
-    if (lowCostTier !== undefined && modelPlan !== undefined && Option.isSome(quotaOpt)) {
-      const liveReport = yield* quotaOpt.value.inspect();
-      const filtered = yield* validate(() => filterPlanForLowCostTier(modelPlan!, lowCostTier, liveReport));
-      modelPlan = filtered.filteredPlan;
-    }
-    const fingerprintPayload = modelPlan
-      ? { ...body, modelSelection: { requested: modelPlan.requested, candidates: initialPlan?.candidates ?? modelPlan.candidates } }
+    const fingerprintPayload = initialPlan
+      ? { ...body, modelSelection: { requested: initialPlan.requested, candidates: initialPlan.candidates } }
       : body;
     const me = yield* whoami();
     const candidate = yield* validate(() => newReceipt({
@@ -382,6 +376,13 @@ export function launch(input: LaunchInput) {
     }));
     const existing = yield* existingReceipt(candidate);
     if (existing && existing.state !== "prepared") return yield* reconcileReceipt(existing);
+
+    let modelPlan = initialPlan;
+    if (lowCostTier !== undefined && modelPlan !== undefined && Option.isSome(quotaOpt)) {
+      const liveReport = yield* quotaOpt.value.inspect();
+      const filtered = yield* validate(() => filterPlanForLowCostTier(modelPlan!, lowCostTier, liveReport));
+      modelPlan = filtered.filteredPlan;
+    }
 
     let modelChoices: ReadonlyArray<ResolvedModelChoice | undefined> = [undefined];
     if (modelPlan) {
@@ -415,21 +416,40 @@ export function launch(input: LaunchInput) {
     let chosenModelId: string | undefined;
     const dispatchWithQuotaFallback = Effect.gen(function* () {
       const exhaustedBars: string[] = [];
+      const locallyTrippedBars = new Set<string>();
       for (let i = 0; i < modelChoices.length; i++) {
+        const currentChoice = modelChoices[i];
+        if (lowCostTier !== undefined && currentChoice) {
+          const candidateBar = classifyModelQuotaBar(currentChoice.id);
+          if ((candidateBar === "bar1" || candidateBar === "bar2") && locallyTrippedBars.has(candidateBar)) {
+            exhaustedBars.push(`${candidateBar}:${currentChoice.id}(skipped-tripped)`);
+            if (i + 1 < modelChoices.length) continue;
+            return yield* Effect.fail(new Fault({
+              code: "QUOTA_EXHAUSTED",
+              message: `All eligible low-cost candidates for --tier ${lowCostTier} exhausted (${exhaustedBars.join(", ")}); refusing escalation to high-cost @worker tier.`,
+              status: 402,
+              uncertain: false,
+              providerCode: "quota_exceeded",
+              retryAfterSeconds: 300,
+              nextStep: "inspect-or-reset-quota-bars",
+              details: { tier: lowCostTier, allowEscalationToWorker: false, exhaustedCandidates: exhaustedBars },
+            }));
+          }
+        }
         if (i > 0) {
           receipt = yield* store.update(receipt.requestId, {
             state: "dispatching",
             agentId: `bc-${randomUUID()}`,
           });
         }
-        const currentChoice = modelChoices[i];
+        const attemptStartedMs = Date.now();
         const outcome = yield* Effect.result(attemptChoice(currentChoice, receipt));
         if (outcome._tag === "Success") {
           chosenModelId = outcome.success.resolvedModelId;
           if (chosenModelId && Option.isSome(quotaOpt)) {
             const barCls = classifyModelQuotaBar(chosenModelId);
             if (barCls === "bar1" || barCls === "bar2") {
-              yield* Effect.ignore(quotaOpt.value.recordSuccess(barCls, chosenModelId));
+              yield* Effect.ignore(quotaOpt.value.recordSuccess(barCls, chosenModelId, attemptStartedMs));
             }
           }
           return outcome.success.created;
@@ -439,6 +459,7 @@ export function launch(input: LaunchInput) {
         if (quotaExhausted && err.uncertain === false && currentChoice) {
           const barCls = classifyModelQuotaBar(currentChoice.id);
           if (barCls === "bar1" || barCls === "bar2") {
+            locallyTrippedBars.add(barCls);
             exhaustedBars.push(`${barCls}:${currentChoice.id}`);
             if (Option.isSome(quotaOpt)) {
               yield* Effect.ignore(quotaOpt.value.tripBar({

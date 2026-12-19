@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Context, Effect, Layer, Schedule } from "effect";
+import { tryLoadQuotaConfigSync } from "./config.ts";
 import { assertInput, Fault } from "./errors.ts";
 import type { ModelSelectionPlan, ResolvedCandidate } from "./model-roles.ts";
 
@@ -86,7 +87,7 @@ export function classifyModelQuotaBar(modelId: string): ModelQuotaClass {
   if (/^composer(?:[-._/]|$)/.test(normalized)) {
     return "bar1";
   }
-  if (/(?:haiku|luna|flash|mini|nano|small|lite)(?:[-._/:0-9]|$)/.test(normalized)) {
+  if (/(?:^|[-._/:])(?:haiku|luna|flash|mini|nano|small|lite)(?:[-._/:0-9]|$)/.test(normalized)) {
     return "bar2";
   }
   return "premium";
@@ -99,7 +100,6 @@ export function inferLowCostTier(explicitTier: string | undefined, requestedMode
       '--tier must be one of "cheap", "tiny", or "auto".',
     );
     if (explicitTier === "cheap" || explicitTier === "tiny") return explicitTier;
-    return undefined;
   }
   if (!requestedModel) return undefined;
   const head = requestedModel.trim().split(":")[0];
@@ -200,7 +200,7 @@ export class QuotaStore extends Context.Service<QuotaStore, {
     readonly cooldownSeconds?: number | undefined;
     readonly nowMs?: number | undefined;
   }) => Effect.Effect<QuotaReport, Fault>;
-  readonly recordSuccess: (bar: QuotaBarId, modelId: string, nowMs?: number) => Effect.Effect<void, Fault>;
+  readonly recordSuccess: (bar: QuotaBarId, modelId: string, startedAtMs?: number, nowMs?: number) => Effect.Effect<void, Fault>;
   readonly resetBars: (target: QuotaBarId | "all", nowMs?: number) => Effect.Effect<QuotaReport, Fault>;
   readonly acquireRateSlot: (method: string, path: string, nowMs?: number) => Effect.Effect<RateLimiterSnapshot, Fault>;
 }>()("cursor-use/QuotaStore") {}
@@ -393,18 +393,25 @@ export function makeQuotaStore(directory: string, config: QuotaLimitsConfig = {}
       `).run(input.bar, nowMs, cooldownUntilMs, input.errorCode ?? "quota_exceeded", input.modelId ?? null, nowIso);
       return buildReport(db, nowMs);
     }).immediate()),
-    recordSuccess: (bar, modelId, nowMs = Date.now()) => using((db) => db.transaction(() => {
+    recordSuccess: (bar, modelId, startedAtMs, nowMs = Date.now()) => using((db) => db.transaction(() => {
       const nowIso = new Date(nowMs).toISOString();
+      const cutoffMs = startedAtMs ?? nowMs;
       db.query(`
         INSERT INTO quota_bars (bar_id, status, tripped_at_ms, cooldown_until_ms, last_error_code, last_model_id, trip_count, success_count, updated_at)
         VALUES (?, 'healthy', NULL, NULL, NULL, ?, 0, 1, ?)
         ON CONFLICT(bar_id) DO UPDATE SET
-          status = 'healthy',
-          cooldown_until_ms = NULL,
+          status = CASE
+            WHEN quota_bars.status = 'tripped' AND COALESCE(quota_bars.tripped_at_ms, 0) > ? THEN quota_bars.status
+            ELSE 'healthy'
+          END,
+          cooldown_until_ms = CASE
+            WHEN quota_bars.status = 'tripped' AND COALESCE(quota_bars.tripped_at_ms, 0) > ? THEN quota_bars.cooldown_until_ms
+            ELSE NULL
+          END,
           last_model_id = excluded.last_model_id,
           success_count = quota_bars.success_count + 1,
           updated_at = excluded.updated_at
-      `).run(bar, modelId, nowIso);
+      `).run(bar, modelId, nowIso, cutoffMs, cutoffMs);
     }).immediate()),
     resetBars: (target, nowMs = Date.now()) => using((db) => db.transaction(() => {
       const nowIso = new Date(nowMs).toISOString();
@@ -431,19 +438,11 @@ export function makeQuotaStore(directory: string, config: QuotaLimitsConfig = {}
           }
           const cleanPath = path.split("?")[0] ?? path;
           db.query("INSERT INTO api_rate_window (ts_ms, method, endpoint) VALUES (?, ?, ?)").run(nowMs, method, cleanPath);
-          const nextUsedMin = snapshot.usedLastMinute + 1;
-          const nextUsedHour = snapshot.usedLastHour + 1;
+          const post = readRateSnapshot(db, nowMs);
           return {
             acquired: true as const,
             waitMs: 0,
-            snapshot: {
-              ...snapshot,
-              usedLastMinute: nextUsedMin,
-              remainingMinute: Math.max(0, perMinuteLimit - nextUsedMin),
-              usedLastHour: nextUsedHour,
-              remainingHour: Math.max(0, perHourLimit - nextUsedHour),
-              nextSlotAvailableInSec: 0,
-            },
+            snapshot: post.snapshot,
           };
         }).immediate());
         if (attempt.acquired) {
@@ -470,4 +469,4 @@ export function makeQuotaStore(directory: string, config: QuotaLimitsConfig = {}
 
 export const defaultStateDir = () => process.env.CURSOR_USE_STATE_DIR ?? join(homedir(), ".local", "state", "cursor-use");
 
-export const QuotaStoreLive = Layer.sync(QuotaStore, () => makeQuotaStore(defaultStateDir()));
+export const QuotaStoreLive = Layer.sync(QuotaStore, () => makeQuotaStore(defaultStateDir(), tryLoadQuotaConfigSync()));

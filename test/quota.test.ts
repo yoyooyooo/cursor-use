@@ -9,10 +9,12 @@ import { resolveLaunchPlan } from "../src/launch-input.ts";
 import * as operations from "../src/operations.ts";
 import {
   classifyModelQuotaBar,
+  inferLowCostTier,
   makeQuotaStore,
   QuotaStore,
 } from "../src/quota.ts";
 import { makeReceiptStore, ReceiptStore } from "../src/receipts.ts";
+import { chooseVmDefaultModel } from "../src/vm.ts";
 
 describe("dual quota-bar circuit breaker, non-escalation guard & SQLite token bucket", () => {
   test("classifies proprietary bar1, non-proprietary low-cost bar2, and premium coding models", () => {
@@ -21,9 +23,15 @@ describe("dual quota-bar circuit breaker, non-escalation guard & SQLite token bu
     expect(classifyModelQuotaBar("claude-haiku-5-5")).toBe("bar2");
     expect(classifyModelQuotaBar("gpt-6-luna")).toBe("bar2");
     expect(classifyModelQuotaBar("deepseek-v41-flash-1017")).toBe("bar2");
+    expect(classifyModelQuotaBar("gemini-2.5-flash")).toBe("bar2");
+    expect(classifyModelQuotaBar("gemini-3-pro")).toBe("premium");
+    expect(classifyModelQuotaBar("gemini-2.5-pro")).toBe("premium");
     expect(classifyModelQuotaBar("grok-4.7")).toBe("premium");
     expect(classifyModelQuotaBar("claude-opus-4-6")).toBe("premium");
     expect(classifyModelQuotaBar("claude-sonnet-4-6")).toBe("premium");
+    expect(inferLowCostTier("auto", "@cheap")).toBe("cheap");
+    expect(inferLowCostTier("auto", "@tiny:low")).toBe("tiny");
+    expect(chooseVmDefaultModel(undefined, { version: 2, modelRoles: { cheap: ["composer-2.5"], tiny: ["claude-haiku-5-5"] } }, "tiny")).toBe("@tiny");
   });
 
   test("resolveLaunchPlan blocks silent escalation from --tier cheap/tiny to @worker premium models", () => {
@@ -157,6 +165,22 @@ describe("dual quota-bar circuit breaker, non-escalation guard & SQLite token bu
       expect(snapAfterFirst.bars.bar1.tripCount).toBe(1);
       expect(snapAfterFirst.bars.bar2.status).toBe("healthy");
       expect(snapAfterFirst.bars.bar2.successCount).toBe(1);
+
+      // Replaying an already-submitted requestId succeeds even if both bars later trip!
+      await Effect.runPromise(quotaStore.tripBar({ bar: "bar2", modelId: "claude-haiku-5-5", errorCode: "quota_exceeded" }));
+      const replayed = await Effect.runPromise(
+        operations.launch({
+          prompt: "first cheap job",
+          scratch: true,
+          tier: "cheap",
+          modelRoles: {
+            cheap: ["composer-2.5", "claude-haiku-5-5", "grok-4.7"],
+          },
+          requestId: "req-quota-1",
+        }).pipe(Effect.provide(layer)),
+      );
+      expect("replayed" in replayed && replayed.replayed).toBe(true);
+      await Effect.runPromise(quotaStore.resetBars("bar2"));
 
       // Second launch while bar1 is tripped: skips composer-2.5 immediately; when bar2 also 402s, fails with QUOTA_EXHAUSTED and NEVER calls grok-4.7!
       attemptedModels.length = 0;
