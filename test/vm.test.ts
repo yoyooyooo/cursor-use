@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -57,11 +58,13 @@ function makeMockVmHarness(options: {
   readonly initialAgentStatus?: string;
   readonly legacyProbeFormat?: boolean;
   readonly vmRemoteUser?: string;
+  readonly vmRemoteUserRejectStderr?: string;
   readonly emptySseEvents?: boolean;
 } = {}) {
   const home = options.home ?? mkdtempSync(join(tmpdir(), "cursor-use-vm-home-"));
   const stateDir = mkdtempSync(join(tmpdir(), "cursor-use-vm-state-"));
   const store = makeReceiptStore(stateDir);
+  let sshReachableState = options.sshReachable ?? true;
 
   const remoteFiles = new Map<string, Map<string, string>>();
   const ensureHostFiles = (host: string) => {
@@ -298,11 +301,11 @@ function makeMockVmHarness(options: {
       if (!disableMux && staleMuxMode === "timeout") {
         return yield* Effect.fail(new Fault({ code: "WAIT_TIMEOUT", message: "Local command execution timed out." }));
       }
-      if (options.sshReachable === false || options.unreachableHosts?.includes(host)) {
+      if (!sshReachableState || options.unreachableHosts?.includes(host)) {
         return { exitCode: 255, stdout: "", stderr: "Connection timed out" };
       }
       if (options.vmRemoteUser && user !== options.vmRemoteUser) {
-        return { exitCode: 255, stdout: "", stderr: `${user}@${host}: Permission denied (publickey).` };
+        return { exitCode: 255, stdout: "", stderr: options.vmRemoteUserRejectStderr ?? `${user}@${host}: Permission denied (publickey).` };
       }
       const files = ensureHostFiles(host);
       // Probe script (v0.5.0 dual-file format or legacy v0.4.0 fallback)
@@ -486,6 +489,7 @@ function makeMockVmHarness(options: {
     setNextWakeHostOverride: (ip: string | undefined) => { nextWakeHostOverride = ip; },
     setAgentStatus: (s: string) => { agentStatus = s; },
     setStaleMuxMode: (m: "off" | "exit255" | "timeout") => { staleMuxMode = m; },
+    setSshReachable: (v: boolean) => { sshReachableState = v; },
     setTransientBlackoutProbes: (n: number) => { transientBlackoutProbesRemaining = n; },
     enqueueRsyncResult: (res: { exitCode: number; stderr?: string }) => { rsyncExitQueue.push(res); },
     getLatestIds: () => ({ agentId: latestAgentId, runId: latestRunId }),
@@ -2494,9 +2498,13 @@ test("v0.7.0: dual-platform ubuntu/lume SSH discovery & stickiness, vm exec --de
   const h = makeMockVmHarness({
     home,
     vmRemoteUser: "lume",
+    vmRemoteUserRejectStderr: 'tailscale: failed to look up local user "ubuntu" \nConnection closed by 100.88.2.21 port 22\n',
     peers: [{ ip: "100.88.2.21", hostName: "macos-cloud-vm01", online: true, tags: ["tag:cursor-cloud"] }],
     vmActualHost: "100.88.2.21",
   });
+  const darwinPrompt = buildVmLeasePrompt({ nonce: "11111111-2222-3333-4444-555555555555", ttlSeconds: 1800, environmentName: "env-macos" });
+  expect(darwinPrompt).toContain("/private/tmp/cursor-tailscale/tailscaled.sock");
+  expect(darwinPrompt).toContain("/var/run/tailscaled.socket");
 
   await expect(h.run(vmUp({ env: "env-macos", timeoutSeconds: 901 }))).rejects.toMatchObject({ code: "INVALID_INPUT" });
 
@@ -2575,6 +2583,8 @@ test("v0.7.0: dual-platform ubuntu/lume SSH discovery & stickiness, vm exec --de
     home,
     sshReachable: false,
     emptySseEvents: true,
+    vmRemoteUser: "lume",
+    vmRemoteUserRejectStderr: 'tailscale: failed to look up local user "ubuntu"',
   });
   await expect(
     slowHarness.run(vmUp({ scratch: true, timeoutSeconds: 10, requestId: "req-v070-slow-1" })),
@@ -2585,6 +2595,33 @@ test("v0.7.0: dual-platform ubuntu/lume SSH discovery & stickiness, vm exec --de
       timeoutSeconds: 10,
       mayStillBecomeReady: true,
     },
+  });
+
+  const bootEpoch = slowHarness.getNowEpoch() - 2;
+  const replayHash = createHash("sha256").update("vm-lease:req-v070-slow-1").digest("hex");
+  const replayNonce = `${replayHash.slice(0, 8)}-${replayHash.slice(8, 12)}-${replayHash.slice(12, 16)}-${replayHash.slice(16, 20)}-${replayHash.slice(20, 32)}`;
+  slowHarness.setNowEpoch(bootEpoch + 120);
+  slowHarness.setSshReachable(true);
+  slowHarness.peers.push({ ip: "100.90.99.0", hostName: "cursor-cloud-macos-replay", online: true, tags: ["tag:cursor-cloud"] });
+  const replayFiles = slowHarness.ensureHostFiles("100.90.99.0");
+  replayFiles.set("/tmp/cursor-use-lease.expires", `${bootEpoch + 1800}`);
+  replayFiles.set("/tmp/cursor-use-lease.json", JSON.stringify({
+    version: 1,
+    nonce: replayNonce,
+    agentId: "",
+    requestId: "req-v070-slow-1",
+    host: "100.90.99.0",
+    hostname: "Apple-Virtual-Machine-1.local",
+    user: "lume",
+    startedAtEpoch: bootEpoch,
+    expiresAtEpoch: bootEpoch + 1800,
+    ttlSeconds: 1800,
+  }));
+  const adoptedReplay = await slowHarness.run(vmUp({ scratch: true, timeoutSeconds: 10, requestId: "req-v070-slow-1" }));
+  expect(adoptedReplay).toMatchObject({
+    host: "100.90.99.0",
+    sshUser: "lume",
+    transport: "ssh",
   });
 
   rmSync(home, { recursive: true, force: true });
