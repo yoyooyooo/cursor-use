@@ -65,7 +65,7 @@
 | artifacts list / url | --agent-id，url 另需 --path | 列出 Agent 产物或获取临时下载 URL |
 | artifacts download | --agent-id, --path, --output, --sha256, --max-bytes, --timeout | 下载到新文件，计算并可核对 SHA-256，不覆盖已有文件 |
 | artifacts bundle push / pull | push: --src, --dest, --name, --chunk-mb；pull: --agent-id, --name, --dest, --concurrency | 跨平台非压缩 `90 MiB` POSIX USTAR `.tar.partNN` 流式分卷与并发 SHA-256 校验拉取 |
-| pool acquire / release / status / ls | acquire: --env, --min, --max, --keep-warm, --include-self, --export-descriptor, --format json\|ndjson | 多平台温池原子抢锁捡拾、Linux/macOS 差异化唤醒自愈、`Slot 0` 自算防自锁与无钥槽位描述符导出 |
+| pool acquire / release / status / ls | acquire: --env, --min, --max, --keep-warm, --include-self, --export-descriptor, --format json\|ndjson | 多平台温池原子抢锁捡拾、Linux/macOS 差异化唤醒自愈、`Slot 0` 自算防自锁与无钥槽位描述符导出（`--format ndjson` 仅逐行输出裸 `PoolLifecycleEvent` JSON 事件而不附加 `{ok:true,data:...}` 信封，`--dry-run` 且无 `Slot 0` 时可为空输出，消费方以退出码 `0` 判定成功） |
 | projects list | 无 | 明确返回 UNSUPPORTED，不返回伪造空列表 |
 
 ## 创建与续派输入

@@ -94,6 +94,21 @@ export function formatErrorEnvelope(fault: Fault): ErrorRecoveryEnvelope {
   } else if (fault.code === "POOL_LEASE_CONFLICT") {
     retryable = false;
     hints.push("Supply a fresh --request-id when acquiring a new warm-pool lease after a previous lease expired or released.");
+  } else if (fault.code === "POOL_LEASE_EXPIRED") {
+    retryable = true;
+    pollAfterSec = pollAfterSec ?? 1;
+    hints.push("The claimed pool lease expired before post-claim verification completed; retry with a fresh --request-id or larger --ttl.");
+  } else if (fault.code === "POOL_RESERVATION_UNCERTAIN") {
+    retryable = false;
+    nextCommand = "cursor-use receipts list --state unknown --json";
+    hints.push("A prior cold-launch reservation with this --request-id ended with an uncertain provider outcome; reconcile receipts before retrying.");
+  } else if (fault.code === "POOL_RELEASE_FAILED") {
+    retryable = true;
+    pollAfterSec = pollAfterSec ?? 5;
+    hints.push("One or more remote VM release actions did not confirm; unconfirmed leases remain active so you can safely retry `cursor-use pool release`.");
+  } else if (fault.code === "POOL_SELF_IDENTITY_UNKNOWN") {
+    retryable = false;
+    hints.push("Running inside a Cloud VM without a verified CURSOR_AGENT_ID; refusing `pool release --archive` to prevent archiving the calling sandbox.");
   } else if (fault.code === "POOL_WAKE_FAILED") {
     retryable = true;
     pollAfterSec = pollAfterSec ?? 10;

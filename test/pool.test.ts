@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,9 @@ import { Fault } from "../src/errors.ts";
 import * as operations from "../src/operations.ts";
 import {
   assertZeroKeyDescriptor,
+  buildDeterministicPoolVmName,
+  buildFencedWarmReleaseScript,
+  buildPoolSlotHealScript,
   makePoolStore,
   PoolStore,
   poolAcquire,
@@ -20,6 +24,17 @@ import {
 import { makeQuotaStore, QuotaStore } from "../src/quota.ts";
 import { makeReceiptStore, ReceiptStore } from "../src/receipts.ts";
 import { VmTransport } from "../src/vm.ts";
+
+function assertValidPosixAndBashSyntax(script: string) {
+  const shRes = spawnSync("/bin/sh", ["-n"], { input: script, encoding: "utf8" });
+  if (shRes.status !== 0) {
+    throw new Error(`/bin/sh -n failed (${shRes.status}): ${shRes.stderr}\nScript:\n${script}`);
+  }
+  const bashRes = spawnSync("/bin/bash", ["-n"], { input: script, encoding: "utf8" });
+  if (bashRes.status !== 0) {
+    throw new Error(`/bin/bash -n failed (${bashRes.status}): ${bashRes.stderr}\nScript:\n${script}`);
+  }
+}
 
 describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descriptors", () => {
   test("assertZeroKeyDescriptor enforces cursor-use.pool.descriptor.v1 schema and blocks any secret leakage", () => {
@@ -51,6 +66,37 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
     expect(() =>
       assertZeroKeyDescriptor({ ...clean, requestId: "leak-my-secret-token-xyz" }, "my-secret-token-xyz"),
     ).toThrow();
+    // Quote-containing secret cannot evade detection via JSON escaping
+    expect(() =>
+      assertZeroKeyDescriptor({ ...clean, requestId: 'prefix-sec"ret-val' }, 'sec"ret'),
+    ).toThrow();
+
+    // Deterministic vmName stays <= 63 chars even for overly long environment names
+    const longEnv = "very-long-environment-name-exceeding-sixty-three-characters-limit-alpha-beta";
+    const n1 = buildDeterministicPoolVmName(longEnv, "req-1");
+    const n2 = buildDeterministicPoolVmName(longEnv, "req-1");
+    const n3 = buildDeterministicPoolVmName(longEnv, "req-2");
+    expect(n1).toBe(n2);
+    expect(n1).not.toBe(n3);
+    expect(n1.length).toBeLessThanOrEqual(63);
+
+    // Offline shell syntax checks for generated heal and warm-release scripts on both Linux and macOS
+    assertValidPosixAndBashSyntax(buildPoolSlotHealScript({
+      platform: "macos",
+      ephemeralRoot: "/private/tmp/cursor-ephemeral-501",
+      leaseId: "lease_mac_1",
+      ownerId: "owner-1",
+      expiresAtMs: Date.now() + 600_000,
+      keepSimulator: true,
+    }));
+    assertValidPosixAndBashSyntax(buildPoolSlotHealScript({
+      platform: "linux",
+      ephemeralRoot: "/dev/shm/cursor-slot",
+      leaseId: "lease_lin_1",
+      ownerId: "owner-1",
+      expiresAtMs: Date.now() + 600_000,
+    }));
+    assertValidPosixAndBashSyntax(buildFencedWarmReleaseScript("lease_lin_1", Math.floor(Date.now() / 1000) + 900));
   });
 
   test("concurrent warm-pool claims prevent split-brain double lease, reuse warm slots without minting new bc-* VMs, heal macOS IP rotation, and mark archived agents", async () => {
@@ -134,6 +180,8 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
 
       let agentLaunches = 0;
       const sshCommands: Array<{ host: string; user: string; cmd: string }> = [];
+      let failNextMacReleaseSsh = false;
+      let macHoldPresent = true;
 
       const fakeApi = Layer.succeed(CursorApi, {
         request: (method, path) => Effect.sync(() => {
@@ -143,6 +191,10 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
           if (method === "POST" && path.endsWith("/archive")) {
             const id = path.split("/")[3]!;
             return { id, status: "ARCHIVED" };
+          }
+          if (method === "POST" && path.endsWith("/unarchive")) {
+            const id = path.split("/")[3]!;
+            return { id, status: "FINISHED" };
           }
           throw new Fault({ code: "UNEXPECTED_API", message: `${method} ${path}` });
         }),
@@ -167,12 +219,23 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
           },
         ]),
         sshExec: (req) => Effect.sync(() => {
+          assertValidPosixAndBashSyntax(req.remoteCommand);
           sshCommands.push({ host: req.host, user: req.user, cmd: req.remoteCommand });
           if (req.host === "100.64.0.10") {
             return { exitCode: 255, stdout: "", stderr: "stale IP unreachable" };
           }
+          if (req.host === "100.64.0.99" && req.remoteCommand.includes("HOLD_CONFIRMED")) {
+            if (failNextMacReleaseSsh) {
+              failNextMacReleaseSsh = false;
+              return { exitCode: 255, stdout: "", stderr: "simulated transient SSH drop" };
+            }
+            return { exitCode: 0, stdout: macHoldPresent ? "HOLD_CONFIRMED\n" : "HOLD_MISSING\n", stderr: "" };
+          }
           if (req.remoteCommand.includes("POOL_SLOT_READY")) {
             return { exitCode: 0, stdout: "POOL_SLOT_READY\n", stderr: "" };
+          }
+          if (req.remoteCommand.includes("HOLD_CONFIRMED")) {
+            return { exitCode: 0, stdout: "HOLD_CONFIRMED\n", stderr: "" };
           }
           return { exitCode: 0, stdout: "NOW=1797670000\nHOST=vm\nRSYNC=1\nEXP=\n---JSON---\n{}\n---CURSOR_USE_PERSIST_JSON---\n{}", stderr: "" };
         }),
@@ -205,6 +268,8 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
             max: 1,
             ownerId: "tts-runner",
             priority: "eco",
+            keepWarm: "12m",
+            requestId: "req-tts-1",
             exportDescriptor: true,
             descriptorOut: descFile,
           }).pipe(Effect.provide(testLayer)),
@@ -215,7 +280,70 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
         expect(agentLaunches).toBe(0);
         expect(acqLinux.descriptor?.sshUser).toBe("ubuntu");
         expect(acqLinux.descriptor?.hibernateSemantics).toBe("ram_and_disk");
+        expect(acqLinux.descriptor?.ephemeralRoot).toBe("/dev/shm/cursor-slot");
         expect(JSON.parse(readFileSync(descFile, "utf8")).tailscaleHost).toBe("100.64.1.10");
+
+        // 1b. Replay with same owner & env returns replayed slot; mismatched owner or env fails with POOL_LEASE_CONFLICT
+        const replayedLinux = await Effect.runPromise(
+          poolAcquire({
+            env: "tts",
+            min: 1,
+            max: 1,
+            ownerId: "tts-runner",
+            requestId: "req-tts-1",
+          }).pipe(Effect.provide(testLayer)),
+        );
+        if (replayedLinux.dryRun) throw new Error("expected non-dryRun");
+        expect(replayedLinux.events[0]?.reason).toBe("replayed");
+        await expect(
+          Effect.runPromise(
+            poolAcquire({
+              env: "tts",
+              min: 1,
+              max: 1,
+              ownerId: "other-owner",
+              requestId: "req-tts-1",
+            }).pipe(Effect.provide(testLayer)),
+          ),
+        ).rejects.toMatchObject({ code: "POOL_LEASE_CONFLICT" });
+
+        // 1c. Passive discovery never downgrades LEASED slot to IDLE_WARM and never enrolls unenrolled externally leased VMs
+        await Effect.runPromise(poolStore.discoverSlot({
+          externallyLeased: true,
+          slot: {
+            slotId: "slot-linux001",
+            agentId: "bc-linux001-aaaa-bbbb-cccc-111111111111",
+            envName: "tts",
+            platform: "linux",
+            hibernateSemantics: "ram_and_disk",
+            state: "IDLE_WARM",
+            sshUser: "ubuntu",
+            ephemeralRoot: "/dev/shm/cursor-slot",
+            reposRoot: "/workspace",
+            syncDriver: "rsync",
+            updatedAt: new Date().toISOString(),
+          },
+        }));
+        const leasedCheck = await Effect.runPromise(poolStore.listSlots({ envName: "tts" }));
+        expect(leasedCheck[0]?.state).toBe("LEASED");
+
+        const ignoredExternal = await Effect.runPromise(poolStore.discoverSlot({
+          externallyLeased: true,
+          slot: {
+            slotId: "slot-ext00001",
+            agentId: "bc-ext00001-aaaa-bbbb-cccc-999999999999",
+            envName: "tts",
+            platform: "linux",
+            hibernateSemantics: "ram_and_disk",
+            state: "HOT_IDLE",
+            sshUser: "ubuntu",
+            ephemeralRoot: "/dev/shm/cursor-slot",
+            reposRoot: "/workspace",
+            syncDriver: "rsync",
+            updatedAt: new Date().toISOString(),
+          },
+        }));
+        expect(ignoredExternal).toBeNull();
 
         // 2. Cooperative preemption: high-priority acquire with maxActiveVms=1 preempts active eco lease
         await expect(
@@ -228,16 +356,20 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
               maxActiveVms: 1,
             }).pipe(Effect.provide(testLayer))),
         ).rejects.toMatchObject({ code: "POOL_CAPACITY_EXHAUSTED" });
-        const stAfterPreempt = await Effect.runPromise(poolStatus({ syncLive: false }).pipe(Effect.provide(testLayer)));
+        const stAfterPreempt = await Effect.runPromise(poolStatus({ env: "tts", syncLive: false }).pipe(Effect.provide(testLayer)));
         expect(stAfterPreempt.preemptedLeaseCount).toBe(1);
         expect(stAfterPreempt.events[0]?.type).toBe("DRAINING");
+        // Scoped status for env-macos sees 0 active leases while only tts has an active lease
+        const stScopedMac = await Effect.runPromise(poolStatus({ env: "env-macos", syncLive: false }).pipe(Effect.provide(testLayer)));
+        expect(stScopedMac.activeLeaseCount).toBe(0);
 
-        // Release Linux slot with keep-warm 15m
+        // Release Linux slot omitting --keep-warm -> preserves saved lease keepWarmSeconds (12m = 720s)
         const relLinux = await Effect.runPromise(
-          poolRelease({ ownerId: "tts-runner", keepWarm: "15m" }).pipe(Effect.provide(testLayer)),
+          poolRelease({ ownerId: "tts-runner" }).pipe(Effect.provide(testLayer)),
         );
         expect(relLinux.releasedCount).toBe(1);
         expect(relLinux.archivedCount).toBe(0);
+        expect(relLinux.keepWarmSeconds).toBe(720);
 
         // 3. Acquire macOS slot with stale IP -> auto-resolves rotated Tailscale IP 100.64.0.99 & passes MACOS_KEEP_SIMULATOR=1
         const acqMac = await Effect.runPromise(
@@ -245,6 +377,7 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
             env: "env-macos",
             min: 1,
             max: 1,
+            ownerId: "mac-builder",
             keepSimulator: true,
             exportDescriptor: true,
           }).pipe(Effect.provide(testLayer)),
@@ -255,6 +388,33 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
         expect(acqMac.descriptor?.ephemeralRoot).toBe("/private/tmp/cursor-ephemeral-501");
         expect(sshCommands.some((c) => c.host === "100.64.0.99" && c.cmd.includes("MACOS_KEEP_SIMULATOR=1"))).toBe(true);
 
+        // 3b. Transient SSH failure on macOS release keeps lease active for retry; retry with missing hold reports hot-idle-unconfirmed-hold
+        failNextMacReleaseSsh = true;
+        await expect(
+          Effect.runPromise(poolRelease({ ownerId: "mac-builder", keepWarm: "10m" }).pipe(Effect.provide(testLayer))),
+        ).rejects.toMatchObject({ code: "POOL_RELEASE_FAILED" });
+        expect((await Effect.runPromise(poolStore.listActiveLeases("mac-builder"))).length).toBe(1);
+
+        macHoldPresent = false;
+        const relMacUnconfirmed = await Effect.runPromise(
+          poolRelease({ ownerId: "mac-builder", keepWarm: "10m" }).pipe(Effect.provide(testLayer)),
+        );
+        expect(relMacUnconfirmed.items[0]?.action).toBe("hot-idle-unconfirmed-hold");
+
+        // 3c. Partial multi-slot acquire failure rolls back newly created warm claim instead of leaking an active lease
+        await expect(
+          Effect.runPromise(
+            poolAcquire({
+              env: "tts",
+              min: 2,
+              max: 2,
+              ownerId: "partial-caller",
+              maxActiveVms: 1, // allows claiming 1 warm slot, then blocks 2nd slot -> fails < min=2
+            }).pipe(Effect.provide(testLayer)),
+          ),
+        ).rejects.toMatchObject({ code: "POOL_CAPACITY_EXHAUSTED" });
+        expect((await Effect.runPromise(poolStore.listActiveLeases("partial-caller"))).length).toBe(0);
+
         // 4. Cloud VM Slot-0 anti-self-lock & anti-suicide archive guard
         const acqSelf = await Effect.runPromise(
           poolAcquire({
@@ -262,12 +422,14 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
             min: 2,
             max: 2,
             includeSelf: true,
+            requestId: "req-slot0-combo",
             selfEnv: { CURSOR_AGENT_ID: "bc-self0001-1111-2222-3333-444444444444", CURSOR_SELF_TAILSCALE_IP: "100.64.9.9" },
           }).pipe(Effect.provide(testLayer)),
         );
         expect(acqSelf.slots[0]?.slotId).toBe("slot-0");
         expect(acqSelf.slots[0]?.selfCompute).toBe(true);
         expect(acqSelf.slots[1]?.slotId).toBe("slot-linux001");
+        expect(acqSelf.slots[1]?.requestId).toBe("req-slot0-combo-1");
 
         const relSelf = await Effect.runPromise(
           poolRelease({
@@ -279,12 +441,31 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
         expect(relSelf.selfProtected).toBe(true);
         expect(relSelf.archivedCount).toBe(0);
 
+        // Cloud VM with unverified identity fails closed on `pool release --archive`
+        await expect(
+          Effect.runPromise(
+            poolRelease({
+              ownerId: "local-controller",
+              archive: true,
+              selfEnv: { HOME: join(sandbox, "empty-home") },
+              selfOptions: { cursorOptExists: true },
+            }).pipe(Effect.provide(testLayer)),
+          ),
+        ).rejects.toMatchObject({ code: "POOL_SELF_IDENTITY_UNKNOWN" });
+
         // 5. operations.archiveAgent marks pool slot ARCHIVED automatically
         await Effect.runPromise(
           operations.archiveAgent("bc-linux001-aaaa-bbbb-cccc-111111111111").pipe(Effect.provide(testLayer)),
         );
         const slotsAfterArchive = await Effect.runPromise(poolStore.listSlots({ envName: "tts" }));
         expect(slotsAfterArchive[0]?.state).toBe("ARCHIVED");
+
+        // 6. operations.unarchiveAgent transitions ARCHIVED -> FROZEN so fresh discovery can reuse the slot
+        await Effect.runPromise(
+          operations.unarchiveAgent("bc-linux001-aaaa-bbbb-cccc-111111111111").pipe(Effect.provide(testLayer)),
+        );
+        const slotsAfterUnarchive = await Effect.runPromise(poolStore.listSlots({ envName: "tts" }));
+        expect(slotsAfterUnarchive[0]?.state).toBe("FROZEN");
       } finally {
         process.env.HOME = prevHome;
       }

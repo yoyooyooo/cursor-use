@@ -607,13 +607,22 @@ const poolCommand = Command.make("pool").pipe(
       slotId: optionalString("slot-id"),
       agentId: optionalString("agent-id"),
       ownerId: optionalString("owner-id"),
-      keepWarm: optionalString("keep-warm").pipe(Flag.withDescription("Warm retention window (e.g. 15m, 0; default 15m).")),
+      keepWarm: optionalString("keep-warm").pipe(Flag.withDescription("Warm retention window override (e.g. 15m, 0; defaults to each lease's saved keep-warm setting).")),
       archive: Flag.boolean("archive").pipe(Flag.withDescription("Archive leased Cloud VMs instead of returning to warm pool (Slot 0 is always protected).")),
     }, (args) => respond(Effect.gen(function* () {
       const pos = optional(args.positionalSelector);
-      const slotId = optional(args.slotId) ?? (pos?.startsWith("slot-") ? pos : undefined);
-      const agentId = optional(args.agentId) ?? (pos?.startsWith("bc-") ? pos : undefined);
-      const ownerId = optional(args.ownerId) ?? (pos && !pos.startsWith("slot-") && !pos.startsWith("bc-") ? pos : undefined);
+      const expSlotId = optional(args.slotId);
+      const expAgentId = optional(args.agentId);
+      const expOwnerId = optional(args.ownerId);
+      yield* operations.validate(() => {
+        assertInput(
+          !(pos !== undefined && (expSlotId !== undefined || expAgentId !== undefined || expOwnerId !== undefined)),
+          "Do not combine a positional selector with explicit --slot-id, --agent-id, or --owner-id flags.",
+        );
+      });
+      const slotId = expSlotId ?? (pos?.startsWith("slot-") ? pos : undefined);
+      const agentId = expAgentId ?? (pos?.startsWith("bc-") ? pos : undefined);
+      const ownerId = expOwnerId ?? (pos && !pos.startsWith("slot-") && !pos.startsWith("bc-") ? pos : undefined);
       return yield* poolOps.poolRelease({
         slotId,
         agentId,
