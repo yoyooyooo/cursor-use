@@ -691,7 +691,11 @@ export function archiveAgent(agentId: string) {
     const store = yield* ReceiptStore;
     yield* Effect.ignore(store.recordTelemetryByAgent(agentId, undefined, { archived: true }));
     const poolOpt = yield* Effect.serviceOption(PoolStore);
-    if (Option.isSome(poolOpt)) yield* Effect.ignore(poolOpt.value.markArchivedByAgent(agentId));
+    if (Option.isSome(poolOpt)) {
+      yield* Effect.ignore(
+        poolOpt.value.markArchivedByAgent(agentId).pipe(Effect.retry({ times: 2 })),
+      );
+    }
     return { id: agentId, archived: true };
   });
 }
@@ -705,6 +709,12 @@ export function unarchiveAgent(agentId: string) {
     }
     const store = yield* ReceiptStore;
     yield* Effect.ignore(store.recordTelemetryByAgent(agentId, undefined, { archived: false }));
+    const poolOpt = yield* Effect.serviceOption(PoolStore);
+    if (Option.isSome(poolOpt)) {
+      yield* Effect.ignore(
+        poolOpt.value.markUnarchivedByAgent(agentId).pipe(Effect.retry({ times: 2 })),
+      );
+    }
     return { id: agentId, archived: false };
   });
 }
@@ -723,7 +733,11 @@ export function deleteAgent(agentId: string, confirmed: boolean) {
     yield* Effect.ignore(store.recordTelemetryByAgent(agentId, undefined, { terminalStatus: "DELETED" }));
     yield* Effect.ignore(store.unpin({ agentId, reason: "deleted" }));
     const poolOpt = yield* Effect.serviceOption(PoolStore);
-    if (Option.isSome(poolOpt)) yield* Effect.ignore(poolOpt.value.markArchivedByAgent(agentId));
+    if (Option.isSome(poolOpt)) {
+      yield* Effect.ignore(
+        poolOpt.value.markArchivedByAgent(agentId).pipe(Effect.retry({ times: 2 })),
+      );
+    }
     return { id: agentId, deleted: true, response };
   });
 }
