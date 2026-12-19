@@ -12,6 +12,13 @@ import {
   waitRun,
   type LaunchInput,
 } from "./operations.ts";
+import {
+  buildDelegationEnvSnippetForPrompt,
+  makePoolDelegationStore,
+  validateDelegatePoolOptions,
+  type DelegationPublicInfo,
+} from "./pool-delegation.ts";
+import { defaultStateDir } from "./quota.ts";
 
 export type RunTaskInput = {
   readonly launch: LaunchInput;
@@ -21,6 +28,9 @@ export type RunTaskInput = {
   readonly artifactOptions?: DownloadOptions | undefined;
   readonly archiveOnFinish?: boolean | undefined;
   readonly allowEmptyResult?: boolean | undefined;
+  readonly delegatePool?: number | undefined;
+  readonly delegateEnvs?: string | ReadonlyArray<string> | undefined;
+  readonly delegateEndpoint?: string | undefined;
 };
 
 export function prepareArtifactsRoot(rawDir: string): string {
@@ -101,11 +111,53 @@ export function runTask(input: RunTaskInput) {
     const artifactsRoot = input.pullArtifactsDir !== undefined
       ? yield* validate(() => prepareArtifactsRoot(input.pullArtifactsDir!))
       : undefined;
-    const launched = yield* launch(input.launch);
+
+    let delegationInfo: DelegationPublicInfo | undefined;
+    let effectiveLaunch = input.launch;
+    if (input.delegatePool !== undefined) {
+      const dlgSpec = yield* validate(() => validateDelegatePoolOptions({
+        delegatePool: input.delegatePool!,
+        delegateEnvs: input.delegateEnvs,
+        delegateEndpoint: input.delegateEndpoint,
+        defaultEnv: input.launch.env,
+      }));
+      const dlgStore = makePoolDelegationStore(defaultStateDir());
+      const minted = yield* dlgStore.mint({
+        endpoint: dlgSpec.endpoint,
+        maxVms: dlgSpec.maxVms,
+        allowedEnvs: dlgSpec.allowedEnvs,
+        parentLeaseId: input.launch.requestId,
+        slidingTtlSeconds: dlgSpec.slidingTtlSeconds,
+        parentTtlSeconds: input.timeoutSeconds ?? 900,
+      });
+      delegationInfo = minted.info;
+      const envSetup = buildDelegationEnvSnippetForPrompt(minted.rawToken, dlgSpec.endpoint);
+      effectiveLaunch = {
+        ...input.launch,
+        prompt: `${input.launch.prompt}\n\nTo use delegated pool capacity (zero CURSOR_API_KEY), run:\n\`\`\`bash\n${envSetup}\n\`\`\``,
+      };
+    }
+
+    const launched = yield* launch(effectiveLaunch);
     const receipt = launched.receipt;
     const agentId = receipt.agentId;
     const runId = receipt.runId;
+    const revokeRunDelegation = () =>
+      delegationInfo
+        ? Effect.gen(function* () {
+            const [poolMod, vmMod] = yield* Effect.promise(() =>
+              Promise.all([import("./pool.ts"), import("./vm.ts")]),
+            );
+            yield* poolMod.cascadeRevokeDelegationsForParent({
+              parentAgentId: agentId,
+              parentLeaseId: input.launch.requestId,
+              stateDir: defaultStateDir(),
+            }).pipe(Effect.provide(vmMod.VmTransportLive));
+          })
+        : Effect.void;
+
     if (!runId) {
+      yield* revokeRunDelegation();
       return yield* Effect.fail(new Fault({
         code: "OUTCOME_UNKNOWN",
         message: "Launch receipt has no confirmed runId yet; reconcile before waiting.",
@@ -113,7 +165,12 @@ export function runTask(input: RunTaskInput) {
         details: { receipt },
       }));
     }
-    yield* waitRun(agentId, runId, input.timeoutSeconds ?? 900, input.intervalSeconds ?? 5);
+    yield* Effect.ensuring(
+      Effect.gen(function* () {
+        yield* waitRun(agentId, runId, input.timeoutSeconds ?? 900, input.intervalSeconds ?? 5);
+      }),
+      revokeRunDelegation(),
+    );
     const summary = yield* agentResult(agentId, runId);
     if (!input.allowEmptyResult && summary.emptyResult) {
       return yield* Effect.fail(new Fault({
@@ -152,6 +209,7 @@ export function runTask(input: RunTaskInput) {
       artifacts: summary.artifacts,
       downloadedArtifacts,
       archived,
+      ...(delegationInfo ? { delegation: delegationInfo } : {}),
       executionSucceeded: summary.executionSucceeded,
       taskAccepted: !summary.emptyResult,
     };

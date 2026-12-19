@@ -1,0 +1,1202 @@
+import { Database } from "bun:sqlite";
+import { spawn } from "node:child_process";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, mkdirSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
+import { join } from "node:path";
+import { Effect, Schedule } from "effect";
+import { assertInput, Fault, redact } from "./errors.ts";
+import { defaultStateDir } from "./quota.ts";
+
+export const POOL_RPC_SCHEMA = "cursor-use.pool.rpc.v1" as const;
+export const POOL_RPC_MAX_REQUEST_BYTES = 64 * 1024;
+export const DEFAULT_DELEGATION_SLIDING_TTL_SECONDS = 900; // 15m
+export const MIN_DELEGATION_SLIDING_TTL_SECONDS = 120; // 2m
+export const MAX_DELEGATION_SLIDING_TTL_SECONDS = 86_400; // 24h
+export const DEFAULT_DELEGATION_HARD_CEILING_SECONDS = 86_400; // 24h
+export const MIN_DELEGATION_MAX_VMS = 1;
+export const MAX_DELEGATION_MAX_VMS = 32;
+export const DELEGATION_TOKEN_PREFIX = "cupd_";
+export const DELEGATION_ID_PREFIX = "dlg_";
+export const DELEGATION_OWNER_PREFIX = "delegated:";
+
+export const POOL_RPC_METHODS = ["acquire", "release", "status", "ls", "heartbeat"] as const;
+export type PoolRpcMethod = (typeof POOL_RPC_METHODS)[number];
+
+export type PoolDelegationRecord = {
+  readonly delegationId: string;
+  readonly tokenHash: string;
+  readonly parentAgentId?: string | undefined;
+  readonly parentLeaseId?: string | undefined;
+  readonly ownerId: string;
+  readonly maxVms: number;
+  readonly allowedEnvs: ReadonlyArray<string>;
+  readonly slidingTtlSeconds: number;
+  readonly hardExpiresAtMs: number;
+  readonly expiresAtMs: number;
+  readonly revokedAtMs?: number | undefined;
+  readonly lastRenewedAtMs: number;
+  readonly createdAt: string;
+};
+
+export type DelegationPublicInfo = {
+  readonly delegationId: string;
+  readonly endpoint: string;
+  readonly maxVms: number;
+  readonly allowedEnvs: ReadonlyArray<string>;
+  readonly slidingTtlSeconds: number;
+  readonly expiresAt: string;
+  readonly hardExpiresAt: string;
+};
+
+export type MintedDelegation = {
+  readonly info: DelegationPublicInfo;
+  readonly rawToken: string;
+  readonly ownerId: string;
+};
+
+export type PoolRpcRequest = {
+  readonly schema: typeof POOL_RPC_SCHEMA;
+  readonly token: string;
+  readonly method: PoolRpcMethod;
+  readonly params?: Record<string, unknown> | undefined;
+};
+
+export type PoolRpcResponse =
+  | { readonly ok: true; readonly data: unknown }
+  | { readonly ok: false; readonly error: { readonly code: string; readonly message: string; readonly details?: unknown } };
+
+export type PoolDelegationCliOptions = {
+  readonly delegatePool?: number | undefined;
+  readonly delegateEnvs?: string | ReadonlyArray<string> | undefined;
+  readonly delegateEndpoint?: string | undefined;
+};
+
+export type ValidatedDelegationSpec = {
+  readonly maxVms: number;
+  readonly allowedEnvs: ReadonlyArray<string>;
+  readonly endpoint: string;
+  readonly slidingTtlSeconds: number;
+};
+
+export type PoolDelegationRpcTransport = (input: {
+  readonly endpoint: string;
+  readonly requestJson: string;
+  readonly timeoutMs?: number | undefined;
+}) => Promise<string>;
+
+let customRpcTransport: PoolDelegationRpcTransport | undefined;
+
+export function setPoolDelegationRpcTransport(transport: PoolDelegationRpcTransport | undefined): void {
+  customRpcTransport = transport;
+}
+
+export function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+export function constantTimeHashEqual(aHex: string, bHex: string): boolean {
+  if (!/^[0-9a-f]{64}$/i.test(aHex) || !/^[0-9a-f]{64}$/i.test(bHex)) return false;
+  const a = Buffer.from(aHex.toLowerCase(), "hex");
+  const b = Buffer.from(bHex.toLowerCase(), "hex");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+export function mintDelegationToken(): string {
+  return `${DELEGATION_TOKEN_PREFIX}${randomBytes(24).toString("hex")}`;
+}
+
+export function mintDelegationId(): string {
+  return `${DELEGATION_ID_PREFIX}${randomBytes(8).toString("hex")}`;
+}
+
+export function isDelegationProxyEnvActive(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+  const token = env.CURSOR_USE_POOL_TOKEN?.trim();
+  const endpoint = env.CURSOR_USE_POOL_ENDPOINT?.trim();
+  return Boolean(token && endpoint);
+}
+
+export function shellQuoteDelegation(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export function parseAllowedEnvs(
+  raw: string | ReadonlyArray<string> | undefined,
+  defaultEnv?: string | undefined,
+): ReadonlyArray<string> {
+  const list: string[] = [];
+  if (typeof raw === "string") {
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed.length > 0 && !list.includes(trimmed)) list.push(trimmed);
+    }
+  } else if (Array.isArray(raw)) {
+    for (const item of raw) {
+      for (const part of String(item).split(",")) {
+        const trimmed = part.trim();
+        if (trimmed.length > 0 && !list.includes(trimmed)) list.push(trimmed);
+      }
+    }
+  }
+  if (list.length === 0 && defaultEnv && defaultEnv.trim().length > 0) {
+    list.push(defaultEnv.trim());
+  }
+  return list;
+}
+
+export function detectTailscaleSshEndpoint(options?: {
+  readonly runTailscaleStatus?: () => string | null;
+  readonly currentUser?: string | undefined;
+}): string | undefined {
+  let rawJson: string | null = null;
+  if (options?.runTailscaleStatus) {
+    rawJson = options.runTailscaleStatus();
+  } else {
+    try {
+      const res = Bun.spawnSync(["tailscale", "status", "--json"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (res.exitCode === 0) {
+        rawJson = res.stdout.toString("utf8");
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  if (!rawJson) return undefined;
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      Self?: { DNSName?: unknown; TailscaleIPs?: unknown };
+    };
+    const rawDns = typeof parsed?.Self?.DNSName === "string"
+      ? parsed.Self.DNSName.trim().replace(/\.$/, "")
+      : "";
+    const ips = Array.isArray(parsed?.Self?.TailscaleIPs) ? parsed.Self!.TailscaleIPs : [];
+    const firstIp = typeof ips[0] === "string" ? ips[0].trim() : "";
+    const host = rawDns || firstIp;
+    if (!host) return undefined;
+    const user = options?.currentUser?.trim()
+      || (() => {
+        try {
+          return userInfo().username;
+        } catch {
+          return process.env.USER?.trim() || "ubuntu";
+        }
+      })();
+    return `ssh://${user}@${host}`;
+  } catch {
+    return undefined;
+  }
+}
+
+export function validatePoolDelegationEndpoint(endpoint: string): string {
+  const trimmed = endpoint.trim();
+  assertInput(trimmed.length > 0, "Pool delegation endpoint cannot be empty.");
+  if (trimmed.startsWith("local://")) {
+    const localPath = trimmed.slice("local://".length);
+    assertInput(localPath.length > 0, "local:// delegation endpoint must specify a state directory path.");
+    return trimmed;
+  }
+  if (trimmed.startsWith("ssh://")) {
+    const parsed = parseSshEndpoint(trimmed);
+    assertInput(Boolean(parsed.host), "ssh:// delegation endpoint must include a host.");
+    return trimmed;
+  }
+  throw new Fault({
+    code: "INVALID_INPUT",
+    message: `Invalid pool delegation endpoint "${trimmed}". Expected ssh://[user@]host[:port] or local://<stateDir>.`,
+  });
+}
+
+export function parseSshEndpoint(endpoint: string): {
+  readonly user?: string | undefined;
+  readonly host: string;
+  readonly port?: number | undefined;
+} {
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    throw new Fault({
+      code: "INVALID_INPUT",
+      message: `Invalid SSH endpoint URL "${endpoint}". Expected ssh://[user@]host[:port].`,
+    });
+  }
+  assertInput(url.protocol === "ssh:", `Expected ssh:// endpoint protocol, got "${url.protocol}".`);
+  const host = url.hostname.trim();
+  assertInput(host.length > 0 && !/[\s\0\r\n]/.test(host), "Invalid host in SSH endpoint URL.");
+  const user = url.username ? decodeURIComponent(url.username) : undefined;
+  if (user !== undefined) {
+    assertInput(/^[A-Za-z0-9._-]+$/.test(user), "Invalid user in SSH endpoint URL.");
+  }
+  const port = url.port ? Number.parseInt(url.port, 10) : undefined;
+  if (port !== undefined) {
+    assertInput(Number.isInteger(port) && port >= 1 && port <= 65535, "Invalid port in SSH endpoint URL.");
+  }
+  return { ...(user ? { user } : {}), host, ...(port !== undefined ? { port } : {}) };
+}
+
+export function validateDelegatePoolOptions(input: {
+  readonly delegatePool: number;
+  readonly delegateEnvs?: string | ReadonlyArray<string> | undefined;
+  readonly delegateEndpoint?: string | undefined;
+  readonly defaultEnv?: string | undefined;
+  readonly slidingTtlSeconds?: number | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly detectEndpoint?: (() => string | undefined) | undefined;
+}): ValidatedDelegationSpec {
+  const maxVms = input.delegatePool;
+  assertInput(
+    Number.isInteger(maxVms) && maxVms >= MIN_DELEGATION_MAX_VMS && maxVms <= MAX_DELEGATION_MAX_VMS,
+    `--delegate-pool must be an integer between ${MIN_DELEGATION_MAX_VMS} and ${MAX_DELEGATION_MAX_VMS}.`,
+  );
+  const slidingTtlSeconds = input.slidingTtlSeconds ?? DEFAULT_DELEGATION_SLIDING_TTL_SECONDS;
+  assertInput(
+    Number.isInteger(slidingTtlSeconds)
+      && slidingTtlSeconds >= MIN_DELEGATION_SLIDING_TTL_SECONDS
+      && slidingTtlSeconds <= MAX_DELEGATION_SLIDING_TTL_SECONDS,
+    `slidingTtlSeconds must be an integer between ${MIN_DELEGATION_SLIDING_TTL_SECONDS} and ${MAX_DELEGATION_SLIDING_TTL_SECONDS}.`,
+  );
+  const allowedEnvs = parseAllowedEnvs(input.delegateEnvs, input.defaultEnv);
+  assertInput(
+    allowedEnvs.length > 0,
+    "--delegate-pool requires at least one allowed environment (pass --env or --delegate-envs a,b).",
+  );
+  const envVars = input.env ?? process.env;
+  const candidateEndpoint = input.delegateEndpoint?.trim()
+    || envVars.CURSOR_USE_POOL_ENDPOINT?.trim()
+    || (input.detectEndpoint ?? detectTailscaleSshEndpoint)();
+  if (!candidateEndpoint) {
+    throw new Fault({
+      code: "INVALID_INPUT",
+      message: "Unable to auto-detect control-plane Tailscale endpoint for --delegate-pool. Pass --delegate-endpoint ssh://user@host explicitly.",
+    });
+  }
+  const endpoint = validatePoolDelegationEndpoint(candidateEndpoint);
+  return { maxVms, allowedEnvs, endpoint, slidingTtlSeconds };
+}
+
+type DelegationRow = {
+  delegation_id: string;
+  token_hash: string;
+  parent_agent_id: string | null;
+  parent_lease_id: string | null;
+  owner_id: string;
+  max_vms: number;
+  allowed_envs_json: string;
+  sliding_ttl_seconds: number;
+  hard_expires_at_ms: number;
+  expires_at_ms: number;
+  revoked_at_ms: number | null;
+  last_renewed_at_ms: number;
+  created_at: string;
+};
+
+function rowToDelegation(row: DelegationRow): PoolDelegationRecord {
+  let allowedEnvs: string[] = [];
+  try {
+    const parsed = JSON.parse(row.allowed_envs_json);
+    if (Array.isArray(parsed)) {
+      allowedEnvs = parsed.filter((x): x is string => typeof x === "string" && x.length > 0);
+    }
+  } catch {
+    allowedEnvs = [];
+  }
+  return {
+    delegationId: row.delegation_id,
+    tokenHash: row.token_hash,
+    ...(row.parent_agent_id ? { parentAgentId: row.parent_agent_id } : {}),
+    ...(row.parent_lease_id ? { parentLeaseId: row.parent_lease_id } : {}),
+    ownerId: row.owner_id,
+    maxVms: row.max_vms,
+    allowedEnvs,
+    slidingTtlSeconds: row.sliding_ttl_seconds,
+    hardExpiresAtMs: row.hard_expires_at_ms,
+    expiresAtMs: row.expires_at_ms,
+    ...(row.revoked_at_ms !== null ? { revokedAtMs: row.revoked_at_ms } : {}),
+    lastRenewedAtMs: row.last_renewed_at_ms,
+    createdAt: row.created_at,
+  };
+}
+
+export function toDelegationPublicInfo(record: PoolDelegationRecord, endpoint: string): DelegationPublicInfo {
+  return {
+    delegationId: record.delegationId,
+    endpoint,
+    maxVms: record.maxVms,
+    allowedEnvs: record.allowedEnvs,
+    slidingTtlSeconds: record.slidingTtlSeconds,
+    expiresAt: new Date(record.expiresAtMs).toISOString(),
+    hardExpiresAt: new Date(record.hardExpiresAtMs).toISOString(),
+  };
+}
+
+export type PoolDelegationStore = ReturnType<typeof makePoolDelegationStore>;
+
+export function makePoolDelegationStore(directory: string = defaultStateDir()) {
+  const databasePath = join(directory, "state.sqlite");
+
+  const storageFault = (error: unknown) => {
+    if (error instanceof Fault) return error;
+    const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "UNKNOWN";
+    return new Fault({
+      code: code.startsWith("SQLITE_BUSY") || code === "SQLITE_LOCKED" ? "LOCAL_STORE_BUSY" : "LOCAL_STORE_ERROR",
+      message: "Unable to read or update cursor-use pool delegations ledger.",
+      uncertain: false,
+      details: { storageCode: code },
+    });
+  };
+
+  const ensureSchema = (db: Database) => {
+    db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS pool_delegations (
+        delegation_id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        parent_agent_id TEXT,
+        parent_lease_id TEXT,
+        owner_id TEXT NOT NULL,
+        max_vms INTEGER NOT NULL CHECK (max_vms >= 1 AND max_vms <= 32),
+        allowed_envs_json TEXT NOT NULL,
+        sliding_ttl_seconds INTEGER NOT NULL CHECK (sliding_ttl_seconds >= 120 AND sliding_ttl_seconds <= 86400),
+        hard_expires_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        revoked_at_ms INTEGER,
+        last_renewed_at_ms INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pool_delegations_parent_agent
+        ON pool_delegations(parent_agent_id) WHERE revoked_at_ms IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_pool_delegations_parent_lease
+        ON pool_delegations(parent_lease_id) WHERE revoked_at_ms IS NULL;
+    `);
+  };
+
+  const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> => Effect.acquireUseRelease(
+    Effect.try({
+      try: () => {
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
+        const db = new Database(databasePath, { create: true });
+        try {
+          chmodSync(databasePath, 0o600);
+          ensureSchema(db);
+          return db;
+        } catch (error) {
+          db.close();
+          throw error;
+        }
+      },
+      catch: storageFault,
+    }),
+    (db) => Effect.try({ try: () => body(db), catch: storageFault }),
+    (db) => Effect.sync(() => db.close()),
+  ).pipe(Effect.retry({ times: 4, while: (e) => e.code === "LOCAL_STORE_BUSY", schedule: Schedule.spaced("50 millis") }));
+
+  return {
+    stateDir: directory,
+    databasePath,
+
+    mint: (input: {
+      readonly endpoint: string;
+      readonly maxVms: number;
+      readonly allowedEnvs: ReadonlyArray<string>;
+      readonly parentAgentId?: string | undefined;
+      readonly parentLeaseId?: string | undefined;
+      readonly slidingTtlSeconds?: number | undefined;
+      readonly parentTtlSeconds?: number | undefined;
+      readonly nowMs?: number | undefined;
+    }): Effect.Effect<MintedDelegation, Fault> => using((db) => db.transaction(() => {
+      assertInput(
+        Number.isInteger(input.maxVms) && input.maxVms >= MIN_DELEGATION_MAX_VMS && input.maxVms <= MAX_DELEGATION_MAX_VMS,
+        `maxVms must be ${MIN_DELEGATION_MAX_VMS}..${MAX_DELEGATION_MAX_VMS}.`,
+      );
+      assertInput(input.allowedEnvs.length > 0, "allowedEnvs must be non-empty.");
+      const slidingTtlSeconds = input.slidingTtlSeconds ?? DEFAULT_DELEGATION_SLIDING_TTL_SECONDS;
+      assertInput(
+        Number.isInteger(slidingTtlSeconds)
+          && slidingTtlSeconds >= MIN_DELEGATION_SLIDING_TTL_SECONDS
+          && slidingTtlSeconds <= MAX_DELEGATION_SLIDING_TTL_SECONDS,
+        `slidingTtlSeconds must be ${MIN_DELEGATION_SLIDING_TTL_SECONDS}..${MAX_DELEGATION_SLIDING_TTL_SECONDS}.`,
+      );
+      const nowMs = input.nowMs ?? Date.now();
+      const hardSeconds = Math.max(input.parentTtlSeconds ?? 0, DEFAULT_DELEGATION_HARD_CEILING_SECONDS);
+      const hardExpiresAtMs = nowMs + hardSeconds * 1000;
+      const expiresAtMs = Math.min(hardExpiresAtMs, nowMs + slidingTtlSeconds * 1000);
+      const delegationId = mintDelegationId();
+      const rawToken = mintDelegationToken();
+      const tokenHash = sha256Hex(rawToken);
+      const ownerId = `${DELEGATION_OWNER_PREFIX}${delegationId}`;
+      const createdAt = new Date(nowMs).toISOString();
+
+      db.query(`
+        INSERT INTO pool_delegations (
+          delegation_id, token_hash, parent_agent_id, parent_lease_id, owner_id,
+          max_vms, allowed_envs_json, sliding_ttl_seconds, hard_expires_at_ms,
+          expires_at_ms, revoked_at_ms, last_renewed_at_ms, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+      `).run(
+        delegationId,
+        tokenHash,
+        input.parentAgentId ?? null,
+        input.parentLeaseId ?? null,
+        ownerId,
+        input.maxVms,
+        JSON.stringify(input.allowedEnvs),
+        slidingTtlSeconds,
+        hardExpiresAtMs,
+        expiresAtMs,
+        nowMs,
+        createdAt,
+      );
+
+      const saved = rowToDelegation(
+        db.query<DelegationRow, [string]>("SELECT * FROM pool_delegations WHERE delegation_id = ?").get(delegationId)!,
+      );
+      return {
+        info: toDelegationPublicInfo(saved, input.endpoint),
+        rawToken,
+        ownerId,
+      };
+    }).immediate()),
+
+    authenticateAndSlide: (rawToken: string, nowMs = Date.now()): Effect.Effect<PoolDelegationRecord, Fault> =>
+      using((db) => db.transaction(() => {
+        const trimmed = rawToken.trim();
+        if (!trimmed || !trimmed.startsWith(DELEGATION_TOKEN_PREFIX)) {
+          throw new Fault({
+            code: "POOL_DELEGATION_UNAUTHORIZED",
+            message: "Missing or malformed pool delegation token.",
+          });
+        }
+        const computedHash = sha256Hex(trimmed);
+        const row = db.query<DelegationRow, [string]>(
+          "SELECT * FROM pool_delegations WHERE token_hash = ?",
+        ).get(computedHash);
+        if (!row || !constantTimeHashEqual(row.token_hash, computedHash)) {
+          throw new Fault({
+            code: "POOL_DELEGATION_UNAUTHORIZED",
+            message: "Invalid pool delegation token.",
+          });
+        }
+        if (row.revoked_at_ms !== null) {
+          throw new Fault({
+            code: "POOL_DELEGATION_UNAUTHORIZED",
+            message: `Pool delegation "${row.delegation_id}" has been revoked.`,
+          });
+        }
+        if (nowMs >= row.expires_at_ms || nowMs >= row.hard_expires_at_ms) {
+          throw new Fault({
+            code: "POOL_DELEGATION_EXPIRED",
+            message: `Pool delegation "${row.delegation_id}" has expired.`,
+          });
+        }
+        const nextExpiresAtMs = Math.min(row.hard_expires_at_ms, nowMs + row.sliding_ttl_seconds * 1000);
+        db.query(
+          "UPDATE pool_delegations SET expires_at_ms = ?, last_renewed_at_ms = ? WHERE delegation_id = ?",
+        ).run(nextExpiresAtMs, nowMs, row.delegation_id);
+        return rowToDelegation({
+          ...row,
+          expires_at_ms: nextExpiresAtMs,
+          last_renewed_at_ms: nowMs,
+        });
+      }).immediate()),
+
+    renewForParent: (input: {
+      readonly parentAgentId?: string | undefined;
+      readonly parentLeaseId?: string | undefined;
+      readonly extendHardCeilingSeconds?: number | undefined;
+      readonly nowMs?: number | undefined;
+    }): Effect.Effect<ReadonlyArray<PoolDelegationRecord>, Fault> => using((db) => db.transaction(() => {
+      if (!input.parentAgentId && !input.parentLeaseId) return [];
+      const nowMs = input.nowMs ?? Date.now();
+      const clauses = ["revoked_at_ms IS NULL", "expires_at_ms > ?"];
+      const params: Array<string | number> = [nowMs];
+      if (input.parentAgentId && input.parentLeaseId) {
+        clauses.push("(parent_agent_id = ? OR parent_lease_id = ?)");
+        params.push(input.parentAgentId, input.parentLeaseId);
+      } else if (input.parentAgentId) {
+        clauses.push("parent_agent_id = ?");
+        params.push(input.parentAgentId);
+      } else if (input.parentLeaseId) {
+        clauses.push("parent_lease_id = ?");
+        params.push(input.parentLeaseId);
+      }
+      const rows = db.query<DelegationRow, Array<string | number>>(
+        `SELECT * FROM pool_delegations WHERE ${clauses.join(" AND ")}`,
+      ).all(...params);
+      const updated: PoolDelegationRecord[] = [];
+      for (const row of rows) {
+        const nextHardMs = input.extendHardCeilingSeconds !== undefined
+          ? Math.max(row.hard_expires_at_ms, nowMs + input.extendHardCeilingSeconds * 1000)
+          : row.hard_expires_at_ms;
+        const nextExpiresAtMs = Math.min(nextHardMs, nowMs + row.sliding_ttl_seconds * 1000);
+        db.query(
+          "UPDATE pool_delegations SET hard_expires_at_ms = ?, expires_at_ms = ?, last_renewed_at_ms = ? WHERE delegation_id = ?",
+        ).run(nextHardMs, nextExpiresAtMs, nowMs, row.delegation_id);
+        updated.push(rowToDelegation({
+          ...row,
+          hard_expires_at_ms: nextHardMs,
+          expires_at_ms: nextExpiresAtMs,
+          last_renewed_at_ms: nowMs,
+        }));
+      }
+      return updated;
+    }).immediate()),
+
+    revokeForParent: (input: {
+      readonly parentAgentId?: string | undefined;
+      readonly parentLeaseId?: string | undefined;
+      readonly delegationId?: string | undefined;
+      readonly nowMs?: number | undefined;
+    }): Effect.Effect<ReadonlyArray<PoolDelegationRecord>, Fault> => using((db) => db.transaction(() => {
+      if (!input.parentAgentId && !input.parentLeaseId && !input.delegationId) return [];
+      const nowMs = input.nowMs ?? Date.now();
+      const orClauses: string[] = [];
+      const params: string[] = [];
+      if (input.parentAgentId) {
+        orClauses.push("parent_agent_id = ?");
+        params.push(input.parentAgentId);
+      }
+      if (input.parentLeaseId) {
+        orClauses.push("parent_lease_id = ?");
+        params.push(input.parentLeaseId);
+      }
+      if (input.delegationId) {
+        orClauses.push("delegation_id = ?");
+        params.push(input.delegationId);
+      }
+      const rows = db.query<DelegationRow, string[]>(
+        `SELECT * FROM pool_delegations WHERE revoked_at_ms IS NULL AND (${orClauses.join(" OR ")})`,
+      ).all(...params);
+      const revoked: PoolDelegationRecord[] = [];
+      for (const row of rows) {
+        db.query(
+          "UPDATE pool_delegations SET revoked_at_ms = ? WHERE delegation_id = ? AND revoked_at_ms IS NULL",
+        ).run(nowMs, row.delegation_id);
+        revoked.push(rowToDelegation({ ...row, revoked_at_ms: nowMs }));
+      }
+      return revoked;
+    }).immediate()),
+
+    listActiveForParent: (input: {
+      readonly parentAgentId?: string | undefined;
+      readonly parentLeaseId?: string | undefined;
+      readonly nowMs?: number | undefined;
+    }): Effect.Effect<ReadonlyArray<PoolDelegationRecord>, Fault> => using((db) => db.transaction(() => {
+      if (!input.parentAgentId && !input.parentLeaseId) return [];
+      const nowMs = input.nowMs ?? Date.now();
+      const orClauses: string[] = [];
+      const params: Array<string | number> = [];
+      if (input.parentAgentId) {
+        orClauses.push("parent_agent_id = ?");
+        params.push(input.parentAgentId);
+      }
+      if (input.parentLeaseId) {
+        orClauses.push("parent_lease_id = ?");
+        params.push(input.parentLeaseId);
+      }
+      params.push(nowMs);
+      return db.query<DelegationRow, Array<string | number>>(
+        `SELECT * FROM pool_delegations WHERE revoked_at_ms IS NULL AND (${orClauses.join(" OR ")}) AND expires_at_ms > ?`,
+      ).all(...params).map(rowToDelegation);
+    }).immediate()),
+  };
+}
+
+export function buildPoolDelegationInjectScript(options: {
+  readonly rawToken: string;
+  readonly endpoint: string;
+  readonly ephemeralRoot?: string | undefined;
+  readonly startHeartbeat?: boolean | undefined;
+  readonly heartbeatIntervalSeconds?: number | undefined;
+}): string {
+  const ephemExpr = options.ephemeralRoot
+    ? shellQuoteDelegation(options.ephemeralRoot)
+    : `"\${CURSOR_USE_EPHEM_ROOT:-/dev/shm/cursor-slot}"`;
+  const intervalSec = Math.max(30, Math.min(600, options.heartbeatIntervalSeconds ?? 120));
+  const lines = [
+    "set -e",
+    "umask 077",
+    `EPHEM_DIR=${ephemExpr}`,
+    'if [ ! -d "$EPHEM_DIR" ]; then',
+    '  mkdir -p -m 0700 "$EPHEM_DIR" 2>/dev/null || EPHEM_DIR="/tmp/cursor-use-delegation"',
+    '  mkdir -p -m 0700 "$EPHEM_DIR"',
+    "fi",
+    'chmod 0700 "$EPHEM_DIR"',
+    'ENV_FILE="$EPHEM_DIR/pool-delegation.env"',
+    'TMP_FILE="${ENV_FILE}.tmp.$$"',
+    "{",
+    `  printf 'export CURSOR_USE_POOL_TOKEN=%s\\n' ${shellQuoteDelegation(options.rawToken)}`,
+    `  printf 'export CURSOR_USE_POOL_ENDPOINT=%s\\n' ${shellQuoteDelegation(options.endpoint)}`,
+    '} > "$TMP_FILE"',
+    'chmod 0600 "$TMP_FILE"',
+    'mv -f "$TMP_FILE" "$ENV_FILE"',
+    'mkdir -p -m 0700 "$HOME/.config/cursor-use"',
+    'CFG_ENV="$HOME/.config/cursor-use/env.sh"',
+    'touch "$CFG_ENV"',
+    'chmod 0600 "$CFG_ENV"',
+    `SOURCE_LINE='[ -f "'$ENV_FILE'" ] && . "'$ENV_FILE'"'`,
+    'if ! grep -Fq "pool-delegation.env" "$CFG_ENV" 2>/dev/null; then',
+    '  printf \'\\n%s\\n\' "$SOURCE_LINE" >> "$CFG_ENV"',
+    "fi",
+  ];
+  if (options.startHeartbeat !== false && options.endpoint.startsWith("ssh://")) {
+    lines.push(
+      'HB_PID_FILE="$EPHEM_DIR/pool-heartbeat.pid"',
+      'if [ -f "$HB_PID_FILE" ]; then',
+      '  OLD_PID=$(cat "$HB_PID_FILE" 2>/dev/null || true)',
+      '  if [ -n "$OLD_PID" ]; then kill "$OLD_PID" 2>/dev/null || true; fi',
+      "fi",
+      'HB_SCRIPT="$EPHEM_DIR/pool-heartbeat.sh"',
+      'cat > "$HB_SCRIPT" << \'__CU_HB_EOF__\'',
+      "#!/bin/sh",
+      `INTERVAL=${intervalSec}`,
+      'ENV_FILE="$1"',
+      'while [ -f "$ENV_FILE" ]; do',
+      `  sleep "$INTERVAL" || exit 0`,
+      '  [ -f "$ENV_FILE" ] || exit 0',
+      '  . "$ENV_FILE"',
+      '  if [ -z "${CURSOR_USE_POOL_TOKEN:-}" ] || [ -z "${CURSOR_USE_POOL_ENDPOINT:-}" ]; then exit 0; fi',
+      '  if command -v cursor-use >/dev/null 2>&1; then',
+      '    cursor-use pool status --no-sync --json >/dev/null 2>&1 || true',
+      "  fi",
+      "done",
+      "__CU_HB_EOF__",
+      'chmod 0700 "$HB_SCRIPT"',
+      'nohup "$HB_SCRIPT" "$ENV_FILE" >/dev/null 2>&1 < /dev/null &',
+      'printf \'%s\\n\' "$!" > "$HB_PID_FILE"',
+      'chmod 0600 "$HB_PID_FILE"',
+    );
+  }
+  lines.push("printf 'POOL_DELEGATION_INJECTED\\n'");
+  return lines.join("\n");
+}
+
+function buildSshArgsForEndpoint(endpoint: string): {
+  readonly args: ReadonlyArray<string>;
+} {
+  const parsed = parseSshEndpoint(endpoint);
+  const target = parsed.user ? `${parsed.user}@${parsed.host}` : parsed.host;
+  const args: string[] = [
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=10",
+    "-o", "StrictHostKeyChecking=accept-new",
+  ];
+  if (parsed.port !== undefined) {
+    args.push("-p", String(parsed.port));
+  }
+  args.push(target, "cursor-use pool serve");
+  return { args };
+}
+
+export function callDelegatedPoolRpc<R = never>(input: {
+  readonly endpoint: string;
+  readonly token: string;
+  readonly method: PoolRpcMethod;
+  readonly params?: Record<string, unknown> | undefined;
+  readonly localHandler?: ((rawJson: string) => Effect.Effect<PoolRpcResponse, never, R>) | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly rpcTransport?: PoolDelegationRpcTransport | undefined;
+}): Effect.Effect<unknown, Fault, R> {
+  return Effect.gen(function* () {
+    const req: PoolRpcRequest = {
+      schema: POOL_RPC_SCHEMA,
+      token: input.token,
+      method: input.method,
+      ...(input.params ? { params: input.params } : {}),
+    };
+    const reqJson = JSON.stringify(req);
+    const reqBytes = Buffer.byteLength(reqJson, "utf8");
+    if (reqBytes > POOL_RPC_MAX_REQUEST_BYTES) {
+      return yield* Effect.fail(new Fault({
+        code: "INVALID_INPUT",
+        message: `Pool RPC request exceeds ${POOL_RPC_MAX_REQUEST_BYTES} bytes.`,
+      }));
+    }
+
+    const transport = input.rpcTransport ?? customRpcTransport;
+    let rawResp: string;
+
+    if (transport) {
+      rawResp = yield* Effect.tryPromise({
+        try: () => transport({ endpoint: input.endpoint, requestJson: reqJson, timeoutMs: input.timeoutMs }),
+        catch: (err) => new Fault({
+          code: "POOL_RPC_ERROR",
+          message: `Delegated pool RPC transport failed: ${redact(String(err), input.token)}`,
+        }),
+      });
+    } else if (input.endpoint.startsWith("local://")) {
+      if (!input.localHandler) {
+        return yield* Effect.fail(new Fault({
+          code: "POOL_RPC_ERROR",
+          message: "Local pool RPC handler was not configured.",
+        }));
+      }
+      const direct = yield* input.localHandler(reqJson);
+      if (!direct.ok) {
+        return yield* Effect.fail(new Fault({
+          code: direct.error.code,
+          message: direct.error.message,
+          details: direct.error.details,
+        }));
+      }
+      return direct.data;
+    } else {
+      const { args } = buildSshArgsForEndpoint(input.endpoint);
+      const timeoutMs = input.timeoutMs ?? 60_000;
+      rawResp = yield* Effect.tryPromise({
+        try: () => new Promise<string>((resolvePromise, rejectPromise) => {
+          const child = spawn("ssh", [...args], { stdio: ["pipe", "pipe", "pipe"] });
+          let stdout = "";
+          let stderr = "";
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              child.kill("SIGKILL");
+              rejectPromise(new Error(`Delegated pool SSH RPC timed out after ${timeoutMs}ms.`));
+            }
+          }, timeoutMs);
+          child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
+          child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+          child.on("error", (err) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              rejectPromise(err);
+            }
+          });
+          child.on("close", (code) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            const trimmedOut = stdout.trim();
+            if (trimmedOut.length > 0) {
+              // Prefer structured JSON response even if remote returned non-zero
+              const firstLine = trimmedOut.split(/\r?\n/)[0]!;
+              if (firstLine.startsWith("{")) {
+                resolvePromise(firstLine);
+                return;
+              }
+            }
+            if (code !== 0) {
+              rejectPromise(new Error(`SSH pool serve exited with ${code}: ${stderr.trim() || trimmedOut}`));
+              return;
+            }
+            resolvePromise(trimmedOut);
+          });
+          child.stdin.write(`${reqJson}\n`);
+          child.stdin.end();
+        }),
+        catch: (err) => new Fault({
+          code: "POOL_RPC_ERROR",
+          message: `Delegated pool SSH RPC failed: ${redact(String(err), input.token)}`,
+        }),
+      });
+    }
+
+    let parsed: PoolRpcResponse;
+    try {
+      const line = rawResp.trim().split(/\r?\n/).find((l) => l.trim().startsWith("{")) ?? rawResp.trim();
+      parsed = JSON.parse(line) as PoolRpcResponse;
+    } catch {
+      return yield* Effect.fail(new Fault({
+        code: "POOL_RPC_ERROR",
+        message: "Received invalid JSON response from `cursor-use pool serve`.",
+      }));
+    }
+
+    if (!parsed || typeof parsed !== "object" || !("ok" in parsed)) {
+      return yield* Effect.fail(new Fault({
+        code: "POOL_RPC_ERROR",
+        message: "Malformed RPC envelope from `cursor-use pool serve`.",
+      }));
+    }
+    if (!parsed.ok) {
+      return yield* Effect.fail(new Fault({
+        code: parsed.error?.code || "POOL_RPC_ERROR",
+        message: redact(parsed.error?.message || "Delegated pool RPC failed.", input.token),
+        details: parsed.error?.details,
+      }));
+    }
+    return parsed.data;
+  });
+}
+
+export type PoolServeDeps<R = never> = {
+  readonly stateDir: string;
+  readonly nowMs?: number | undefined;
+  readonly acquire: (params: {
+    readonly env: string;
+    readonly min: number;
+    readonly max: number;
+    readonly ownerId: string;
+    readonly keepWarm?: string | number | undefined;
+    readonly ttlSeconds?: number | undefined;
+    readonly tier?: string | undefined;
+    readonly priority?: "high" | "normal" | "eco" | undefined;
+    readonly keepSimulator?: boolean | undefined;
+    readonly requestId?: string | undefined;
+  }) => Effect.Effect<unknown, Fault, R>;
+  readonly release: (params: {
+    readonly slotId?: string | undefined;
+    readonly agentId?: string | undefined;
+    readonly ownerId: string;
+    readonly keepWarm?: string | number | undefined;
+  }) => Effect.Effect<unknown, Fault, R>;
+  readonly listActiveLeases: (ownerId: string, nowMs?: number) => Effect.Effect<ReadonlyArray<{
+    readonly leaseId: string;
+    readonly slotId: string;
+    readonly agentId: string;
+    readonly ownerId: string;
+    readonly requestId: string;
+    readonly expiresAtMs: number;
+    readonly descriptor?: unknown;
+  }>, Fault>;
+  readonly listSlots: (nowMs?: number) => Effect.Effect<ReadonlyArray<{
+    readonly slotId: string;
+    readonly agentId: string;
+    readonly envName: string;
+    readonly platform: string;
+    readonly state: string;
+    readonly host?: string | undefined;
+    readonly dnsName?: string | undefined;
+  }>, Fault>;
+};
+
+export function handlePoolRpcRequest<R = never>(
+  rawInput: string,
+  deps: PoolServeDeps<R>,
+): Effect.Effect<PoolRpcResponse, never, R> {
+  return Effect.gen(function* () {
+    const byteLen = Buffer.byteLength(rawInput, "utf8");
+    if (byteLen === 0) {
+      return { ok: false, error: { code: "INVALID_INPUT", message: "Empty pool RPC request." } } satisfies PoolRpcResponse;
+    }
+    if (byteLen > POOL_RPC_MAX_REQUEST_BYTES) {
+      return {
+        ok: false,
+        error: { code: "INVALID_INPUT", message: `Pool RPC request exceeds ${POOL_RPC_MAX_REQUEST_BYTES} bytes.` },
+      } satisfies PoolRpcResponse;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawInput);
+    } catch {
+      return { ok: false, error: { code: "INVALID_INPUT", message: "Invalid JSON in pool RPC request." } } satisfies PoolRpcResponse;
+    }
+
+    if (typeof parsed !== "object" || parsed === null) {
+      return { ok: false, error: { code: "INVALID_INPUT", message: "Pool RPC request must be a JSON object." } } satisfies PoolRpcResponse;
+    }
+
+    const req = parsed as Record<string, unknown>;
+    if (req.schema !== POOL_RPC_SCHEMA) {
+      return {
+        ok: false,
+        error: { code: "INVALID_INPUT", message: `Unsupported RPC schema; expected "${POOL_RPC_SCHEMA}".` },
+      } satisfies PoolRpcResponse;
+    }
+    if (typeof req.token !== "string" || req.token.trim().length === 0) {
+      return {
+        ok: false,
+        error: { code: "POOL_DELEGATION_UNAUTHORIZED", message: "Missing pool delegation token." },
+      } satisfies PoolRpcResponse;
+    }
+    const method = req.method;
+    if (typeof method !== "string" || !(POOL_RPC_METHODS as ReadonlyArray<string>).includes(method)) {
+      return {
+        ok: false,
+        error: { code: "INVALID_INPUT", message: `Unsupported pool RPC method "${String(method)}".` },
+      } satisfies PoolRpcResponse;
+    }
+    const params = (typeof req.params === "object" && req.params !== null ? req.params : {}) as Record<string, unknown>;
+    const nowMs = deps.nowMs ?? Date.now();
+    const dlgStore = makePoolDelegationStore(deps.stateDir);
+
+    const authRes = yield* Effect.result(dlgStore.authenticateAndSlide(req.token, nowMs));
+    if (authRes._tag === "Failure") {
+      return {
+        ok: false,
+        error: {
+          code: authRes.failure.code,
+          message: authRes.failure.message,
+          ...(authRes.failure.details !== undefined ? { details: authRes.failure.details } : {}),
+        },
+      } satisfies PoolRpcResponse;
+    }
+    const delegation = authRes.success;
+
+    if (method === "heartbeat") {
+      return {
+        ok: true,
+        data: {
+          schema: "v1",
+          delegationId: delegation.delegationId,
+          maxVms: delegation.maxVms,
+          allowedEnvs: delegation.allowedEnvs,
+          slidingTtlSeconds: delegation.slidingTtlSeconds,
+          expiresAt: new Date(delegation.expiresAtMs).toISOString(),
+          hardExpiresAt: new Date(delegation.hardExpiresAtMs).toISOString(),
+          renewed: true,
+        },
+      } satisfies PoolRpcResponse;
+    }
+
+    if (method === "status" || method === "ls") {
+      const leasesRes = yield* Effect.result(deps.listActiveLeases(delegation.ownerId, nowMs));
+      if (leasesRes._tag === "Failure") {
+        return { ok: false, error: { code: leasesRes.failure.code, message: leasesRes.failure.message } } satisfies PoolRpcResponse;
+      }
+      const slotsRes = yield* Effect.result(deps.listSlots(nowMs));
+      if (slotsRes._tag === "Failure") {
+        return { ok: false, error: { code: slotsRes.failure.code, message: slotsRes.failure.message } } satisfies PoolRpcResponse;
+      }
+      const ownedSlotIds = new Set(leasesRes.success.map((l) => l.slotId));
+      const ownedSlots = slotsRes.success.filter((s) => ownedSlotIds.has(s.slotId));
+      return {
+        ok: true,
+        data: {
+          schema: "v1",
+          observedAt: new Date(nowMs).toISOString(),
+          delegationId: delegation.delegationId,
+          ownerId: delegation.ownerId,
+          maxVms: delegation.maxVms,
+          activeLeaseCount: leasesRes.success.length,
+          remainingVms: Math.max(0, delegation.maxVms - leasesRes.success.length),
+          allowedEnvs: delegation.allowedEnvs,
+          expiresAt: new Date(delegation.expiresAtMs).toISOString(),
+          hardExpiresAt: new Date(delegation.hardExpiresAtMs).toISOString(),
+          totalSlots: ownedSlots.length,
+          slots: ownedSlots,
+          activeLeases: leasesRes.success,
+        },
+      } satisfies PoolRpcResponse;
+    }
+
+    if (method === "acquire") {
+      const envName = typeof params.env === "string" ? params.env.trim() : "";
+      if (!envName) {
+        return { ok: false, error: { code: "INVALID_INPUT", message: "pool.acquire requires params.env." } } satisfies PoolRpcResponse;
+      }
+      if (!delegation.allowedEnvs.includes(envName)) {
+        return {
+          ok: false,
+          error: {
+            code: "POOL_DELEGATION_FORBIDDEN",
+            message: `Delegation "${delegation.delegationId}" is not authorized for environment "${envName}".`,
+            details: { allowedEnvs: delegation.allowedEnvs },
+          },
+        } satisfies PoolRpcResponse;
+      }
+      const requestedMin = typeof params.min === "number" && Number.isInteger(params.min) ? params.min : 1;
+      const requestedMax = typeof params.max === "number" && Number.isInteger(params.max) ? params.max : requestedMin;
+      if (requestedMin < 1 || requestedMax < requestedMin) {
+        return {
+          ok: false,
+          error: { code: "INVALID_INPUT", message: "pool.acquire requires integer min >= 1 and max >= min." },
+        } satisfies PoolRpcResponse;
+      }
+
+      const activeRes = yield* Effect.result(deps.listActiveLeases(delegation.ownerId, nowMs));
+      if (activeRes._tag === "Failure") {
+        return { ok: false, error: { code: activeRes.failure.code, message: activeRes.failure.message } } satisfies PoolRpcResponse;
+      }
+      const activeCount = activeRes.success.length;
+      const remaining = Math.max(0, delegation.maxVms - activeCount);
+      if (activeCount + requestedMin > delegation.maxVms) {
+        return {
+          ok: false,
+          error: {
+            code: "POOL_DELEGATION_QUOTA_EXCEEDED",
+            message: `Delegation "${delegation.delegationId}" quota exceeded: active=${activeCount}, requestedMin=${requestedMin}, maxVms=${delegation.maxVms}.`,
+            details: { activeLeases: activeCount, remainingVms: remaining, maxVms: delegation.maxVms, requestedMin },
+          },
+        } satisfies PoolRpcResponse;
+      }
+      const effectiveMax = Math.min(requestedMax, remaining);
+      const acqRes = yield* Effect.result(deps.acquire({
+        env: envName,
+        min: requestedMin,
+        max: effectiveMax,
+        ownerId: delegation.ownerId,
+        keepWarm: typeof params.keepWarm === "string" || typeof params.keepWarm === "number" ? params.keepWarm : undefined,
+        ttlSeconds: typeof params.ttlSeconds === "number" ? params.ttlSeconds : undefined,
+        tier: typeof params.tier === "string" ? params.tier : undefined,
+        priority: params.priority === "high" || params.priority === "normal" || params.priority === "eco" ? params.priority : undefined,
+        keepSimulator: params.keepSimulator === true,
+        requestId: typeof params.requestId === "string" ? params.requestId : undefined,
+      }));
+      if (acqRes._tag === "Failure") {
+        return {
+          ok: false,
+          error: {
+            code: acqRes.failure.code,
+            message: acqRes.failure.message,
+            ...(acqRes.failure.details !== undefined ? { details: acqRes.failure.details } : {}),
+          },
+        } satisfies PoolRpcResponse;
+      }
+      return { ok: true, data: acqRes.success } satisfies PoolRpcResponse;
+    }
+
+    // method === "release"
+    if (params.archive === true) {
+      return {
+        ok: false,
+        error: {
+          code: "POOL_DELEGATION_FORBIDDEN",
+          message: "Delegated pool clients are not permitted to archive VMs; release returns child VMs to the warm pool.",
+        },
+      } satisfies PoolRpcResponse;
+    }
+    const requestedOwner = typeof params.ownerId === "string" ? params.ownerId.trim() : undefined;
+    if (requestedOwner && requestedOwner !== delegation.ownerId) {
+      return {
+        ok: false,
+        error: {
+          code: "POOL_DELEGATION_FORBIDDEN",
+          message: "Delegated pool clients may only release leases owned by their own delegation.",
+        },
+      } satisfies PoolRpcResponse;
+    }
+    const slotId = typeof params.slotId === "string" && params.slotId.trim() ? params.slotId.trim() : undefined;
+    const agentId = typeof params.agentId === "string" && params.agentId.trim() ? params.agentId.trim() : undefined;
+
+    if (slotId || agentId) {
+      const ownedRes = yield* Effect.result(deps.listActiveLeases(delegation.ownerId, nowMs));
+      if (ownedRes._tag === "Failure") {
+        return { ok: false, error: { code: ownedRes.failure.code, message: ownedRes.failure.message } } satisfies PoolRpcResponse;
+      }
+      const match = ownedRes.success.find((l) =>
+        (slotId ? l.slotId === slotId : true)
+        && (agentId ? l.agentId === agentId : true),
+      );
+      if (!match) {
+        return {
+          ok: false,
+          error: {
+            code: "POOL_DELEGATION_FORBIDDEN",
+            message: "Requested slot/agent is not an active lease owned by this delegation.",
+          },
+        } satisfies PoolRpcResponse;
+      }
+    }
+
+    const relRes = yield* Effect.result(deps.release({
+      slotId,
+      agentId,
+      ownerId: delegation.ownerId,
+      keepWarm: typeof params.keepWarm === "string" || typeof params.keepWarm === "number" ? params.keepWarm : undefined,
+    }));
+    if (relRes._tag === "Failure") {
+      return {
+        ok: false,
+        error: {
+          code: relRes.failure.code,
+          message: relRes.failure.message,
+          ...(relRes.failure.details !== undefined ? { details: relRes.failure.details } : {}),
+        },
+      } satisfies PoolRpcResponse;
+    }
+    return { ok: true, data: relRes.success } satisfies PoolRpcResponse;
+  });
+}
+
+export function servePoolStdio<R = never>(
+  deps: PoolServeDeps<R>,
+  io?: {
+    readonly stdin?: NodeJS.ReadableStream | undefined;
+    readonly writeLine?: ((line: string) => void) | undefined;
+  },
+): Effect.Effect<void, never, R> {
+  return Effect.gen(function* () {
+    const services = yield* Effect.context<R>();
+    yield* Effect.promise(() => new Promise<void>((resolvePromise) => {
+      const inputStream = (io?.stdin ?? process.stdin) as {
+        on(event: "data", listener: (chunk: Buffer | string) => void): unknown;
+        on(event: "end", listener: () => void): unknown;
+        on(event: "error", listener: () => void): unknown;
+      };
+      const writeLine = io?.writeLine ?? ((line: string) => { process.stdout.write(`${line}\n`); });
+      let buffer = "";
+      let oversized = false;
+      let chain = Promise.resolve();
+
+      const processLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        chain = chain.then(async () => {
+          const resp = await Effect.runPromise(
+            Effect.provide(handlePoolRpcRequest(trimmed, deps), services),
+          );
+          writeLine(JSON.stringify(resp));
+        });
+      };
+
+      inputStream.on("data", (chunk: Buffer | string) => {
+        const str = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        buffer += str;
+        if (!oversized && Buffer.byteLength(buffer, "utf8") > POOL_RPC_MAX_REQUEST_BYTES && !buffer.includes("\n")) {
+          oversized = true;
+        }
+        let nlIdx: number;
+        while ((nlIdx = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, nlIdx);
+          buffer = buffer.slice(nlIdx + 1);
+          if (oversized) {
+            oversized = false;
+            chain = chain.then(async () => {
+              writeLine(JSON.stringify({
+                ok: false,
+                error: { code: "INVALID_INPUT", message: `Pool RPC request exceeds ${POOL_RPC_MAX_REQUEST_BYTES} bytes.` },
+              }));
+            });
+          } else {
+            processLine(line);
+          }
+        }
+      });
+
+      inputStream.on("end", () => {
+        if (oversized) {
+          chain = chain.then(async () => {
+            writeLine(JSON.stringify({
+              ok: false,
+              error: { code: "INVALID_INPUT", message: `Pool RPC request exceeds ${POOL_RPC_MAX_REQUEST_BYTES} bytes.` },
+            }));
+          });
+        } else if (buffer.trim().length > 0) {
+          processLine(buffer);
+        }
+        void chain.then(() => resolvePromise());
+      });
+
+      inputStream.on("error", () => {
+        void chain.then(() => resolvePromise());
+      });
+    }));
+  });
+}
+
+export function buildDelegationEnvSnippetForPrompt(rawToken: string, endpoint: string): string {
+  return [
+    "umask 077",
+    `DELEG_ENV="\${CURSOR_USE_EPHEM_ROOT:-/tmp/cursor-use-delegation}/pool-delegation.env"`,
+    'mkdir -p -m 0700 "$(dirname "$DELEG_ENV")"',
+    "{",
+    `  printf 'export CURSOR_USE_POOL_TOKEN=%s\\n' ${shellQuoteDelegation(rawToken)}`,
+    `  printf 'export CURSOR_USE_POOL_ENDPOINT=%s\\n' ${shellQuoteDelegation(endpoint)}`,
+    '} > "$DELEG_ENV"',
+    'chmod 0600 "$DELEG_ENV"',
+    '. "$DELEG_ENV"',
+    "unset CURSOR_API_KEY",
+  ].join("\n");
+}
+
+export function defaultDelegationHomeEnvPath(): string {
+  return join(homedir(), ".config", "cursor-use", "env.sh");
+}

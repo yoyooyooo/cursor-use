@@ -11,6 +11,14 @@ import { assertInput, Fault, validateAgentId } from "./errors.ts";
 import * as operations from "./operations.ts";
 import { ReceiptStore, type Receipt, type ReceiptVm, type VmPin } from "./receipts.ts";
 import { prepareArtifactsRoot, resolveSafeArtifactOutput } from "./run-task.ts";
+import { defaultStateDir } from "./quota.ts";
+import {
+  buildPoolDelegationInjectScript,
+  makePoolDelegationStore,
+  validateDelegatePoolOptions,
+  type DelegationPublicInfo,
+  type ValidatedDelegationSpec,
+} from "./pool-delegation.ts";
 
 export const VM_LEASE_JSON_PATH = "/tmp/cursor-use-lease.json";
 export const VM_LEASE_EXPIRES_PATH = "/tmp/cursor-use-lease.expires";
@@ -2100,6 +2108,11 @@ export type VmUpLaunchOptions = {
   readonly forceRelock?: boolean | undefined;
   readonly relockReason?: "phantom-lease-idle" | "dead-ssh-active-run" | undefined;
   readonly verifyAgent?: boolean | undefined;
+  readonly delegatePool?: number | undefined;
+  readonly delegateEnvs?: string | ReadonlyArray<string> | undefined;
+  readonly delegateEndpoint?: string | undefined;
+  readonly __delegationStateDir?: string | undefined;
+  readonly __detectEndpoint?: (() => string | undefined) | undefined;
 };
 
 export function chooseVmDefaultModel(cliModel: string | undefined, config: UserConfig, explicitTier?: string | undefined): string | undefined {
@@ -2746,7 +2759,60 @@ export function vmUp(options: VmUpLaunchOptions) {
           idleSinceEpoch: undefined,
         }));
       }
-      return { ...res, ...nameAndLabels(ids.vmName, ids.labels) };
+      const dlgStateDir = options.__delegationStateDir ?? defaultStateDir();
+      const dlgStore = makePoolDelegationStore(dlgStateDir);
+      let delegationInfo: DelegationPublicInfo | undefined;
+      if (options.delegatePool !== undefined && aid) {
+        const spec: ValidatedDelegationSpec = yield* operations.validate(() => validateDelegatePoolOptions({
+          delegatePool: options.delegatePool!,
+          delegateEnvs: options.delegateEnvs,
+          delegateEndpoint: options.delegateEndpoint,
+          defaultEnv: options.env,
+          ...(options.__detectEndpoint ? { detectEndpoint: options.__detectEndpoint } : {}),
+        }));
+        const minted = yield* dlgStore.mint({
+          endpoint: spec.endpoint,
+          maxVms: spec.maxVms,
+          allowedEnvs: spec.allowedEnvs,
+          parentAgentId: aid,
+          slidingTtlSeconds: spec.slidingTtlSeconds,
+          parentTtlSeconds: res.ttlSeconds,
+        });
+        const host = "host" in res && typeof res.host === "string" ? res.host : undefined;
+        const sshUser = "sshUser" in res && typeof res.sshUser === "string" ? res.sshUser : "ubuntu";
+        if (host && res.transport === "ssh") {
+          const transport = yield* VmTransport;
+          const injectRes = yield* Effect.result(transport.sshExec({
+            host,
+            user: sshUser,
+            remoteCommand: buildPoolDelegationInjectScript({
+              rawToken: minted.rawToken,
+              endpoint: spec.endpoint,
+            }),
+            connectTimeoutSeconds: 5,
+            timeoutSeconds: 20,
+          }));
+          if (injectRes._tag === "Failure" || injectRes.success.exitCode !== 0) {
+            yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
+            return yield* Effect.fail(new Fault({
+              code: "POOL_DELEGATION_INJECT_FAILED",
+              message: `Failed to inject delegated pool credentials into parent VM "${aid}".`,
+            }));
+          }
+        }
+        delegationInfo = minted.info;
+      } else if (aid && res.mode === "extended") {
+        // Automatic sliding auto-renewal for active parent delegations on hot-extend
+        yield* Effect.ignore(dlgStore.renewForParent({
+          parentAgentId: aid,
+          extendHardCeilingSeconds: Math.max(res.ttlSeconds, 86_400),
+        }));
+      }
+      return {
+        ...res,
+        ...nameAndLabels(ids.vmName, ids.labels),
+        ...(delegationInfo ? { delegation: delegationInfo } : {}),
+      };
     })),
     Effect.provideServiceEffect(UpRef, Effect.sync(() => ({ ids: {} }))),
   );
@@ -3772,6 +3838,25 @@ export function vmDown(options: VmDownOptions) {
           : (releaseMethod === "ssh-lease-file" || releaseMethod === "api-cancel" ? { idleSinceEpoch: nowEpoch } : {})),
       }));
     }
+    let revokedDelegationIds: ReadonlyArray<string> = [];
+    let cascadeReleasedChildCount = 0;
+    if (target.agentId) {
+      const dlgStateDir = defaultStateDir();
+      const dlgStore = makePoolDelegationStore(dlgStateDir);
+      const activeForParent = yield* Effect.orElseSucceed(
+        dlgStore.listActiveForParent({ parentAgentId: target.agentId }),
+        () => [] as const,
+      );
+      if (activeForParent.length > 0) {
+        const poolMod = yield* Effect.promise(() => import("./pool.ts"));
+        const cascaded = yield* poolMod.cascadeRevokeDelegationsForParent({
+          parentAgentId: target.agentId,
+          stateDir: dlgStateDir,
+        });
+        revokedDelegationIds = cascaded.revokedDelegationIds;
+        cascadeReleasedChildCount = cascaded.releasedChildCount;
+      }
+    }
     return {
       released: true,
       releaseMethod,
@@ -3784,6 +3869,7 @@ export function vmDown(options: VmDownOptions) {
       downloadedArtifacts,
       archived,
       ...(savedBundles.length > 0 ? { savedBundles } : {}),
+      ...(revokedDelegationIds.length > 0 ? { revokedDelegationIds, cascadeReleasedChildCount } : {}),
     };
   });
 }
@@ -4572,6 +4658,7 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
       return outcome.success;
     }), { concurrency });
 
+    const dlgStoreForReconcile = !options.dryRun ? makePoolDelegationStore(defaultStateDir()) : undefined;
     for (const item of pinOutcomes) {
       if (item.action === "failed") {
         summary.failedCount++;
@@ -4580,6 +4667,15 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
         if (item.action === "extended") summary.extendedCount++;
         else if (item.action === "rolled-over") summary.rolledOverCount++;
         else if (item.action === "woken") summary.wokenCount++;
+        if (
+          dlgStoreForReconcile
+          && (item.action === "healthy" || item.action === "extended" || item.action === "rolled-over" || item.action === "woken")
+        ) {
+          yield* Effect.ignore(dlgStoreForReconcile.renewForParent({
+            parentAgentId: item.agentId,
+            extendHardCeilingSeconds: 86_400,
+          }));
+        }
       }
       items.push(item);
     }
