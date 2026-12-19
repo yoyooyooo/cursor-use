@@ -494,7 +494,8 @@ export function buildSingleTurnEntrypointScript(input: EntrypointBuildInput): st
       ]
     : [];
 
-  const workloadScriptText = `#!/usr/bin/env bash\nset -e\n${input.command}\n`;
+  const normalizedCommand = input.command.replace(/\r\n/g, "\n");
+  const workloadScriptText = `#!/usr/bin/env bash\nset -e\n${normalizedCommand}\n`;
   let workloadEofTag = `__CU_WORK_${createHash("sha256").update(workloadScriptText).digest("hex").slice(0, 12)}__`;
   while (workloadScriptText.includes(workloadEofTag)) {
     workloadEofTag = `${workloadEofTag}_X`;
