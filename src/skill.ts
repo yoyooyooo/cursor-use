@@ -6,6 +6,10 @@ import { fileURLToPath } from "node:url";
 import { Effect } from "effect";
 import { version } from "../package.json";
 import embeddedSkillMarkdown from "../skills/cursor-use/SKILL.md" with { type: "text" };
+import refVmPool from "../skills/cursor-use/references/vm-pool.md" with { type: "text" };
+import refJobsArtifacts from "../skills/cursor-use/references/jobs-artifacts.md" with { type: "text" };
+import refEnvsModels from "../skills/cursor-use/references/envs-models.md" with { type: "text" };
+import refRecovery from "../skills/cursor-use/references/recovery.md" with { type: "text" };
 import { assertInput, Fault } from "./errors.ts";
 
 export const SKILL_NAME = "cursor-use";
@@ -13,12 +17,24 @@ export const SKILL_MARKER_FILENAME = ".cursor-use-skill.json";
 const SKILL_BYTES = Buffer.byteLength(embeddedSkillMarkdown, "utf8");
 const SKILL_SHA256 = createHash("sha256").update(embeddedSkillMarkdown, "utf8").digest("hex");
 
+export const SKILL_SECTIONS = ["vm-pool", "jobs-artifacts", "envs-models", "recovery", "all"] as const;
+export type SkillSection = typeof SKILL_SECTIONS[number];
+
+const EMBEDDED_REFERENCES: Readonly<Record<Exclude<SkillSection, "all">, { readonly filename: string; readonly content: string }>> = {
+  "vm-pool": { filename: "vm-pool.md", content: refVmPool },
+  "jobs-artifacts": { filename: "jobs-artifacts.md", content: refJobsArtifacts },
+  "envs-models": { filename: "envs-models.md", content: refEnvsModels },
+  "recovery": { filename: "recovery.md", content: refRecovery },
+};
+
 export interface SkillInfo {
   readonly name: string;
   readonly version: string;
   readonly sha256: string;
   readonly bytes: number;
   readonly content: string;
+  readonly section?: SkillSection;
+  readonly references?: ReadonlyArray<string>;
 }
 
 export interface SkillPathInfo {
@@ -27,6 +43,7 @@ export interface SkillPathInfo {
   readonly sha256: string;
   readonly bytes: number;
   readonly path: string;
+  readonly referencesDir: string;
   readonly source: "package-tree" | "materialized-cache";
 }
 
@@ -39,6 +56,7 @@ export interface SkillInstallResult {
   readonly destRoot: string;
   readonly targetDir: string;
   readonly skillFile: string;
+  readonly references: ReadonlyArray<string>;
   readonly forced: boolean;
 }
 
@@ -70,7 +88,7 @@ function isVirtualBunfsPath(candidate: string): boolean {
   return candidate.startsWith("/$bunfs/") || candidate.includes("/$bunfs/") || /^[A-Za-z]:[\\/]~BUN[\\/]/i.test(candidate);
 }
 
-function tryPackageTreeSkillPath(): string | undefined {
+function tryPackageTreeSkillPath(): { readonly path: string; readonly referencesDir: string } | undefined {
   try {
     const candidate = fileURLToPath(new URL("../skills/cursor-use/SKILL.md", import.meta.url));
     if (isVirtualBunfsPath(candidate)) return undefined;
@@ -78,19 +96,33 @@ function tryPackageTreeSkillPath(): string | undefined {
     if (!st || !st.isFile()) return undefined;
     const diskContent = readFileSync(candidate, "utf8");
     const diskSha = createHash("sha256").update(diskContent, "utf8").digest("hex");
-    return diskSha === SKILL_SHA256 ? candidate : undefined;
+    if (diskSha !== SKILL_SHA256) return undefined;
+    return { path: candidate, referencesDir: join(dirname(candidate), "references") };
   } catch {
     return undefined;
   }
 }
 
-function materializeCachedSkillFile(): string {
+function writeFileAtomically(targetPath: string, content: string): void {
+  const existing = lstatSync(targetPath, { throwIfNoEntry: false });
+  if (existing && (existing.isSymbolicLink() || existing.isDirectory())) {
+    throw new Fault({ code: "SKILL_INSTALL_UNSAFE", message: "Refusing to write skill file over a symlink or directory.", details: { targetPath } });
+  }
+  const parent = dirname(targetPath);
+  const tmpPath = join(parent, `.tmp-${process.pid}-${randomUUID().slice(0, 8)}`);
+  writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o644 });
+  chmodSync(tmpPath, 0o644);
+  renameSync(tmpPath, targetPath);
+}
+
+function materializeCachedSkillFile(): { readonly path: string; readonly referencesDir: string } {
   const xdgCache = process.env.XDG_CACHE_HOME?.trim();
   const cacheBase = xdgCache && isAbsolute(xdgCache)
     ? xdgCache
     : join(resolveHomeDir(), ".cache");
   const skillDir = join(cacheBase, "cursor-use", "skills", `v${version}`, SKILL_NAME);
-  mkdirSync(skillDir, { recursive: true, mode: 0o700 });
+  const refsDir = join(skillDir, "references");
+  mkdirSync(refsDir, { recursive: true, mode: 0o700 });
   const dirStat = lstatSync(skillDir, { throwIfNoEntry: false });
   if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
     throw new Fault({ code: "SKILL_CACHE_UNSAFE", message: "Refusing to write cached SKILL.md through a non-directory or symlinked cache path." });
@@ -100,19 +132,38 @@ function materializeCachedSkillFile(): string {
   if (existing?.isSymbolicLink()) {
     throw new Fault({ code: "SKILL_CACHE_UNSAFE", message: "Refusing to overwrite a symlinked cached SKILL.md." });
   }
+  let upToDate = false;
   if (existing?.isFile()) {
     try {
       const curSha = createHash("sha256").update(readFileSync(targetFile, "utf8"), "utf8").digest("hex");
-      if (curSha === SKILL_SHA256) return targetFile;
+      upToDate = curSha === SKILL_SHA256;
     } catch {
-      // Rewrite below via atomic temp file.
+      upToDate = false;
     }
   }
-  const tmpFile = join(skillDir, `.SKILL.md.tmp-${process.pid}-${randomUUID().slice(0, 8)}`);
-  writeFileSync(tmpFile, embeddedSkillMarkdown, { encoding: "utf8", mode: 0o644 });
-  chmodSync(tmpFile, 0o644);
-  renameSync(tmpFile, targetFile);
-  return targetFile;
+  if (!upToDate) {
+    writeFileAtomically(targetFile, embeddedSkillMarkdown);
+  }
+  for (const ref of Object.values(EMBEDDED_REFERENCES)) {
+    const refPath = join(refsDir, ref.filename);
+    const refStat = lstatSync(refPath, { throwIfNoEntry: false });
+    if (refStat?.isSymbolicLink()) {
+      throw new Fault({ code: "SKILL_CACHE_UNSAFE", message: `Refusing to overwrite symlinked cached reference ${ref.filename}.` });
+    }
+    const refSha = createHash("sha256").update(ref.content, "utf8").digest("hex");
+    let refFresh = false;
+    if (refStat?.isFile()) {
+      try {
+        refFresh = createHash("sha256").update(readFileSync(refPath, "utf8"), "utf8").digest("hex") === refSha;
+      } catch {
+        refFresh = false;
+      }
+    }
+    if (!refFresh) {
+      writeFileAtomically(refPath, ref.content);
+    }
+  }
+  return { path: targetFile, referencesDir: refsDir };
 }
 
 function isCursorUseManagedDir(targetDir: string): boolean {
@@ -129,48 +180,60 @@ function isCursorUseManagedDir(targetDir: string): boolean {
   }
 }
 
-function writeFileAtomically(targetPath: string, content: string): void {
-  const existing = lstatSync(targetPath, { throwIfNoEntry: false });
-  if (existing && (existing.isSymbolicLink() || existing.isDirectory())) {
-    throw new Fault({ code: "SKILL_INSTALL_UNSAFE", message: "Refusing to write skill file over a symlink or directory.", details: { targetPath } });
-  }
-  const parent = dirname(targetPath);
-  const tmpPath = join(parent, `.tmp-${process.pid}-${randomUUID().slice(0, 8)}`);
-  writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o644 });
-  chmodSync(tmpPath, 0o644);
-  renameSync(tmpPath, targetPath);
-}
-
-export function getEmbeddedSkill(): SkillInfo {
-  return {
-    name: SKILL_NAME,
-    version,
-    sha256: SKILL_SHA256,
-    bytes: SKILL_BYTES,
-    content: embeddedSkillMarkdown,
-  };
-}
-
-export const resolveBundledSkillPath = (): Effect.Effect<SkillPathInfo, Fault> => Effect.try({
-  try: () => {
-    const pkgPath = tryPackageTreeSkillPath();
-    if (pkgPath) {
-      return {
-        name: SKILL_NAME,
-        version,
-        sha256: SKILL_SHA256,
-        bytes: SKILL_BYTES,
-        path: pkgPath,
-        source: "package-tree" as const,
-      };
-    }
-    const cachedPath = materializeCachedSkillFile();
+export function getEmbeddedSkill(section?: string): SkillInfo {
+  const refNames = Object.keys(EMBEDDED_REFERENCES);
+  if (section === undefined) {
     return {
       name: SKILL_NAME,
       version,
       sha256: SKILL_SHA256,
       bytes: SKILL_BYTES,
-      path: cachedPath,
+      content: embeddedSkillMarkdown,
+      references: refNames,
+    };
+  }
+  const normalized = section.trim().toLowerCase();
+  assertInput(
+    (SKILL_SECTIONS as ReadonlyArray<string>).includes(normalized),
+    `Invalid --section "${section}". Expected one of: ${SKILL_SECTIONS.join(", ")}.`,
+  );
+  const typedSection = normalized as SkillSection;
+  const content = typedSection === "all"
+    ? [embeddedSkillMarkdown.trimEnd(), ...Object.values(EMBEDDED_REFERENCES).map((r) => r.content.trimEnd())].join("\n\n---\n\n") + "\n"
+    : EMBEDDED_REFERENCES[typedSection].content;
+  return {
+    name: SKILL_NAME,
+    version,
+    sha256: createHash("sha256").update(content, "utf8").digest("hex"),
+    bytes: Buffer.byteLength(content, "utf8"),
+    content,
+    section: typedSection,
+    references: refNames,
+  };
+}
+
+export const resolveBundledSkillPath = (): Effect.Effect<SkillPathInfo, Fault> => Effect.try({
+  try: () => {
+    const pkg = tryPackageTreeSkillPath();
+    if (pkg) {
+      return {
+        name: SKILL_NAME,
+        version,
+        sha256: SKILL_SHA256,
+        bytes: SKILL_BYTES,
+        path: pkg.path,
+        referencesDir: pkg.referencesDir,
+        source: "package-tree" as const,
+      };
+    }
+    const cached = materializeCachedSkillFile();
+    return {
+      name: SKILL_NAME,
+      version,
+      sha256: SKILL_SHA256,
+      bytes: SKILL_BYTES,
+      path: cached.path,
+      referencesDir: cached.referencesDir,
       source: "materialized-cache" as const,
     };
   },
@@ -206,18 +269,25 @@ export const installBundledSkill = (options: { readonly dest?: string | undefine
       }
     }
 
+    const referenceFilenames = Object.values(EMBEDDED_REFERENCES).map((r) => `references/${r.filename}`);
     const markerPayload = `${JSON.stringify({
       managedBy: "cursor-use",
       name: SKILL_NAME,
       version,
       sha256: SKILL_SHA256,
       bytes: SKILL_BYTES,
+      references: referenceFilenames,
     }, null, 2)}\n`;
 
     if (action === "updated") {
       const skillFile = join(targetDir, "SKILL.md");
       const markerFile = join(targetDir, SKILL_MARKER_FILENAME);
+      const refsDir = join(targetDir, "references");
+      mkdirSync(refsDir, { recursive: true, mode: 0o755 });
       writeFileAtomically(skillFile, embeddedSkillMarkdown);
+      for (const ref of Object.values(EMBEDDED_REFERENCES)) {
+        writeFileAtomically(join(refsDir, ref.filename), ref.content);
+      }
       writeFileAtomically(markerFile, markerPayload);
       return {
         action,
@@ -228,14 +298,19 @@ export const installBundledSkill = (options: { readonly dest?: string | undefine
         destRoot,
         targetDir,
         skillFile,
+        references: referenceFilenames,
         forced: force,
       };
     }
 
     const stagingDir = join(destRoot, `.cursor-use-skill.tmp-${process.pid}-${randomUUID().slice(0, 8)}`);
-    mkdirSync(stagingDir, { mode: 0o755 });
+    const stagingRefsDir = join(stagingDir, "references");
+    mkdirSync(stagingRefsDir, { recursive: true, mode: 0o755 });
     try {
       writeFileAtomically(join(stagingDir, "SKILL.md"), embeddedSkillMarkdown);
+      for (const ref of Object.values(EMBEDDED_REFERENCES)) {
+        writeFileAtomically(join(stagingRefsDir, ref.filename), ref.content);
+      }
       writeFileAtomically(join(stagingDir, SKILL_MARKER_FILENAME), markerPayload);
       renameSync(stagingDir, targetDir);
     } catch (err) {
@@ -252,6 +327,7 @@ export const installBundledSkill = (options: { readonly dest?: string | undefine
       destRoot,
       targetDir,
       skillFile: join(targetDir, "SKILL.md"),
+      references: referenceFilenames,
       forced: force,
     };
   },

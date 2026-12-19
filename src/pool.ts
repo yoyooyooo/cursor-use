@@ -1155,7 +1155,7 @@ function syncDiscoveredVmsToPool(envFilter?: string) {
         ? yield* Effect.orElseSucceed(receiptOpt.value.listActivePinnedVmIds(), () => [] as ReadonlyArray<string>)
         : [],
     );
-    const listed = yield* Effect.result(listVms({}));
+    const listed = yield* Effect.result(listVms(envFilter ? { environmentName: envFilter } : {}));
     if (listed._tag === "Failure") return [] as ReadonlyArray<DiscoveredVm>;
     const nowMs = yield* Clock.currentTimeMillis;
     const nowIso = new Date(nowMs).toISOString();
