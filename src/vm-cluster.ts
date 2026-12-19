@@ -904,22 +904,11 @@ export function vmClusterDown(options: VmClusterDownOptions) {
       };
     }
 
+    const activePinIds = new Set(
+      yield* Effect.orElseSucceed(store.listActivePinnedVmIds(), () => [] as ReadonlyArray<string>),
+    );
     const items = yield* Effect.forEach(targets, (target) => Effect.gen(function* () {
-      let unpinned = false;
-      if (target.agentId) {
-        const unpinnedItems = yield* Effect.orElseSucceed(
-          store.unpin({ agentId: target.agentId, reason: options.archive ? "cluster-archived" : "cluster-down" }),
-          () => [] as ReadonlyArray<VmPin>,
-        );
-        unpinned = unpinnedItems.length > 0;
-      } else if (target.vmName) {
-        const unpinnedItems = yield* Effect.orElseSucceed(
-          store.unpin({ vmName: target.vmName, reason: options.archive ? "cluster-archived" : "cluster-down" }),
-          () => [] as ReadonlyArray<VmPin>,
-        );
-        unpinned = unpinnedItems.length > 0;
-      }
-
+      const wasPinned = Boolean(target.agentId && activePinIds.has(target.agentId));
       const downOutcome = yield* Effect.result(
         vmDown({
           name: target.vmName,
@@ -944,10 +933,25 @@ export function vmClusterDown(options: VmClusterDownOptions) {
           ...(target.host ? { host: target.host } : {}),
           released: false,
           archived: false,
-          unpinned,
+          unpinned: false,
           errorCode: downOutcome.failure.code,
           error: downOutcome.failure.message,
         };
+      }
+
+      let unpinned = wasPinned;
+      if (target.agentId) {
+        const unpinnedItems = yield* Effect.orElseSucceed(
+          store.unpin({ agentId: target.agentId, reason: options.archive ? "cluster-archived" : "cluster-down" }),
+          () => [] as ReadonlyArray<VmPin>,
+        );
+        unpinned = unpinned || unpinnedItems.length > 0;
+      } else if (target.vmName) {
+        const unpinnedItems = yield* Effect.orElseSucceed(
+          store.unpin({ vmName: target.vmName, reason: options.archive ? "cluster-archived" : "cluster-down" }),
+          () => [] as ReadonlyArray<VmPin>,
+        );
+        unpinned = unpinned || unpinnedItems.length > 0;
       }
 
       return {

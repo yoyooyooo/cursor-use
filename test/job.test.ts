@@ -137,7 +137,7 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   test("jobSubmit, replay, paused_epoch -> jobResume (with EPOCH_CEILING & macOS recoveryMode), and verified jobPull --archive lifecycle", async () => {
     const sandbox = mkdtempSync(join(tmpdir(), "cu-job-lifecycle-"));

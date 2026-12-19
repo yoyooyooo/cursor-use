@@ -137,7 +137,7 @@ async function ensureWritableArtifactsDir(dirPath: string): Promise<void> {
   } catch (err) {
     // On macOS VirtualMac2,1, /opt is root:wheel while guest pod-daemon watches /opt/cursor/artifacts.
     if ((err as NodeJS.ErrnoException).code === "EACCES" && insideArtifactsRoot) {
-      const uid = typeof process.getuid === "function" ? String(process.getuid()) : "501";
+      const uid = typeof process.getuid === "function" ? String(process.getuid()) : "self";
       const proc = Bun.spawnSync(["sudo", "-n", "install", "-d", "-m", "0755", "-o", uid, normalizedDir], {
         stdout: "ignore",
         stderr: "ignore",
