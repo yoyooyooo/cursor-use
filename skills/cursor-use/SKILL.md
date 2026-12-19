@@ -55,7 +55,7 @@ All duration flags (`--ttl`, `--rollover-after`, `--wait-timeout`, `--keep-warm`
 | Warm VM lifecycle (0-token SSH) | `cursor-use vm up --env <env> --name <vm> --ttl 30m`, `vm exec --name <vm> --cmd '...' [--detach]`, `vm down --name <vm> --out ./out` |
 | Autonomous multi-day keep-alive | `cursor-use vm pin --name <vm> --ttl 1h --rollover-after 23h30m`, `vm reconcile`, `vm unpin --name <vm>` |
 | Multi-VM clusters & inter-VM mesh | `cursor-use vm cluster up --prefix <p> --count 4 --env <env>`, `vm cluster exec --prefix <p> --cmd '...'`, `vm cluster down --prefix <p>` |
-| Warm VM pool | `cursor-use pool acquire --env <env> --min 1 --max 4 --keep-warm 15m`, `pool release --slot-id <id>`, `pool status` |
+| Warm VM pool & delegated sessions | `cursor-use pool acquire --env <env> --min 1 --max 4 --keep-warm 15m [--delegate-pool 4]`, `pool release`, `pool status`, `pool serve` |
 | Detached batch jobs | `cursor-use job submit --env <env> --cmd '...' --push $HOME/work/<project> --drain-after 40m`, `job status`, `job resume`, `job pull --out ./out` |
 | Sharded artifacts (up to 2 GiB/part) | `cursor-use artifacts bundle push --src <dir> --name <b>`, `artifacts bundle pull --agent-id <bc-...> --name <b> --out ./out` |
 | Environments, secrets & quota | `cursor-use envs show --name <env>`, `envs create/update/rebuild`, `envs secrets set`, `cursor-use quota` |
@@ -65,6 +65,14 @@ All duration flags (`--ttl`, `--rollover-after`, `--wait-timeout`, `--keep-warm`
 - **Data-plane routing & swarm topologies**: `vm cluster exec` injects `CURSOR_VM_SHARD_*` and `CURSOR_VM_PEERS` across all shards at 0 LLM tokens.
 - **East-West vs. North-South Data Plane**: Transfer large datasets directly peer-to-peer over Tailscale mesh (East-West) instead of round-tripping through the caller (North-South).
 - **Autonomous Cloud Master + Pure-Compute Peer Swarm**: Use one Cloud VM as coordinator and attach compute peers over SSH mesh. Configure ordered `sshUsers` in `config.json` and use `modelRoles` for `@role` model aliases.
+
+## Zero-Ceremony Delegated Pool Sessions (`--delegate-pool` & `pool serve`)
+
+Grant a Master Cloud VM bounded authority to lease up to `K` worker VMs from the warm pool without exposing `CURSOR_API_KEY`:
+
+- Pass `--delegate-pool <K>` (`1..32`, optional `--delegate-envs <csv>`, `--delegate-endpoint ssh://user@host`) on `vm up`, `pool acquire`, `job submit`, or `run`.
+- Injects `CURSOR_USE_POOL_TOKEN` + `CURSOR_USE_POOL_ENDPOINT` into `0600` ephemeral RAM env; inside the Master VM, standard `cursor-use pool acquire / status / release` routes transparently over `ssh <endpoint> cursor-use pool serve`.
+- Sliding expiry auto-renews on 120s lease heartbeats and pool RPCs; tearing down or releasing the parent VM cascade-revokes the session and releases all child VMs back to the warm pool.
 
 ## Deep-Dive References
 
