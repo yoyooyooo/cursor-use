@@ -1209,8 +1209,10 @@ export function buildPoolSlotHealScript(options: {
     `printf '{"leaseId":%s,"owner":%s,"expiresAtEpoch":%s}\\n' ${shellQuote(JSON.stringify(options.leaseId))} ${shellQuote(JSON.stringify(options.ownerId))} "${expSec}" > "$HOME/.cursor-use/lock.tmp.$$"`,
     'mv -f "$HOME/.cursor-use/lock.tmp.$$" "$HOME/.cursor-use/lock"',
     "if [ -f /tmp/cursor-use-lease.expires ] && [ ! -L /tmp/cursor-use-lease.expires ]; then",
-    `  printf '%s\\n' "${expSec}" > "/tmp/cursor-use-lease.expires.tmp.$$"`,
-    '  mv -f "/tmp/cursor-use-lease.expires.tmp.$$" /tmp/cursor-use-lease.expires',
+    '  TMP_HOLD=$(mktemp /tmp/cursor-use-lease.expires.tmp.XXXXXX)',
+    '  chmod 0600 "$TMP_HOLD"',
+    `  printf '%s\\n' "${expSec}" > "$TMP_HOLD"`,
+    '  mv -f "$TMP_HOLD" /tmp/cursor-use-lease.expires',
     "fi",
   ];
   return ["set -e", ...fencedLock.slice(0, 2), ...platformCheck, ...fencedLock.slice(2), "printf 'POOL_SLOT_READY\\n'"].join("\n");
@@ -1383,6 +1385,7 @@ export function poolAcquire(options: PoolAcquireOptions) {
       const maxActiveVms = options.maxActiveVms ?? DEFAULT_POOL_MAX_ACTIVE_VMS;
       assertInput(Number.isInteger(maxActiveVms) && maxActiveVms >= 1 && maxActiveVms <= 50, "--max-active-vms must be 1..50.");
       const tier = options.tier ?? "cheap";
+      assertInput(["cheap", "tiny", "auto"].includes(tier), '--tier must be "cheap", "tiny", or "auto".');
       const ownerId = (options.ownerId ?? "local-controller").trim();
       const requestIdPrefix = options.requestId ?? `pool_${nowMs.toString(36)}_${randomBytes(3).toString("hex")}`;
       return { min, max, keepWarmSeconds, ttlSeconds, priority, maxActiveVms, tier, ownerId, requestIdPrefix };
@@ -1717,8 +1720,10 @@ export function buildFencedWarmReleaseScript(leaseId: string, expEpoch: number):
     "if [ -f /tmp/cursor-use-lease.expires ] && [ ! -L /tmp/cursor-use-lease.expires ]; then",
     "  OLD_EXP=$(tr -dc '0-9' < /tmp/cursor-use-lease.expires 2>/dev/null || true)",
     '  if [ -n "$OLD_EXP" ] && [ "$OLD_EXP" -gt "$NOW_EPOCH" ]; then',
-    `    printf '%s\\n' "${expEpoch}" > "/tmp/cursor-use-lease.expires.tmp.$$"`,
-    '    mv -f "/tmp/cursor-use-lease.expires.tmp.$$" /tmp/cursor-use-lease.expires',
+    '    TMP_HOLD=$(mktemp /tmp/cursor-use-lease.expires.tmp.XXXXXX)',
+    '    chmod 0600 "$TMP_HOLD"',
+    `    printf '%s\\n' "${expEpoch}" > "$TMP_HOLD"`,
+    '    mv -f "$TMP_HOLD" /tmp/cursor-use-lease.expires',
     "    printf 'HOLD_CONFIRMED\\n'",
     "    exit 0",
     "  fi",
@@ -1835,6 +1840,14 @@ export function poolRelease(options: {
             ? sshRes.failure.message
             : (sshRes.success.stderr.trim() || `SSH exit code ${sshRes.success.exitCode}`);
           failures.push({ slotId: slot.slotId, agentId: slot.agentId, error: errMsg });
+          continue;
+        }
+        if (sshRes.success.stdout.includes("LOCK_OWNED_BY_OTHER")) {
+          failures.push({
+            slotId: slot.slotId,
+            agentId: slot.agentId,
+            error: "Remote slot lock is owned by a newer active lease; refusing to clobber replacement owner.",
+          });
           continue;
         }
         holdConfirmed = sshRes.success.stdout.includes("HOLD_CONFIRMED");

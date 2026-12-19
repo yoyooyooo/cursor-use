@@ -86,6 +86,21 @@ export function formatErrorEnvelope(fault: Fault): ErrorRecoveryEnvelope {
   } else if (fault.code === "TIER_ESCALATION_BLOCKED") {
     retryable = false;
     hints.push("The requested model conflicts with the non-escalating --tier guard (cheap/tiny). Select a low-cost model or omit --tier.");
+  } else if (fault.code === "JOB_NOT_FOUND") {
+    retryable = false;
+    nextCommand = "cursor-use job ls --json";
+    hints.push("Inspect known local job records via `cursor-use job ls --json`.");
+  } else if (fault.code === "JOB_STATE_CONFLICT") {
+    retryable = Boolean(fault.retryAfterSeconds);
+    hints.push("Inspect current job state via `cursor-use job status <jobId> --json` before retrying.");
+  } else if (fault.code === "EPOCH_CEILING") {
+    retryable = false;
+    const jobId = (fault.details as { jobId?: string } | undefined)?.jobId;
+    if (jobId) nextCommand = `cursor-use job resume ${jobId} --max-epochs <N> --json`;
+    hints.push("Explicit supervisor authorization (`--max-epochs`) is required to continue past the configured epoch budget.");
+  } else if (fault.code === "JOB_CHECKPOINT_CORRUPT") {
+    retryable = false;
+    hints.push("Remote job_result.json failed schema validation; inspect `run.log` via `cursor-use artifacts download`.");
   } else if (fault.code === "POOL_CAPACITY_EXHAUSTED") {
     retryable = true;
     pollAfterSec = pollAfterSec ?? 15;
