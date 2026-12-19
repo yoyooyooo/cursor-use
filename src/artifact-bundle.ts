@@ -13,6 +13,8 @@ export const DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS = 900;
 export const DEFAULT_BUNDLE_PULL_CONCURRENCY = 3;
 export const DEFAULT_BUNDLE_PULL_RETRIES = 2;
 export const DEFAULT_ARTIFACTS_DIR = "/opt/cursor/artifacts";
+export const MAX_BUNDLE_PARTS = 4096;
+const MAX_TAR_METADATA_BYTES = 64 * 1024;
 
 const BUNDLE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const PART_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,140}\.tar\.part\d{2,4}$/;
@@ -113,7 +115,8 @@ async function ensureWritableArtifactsDir(dirPath: string): Promise<void> {
     await mkdir(dirPath, { recursive: true, mode: 0o755 });
   } catch (err) {
     // On macOS VirtualMac2,1, /opt is root:wheel while guest pod-daemon watches /opt/cursor/artifacts.
-    if ((err as NodeJS.ErrnoException).code === "EACCES" && dirPath.startsWith("/opt/cursor/artifacts")) {
+    const insideArtifactsRoot = dirPath === DEFAULT_ARTIFACTS_DIR || dirPath.startsWith(`${DEFAULT_ARTIFACTS_DIR}/`);
+    if ((err as NodeJS.ErrnoException).code === "EACCES" && insideArtifactsRoot) {
       const uid = typeof process.getuid === "function" ? String(process.getuid()) : "501";
       const proc = Bun.spawnSync(["sudo", "-n", "install", "-d", "-m", "0755", "-o", uid, dirPath], {
         stdout: "ignore",
@@ -236,6 +239,17 @@ type CollectedEntry = {
   readonly mtimeSec: number;
 };
 
+function assertSafeBundleEntryRelPath(relPath: string): void {
+  assertInput(
+    relPath.length > 0
+      && !relPath.startsWith("/")
+      && !relPath.includes("\\")
+      && !relPath.includes("\0")
+      && relPath.split("/").every((seg) => seg.length > 0 && seg !== "." && seg !== ".."),
+    `Unsupported or unsafe entry filename "${relPath}" in bundle source.`,
+  );
+}
+
 async function collectSourceEntries(srcResolved: string, includeMacosMetadata: boolean): Promise<{
   readonly sourceKind: "file" | "directory";
   readonly rootEntryName?: string | undefined;
@@ -249,6 +263,7 @@ async function collectSourceEntries(srcResolved: string, includeMacosMetadata: b
   }
   if (rootStat.isFile()) {
     const fileName = basename(srcResolved);
+    assertSafeBundleEntryRelPath(fileName);
     return {
       sourceKind: "file",
       rootEntryName: fileName,
@@ -273,6 +288,7 @@ async function collectSourceEntries(srcResolved: string, includeMacosMetadata: b
       if (!includeMacosMetadata && isMacosMetadataNoise(child)) continue;
       const childAbs = join(absDir, child);
       const childRel = relPrefix ? `${relPrefix}/${child}` : child;
+      assertSafeBundleEntryRelPath(childRel);
       const st = await lstat(childAbs);
       if (st.isSymbolicLink()) {
         throw new Fault({ code: "INVALID_INPUT", message: `Refusing symbolic link inside bundle source: "${childRel}".`, uncertain: false });
@@ -302,20 +318,29 @@ class PartStreamSplitter {
   private totalBytes = 0;
   private readonly finalizedParts: BundlePart[] = [];
   private readonly activeTmps = new Set<string>();
+  private readonly committedFinals = new Set<string>();
 
   constructor(
     private readonly destDir: string,
     private readonly bundleName: string,
     private readonly chunkBytes: number,
     private readonly artifactRelPrefix: string,
+    private readonly generationTag: string,
   ) {}
 
   private formatPartName(idx: number): string {
     const pad = idx < 100 ? String(idx).padStart(2, "0") : String(idx).padStart(4, "0");
-    return `${this.bundleName}.tar.part${pad}`;
+    return `${this.bundleName}.${this.generationTag}.tar.part${pad}`;
   }
 
   private async openNextPart(): Promise<void> {
+    if (this.partIndex >= MAX_BUNDLE_PARTS) {
+      throw new Fault({
+        code: "INVALID_INPUT",
+        message: `Bundle exceeds maximum supported shard count (${MAX_BUNDLE_PARTS}). Increase --chunk-mb.`,
+        uncertain: false,
+      });
+    }
     const filename = this.formatPartName(this.partIndex);
     const finalPath = join(this.destDir, filename);
     const existing = await lstat(finalPath).catch(() => null);
@@ -341,6 +366,7 @@ class PartStreamSplitter {
     await handle.close();
     await rename(this.currentTmpPath, this.currentFinalPath);
     this.activeTmps.delete(this.currentTmpPath);
+    this.committedFinals.add(this.currentFinalPath);
     this.finalizedParts.push({
       index: this.partIndex,
       filename: this.currentFilename,
@@ -397,6 +423,10 @@ class PartStreamSplitter {
       await rm(tmp, { force: true }).catch(() => undefined);
     }
     this.activeTmps.clear();
+    for (const committed of this.committedFinals) {
+      await rm(committed, { force: true }).catch(() => undefined);
+    }
+    this.committedFinals.clear();
   }
 }
 
@@ -440,7 +470,8 @@ export function bundlePush(input: BundlePushInput): Effect.Effect<{
       }
 
       const artifactPrefix = computeArtifactRelPrefix(destDir);
-      const splitter = new PartStreamSplitter(destDir, bundleName, chunkBytes, artifactPrefix);
+      const generationTag = `g${Date.now().toString(36)}${randomUUID().slice(0, 6)}`;
+      const splitter = new PartStreamSplitter(destDir, bundleName, chunkBytes, artifactPrefix, generationTag);
       let payloadBytes = 0;
       const readBuf = new Uint8Array(256 * 1024);
       const zeroBlock = new Uint8Array(TAR_BLOCK_SIZE);
@@ -644,7 +675,9 @@ class MultiPartByteReader {
   }
 
   async streamToFileAndPad(targetPath: string, fileSize: number, mode: number): Promise<void> {
-    const outHandle = await open(targetPath, "w", mode & 0o111 ? 0o755 : 0o644);
+    const fileMode = mode & 0o111 ? 0o755 : 0o644;
+    const tmpTarget = join(dirname(targetPath), `.extract-${process.pid}-${randomUUID().slice(0, 10)}`);
+    const outHandle = await open(tmpTarget, "wx", fileMode);
     let remaining = fileSize;
     const buf = new Uint8Array(256 * 1024);
     try {
@@ -661,14 +694,25 @@ class MultiPartByteReader {
         remaining -= chunkLen;
       }
       await outHandle.sync();
-    } finally {
-      await outHandle.close();
+    } catch (err) {
+      await outHandle.close().catch(() => undefined);
+      await rm(tmpTarget, { force: true }).catch(() => undefined);
+      throw err;
     }
-    await chmod(targetPath, mode & 0o111 ? 0o755 : 0o644).catch(() => undefined);
+    await outHandle.close();
+    await chmod(tmpTarget, fileMode).catch(() => undefined);
+    await rename(tmpTarget, targetPath);
     const rem = fileSize % TAR_BLOCK_SIZE;
     if (rem !== 0) {
       const pad = await this.readExact(TAR_BLOCK_SIZE - rem);
       if (!pad) throw new Fault({ code: "BUNDLE_CORRUPT", message: "Missing TAR block padding.", uncertain: false });
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.handle) {
+      await this.handle.close().catch(() => undefined);
+      this.handle = null;
     }
   }
 
@@ -680,11 +724,46 @@ class MultiPartByteReader {
       }
       return this.wholeHash.digest("hex");
     } finally {
-      if (this.handle) {
-        await this.handle.close().catch(() => undefined);
-        this.handle = null;
-      }
+      await this.close();
     }
+  }
+}
+
+async function preverifyConcatenatedTarParts(
+  partPaths: ReadonlyArray<string>,
+  expectedTotalBytes: number,
+  expectedTarSha256: string,
+): Promise<void> {
+  const wholeHash = createHash("sha256");
+  let totalBytes = 0;
+  const buf = new Uint8Array(256 * 1024);
+  for (const partPath of partPaths) {
+    const fh = await open(partPath, "r");
+    try {
+      while (true) {
+        const { bytesRead } = await fh.read(buf, 0, buf.byteLength, null);
+        if (bytesRead === 0) break;
+        wholeHash.update(buf.subarray(0, bytesRead));
+        totalBytes += bytesRead;
+      }
+    } finally {
+      await fh.close();
+    }
+  }
+  if (totalBytes !== expectedTotalBytes) {
+    throw new Fault({
+      code: "ARTIFACT_TRUNCATED",
+      message: `Concatenated TAR byte count (${totalBytes}) does not match manifest totalBytes (${expectedTotalBytes}).`,
+      uncertain: false,
+    });
+  }
+  const digest = wholeHash.digest("hex");
+  if (digest !== expectedTarSha256.toLowerCase()) {
+    throw new Fault({
+      code: "CHECKSUM_MISMATCH",
+      message: `Concatenated TAR SHA-256 (${digest}) does not match manifest tarSha256 (${expectedTarSha256}).`,
+      uncertain: false,
+    });
   }
 }
 
@@ -694,6 +773,7 @@ async function extractConcatenatedTarParts(
   expectedTotalBytes: number,
   expectedTarSha256: string,
 ): Promise<number> {
+  await preverifyConcatenatedTarParts(partPaths, expectedTotalBytes, expectedTarSha256);
   await mkdir(destDir, { recursive: true, mode: 0o755 });
   const destSt = await lstat(destDir);
   if (destSt.isSymbolicLink() || !destSt.isDirectory()) {
@@ -721,6 +801,9 @@ async function extractConcatenatedTarParts(
       const mode = parseOctalField(header, 100, 8);
 
       if (typeFlag === "x" || typeFlag === "g") {
+        if (!Number.isInteger(size) || size < 0 || size > MAX_TAR_METADATA_BYTES) {
+          throw new Fault({ code: "BUNDLE_CORRUPT", message: `Oversized or invalid PAX header (${size} bytes).`, uncertain: false });
+        }
         const padded = Math.ceil(size / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
         const paxBytes = padded > 0 ? await reader.readExact(padded) : new Uint8Array(0);
         if (!paxBytes) throw new Fault({ code: "BUNDLE_CORRUPT", message: "Truncated PAX extended header.", uncertain: false });
@@ -729,6 +812,9 @@ async function extractConcatenatedTarParts(
         continue;
       }
       if (typeFlag === "L") {
+        if (!Number.isInteger(size) || size < 0 || size > MAX_TAR_METADATA_BYTES) {
+          throw new Fault({ code: "BUNDLE_CORRUPT", message: `Oversized or invalid GNU LongLink header (${size} bytes).`, uncertain: false });
+        }
         const padded = Math.ceil(size / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
         const nameBytes = padded > 0 ? await reader.readExact(padded) : new Uint8Array(0);
         if (!nameBytes) throw new Fault({ code: "BUNDLE_CORRUPT", message: "Truncated GNU LongLink header.", uncertain: false });
@@ -773,7 +859,7 @@ async function extractConcatenatedTarParts(
     }
     return extractedEntries;
   } catch (err) {
-    await reader.drainRemainingAndClose().catch(() => undefined);
+    await reader.close();
     throw err;
   }
 }
@@ -883,13 +969,16 @@ export function bundlePull(input: BundlePullInput): Effect.Effect<{
 
       yield* validate(() => {
         assertInput(manifest.name === validated.bundleName, `Bundle manifest name "${manifest.name}" does not match requested "${validated.bundleName}".`);
-        assertInput(manifest.parts.length === manifest.partCount && manifest.partCount >= 1 && manifest.partCount <= 4096, "Invalid bundle partCount in manifest.");
+        assertInput(manifest.parts.length === manifest.partCount && manifest.partCount >= 1 && manifest.partCount <= MAX_BUNDLE_PARTS, "Invalid bundle partCount in manifest.");
         assertInput(/^[a-fA-F0-9]{64}$/.test(manifest.tarSha256), "Invalid tarSha256 in bundle manifest.");
         let sumBytes = 0;
+        const seenFilenames = new Set<string>();
         for (let i = 0; i < manifest.parts.length; i++) {
           const p = manifest.parts[i]!;
           assertInput(p.index === i, `Bundle parts out of order at index ${i}.`);
           assertInput(PART_FILENAME_RE.test(p.filename) && !p.filename.includes(".."), `Unsafe part filename "${p.filename}" in bundle manifest.`);
+          assertInput(!seenFilenames.has(p.filename), `Duplicate part filename "${p.filename}" in bundle manifest.`);
+          seenFilenames.add(p.filename);
           assertInput(p.artifactPath.startsWith("artifacts/") && !p.artifactPath.includes(".."), `Unsafe part artifactPath "${p.artifactPath}" in bundle manifest.`);
           assertInput(Number.isInteger(p.bytes) && p.bytes > 0 && p.bytes <= validated.maxBytes, `Part "${p.filename}" size (${p.bytes}) exceeds --max-bytes (${validated.maxBytes}).`);
           assertInput(/^[a-fA-F0-9]{64}$/.test(p.sha256), `Invalid SHA-256 on part "${p.filename}".`);
@@ -901,7 +990,7 @@ export function bundlePull(input: BundlePullInput): Effect.Effect<{
       const stagedParts = yield* Effect.forEach(
         manifest.parts,
         (part) => Effect.gen(function* () {
-          const outFile = join(stagingDir, part.filename);
+          const outFile = join(stagingDir, `part-${String(part.index).padStart(4, "0")}.tar`);
           const dl = yield* downloadWithTransientRetry(input.agentId, part.artifactPath, outFile, {
             maxBytes: validated.maxBytes,
             timeoutSeconds: validated.timeoutSeconds,

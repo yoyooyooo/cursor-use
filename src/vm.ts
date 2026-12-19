@@ -2107,8 +2107,14 @@ export type VmUpLaunchOptions = {
   readonly verifyAgent?: boolean | undefined;
 };
 
-export function chooseVmDefaultModel(cliModel: string | undefined, config: UserConfig): string | undefined {
+export function chooseVmDefaultModel(cliModel: string | undefined, config: UserConfig, explicitTier?: string | undefined): string | undefined {
   if (cliModel !== undefined) return cliModel;
+  if (explicitTier === "cheap" || explicitTier === "tiny") {
+    if (config.modelRoles && Object.prototype.hasOwnProperty.call(config.modelRoles, explicitTier)) {
+      return `@${explicitTier}`;
+    }
+    return undefined;
+  }
   if (config.modelRoles) {
     for (const role of ["cheap", "tiny", "flash"] as const) {
       if (Object.prototype.hasOwnProperty.call(config.modelRoles, role)) {
@@ -2152,7 +2158,7 @@ export function previewVmUp(options: VmUpLaunchOptions, config: UserConfig) {
     pr: options.pr,
     repos: options.repos,
     scratch: options.scratch,
-    model: chooseVmDefaultModel(options.model, config),
+    model: chooseVmDefaultModel(options.model, config, options.tier),
     tier: options.tier,
     modelParams: options.modelParams,
     configModel: config.model,
@@ -2315,7 +2321,7 @@ export function vmUp(options: VmUpLaunchOptions) {
         pr: options.pr,
         repos: options.repos,
         scratch: options.scratch,
-        model: chooseVmDefaultModel(options.model, config),
+        model: chooseVmDefaultModel(options.model, config, options.tier),
         tier: options.tier,
         modelParams: options.modelParams,
         configModel: config.model,

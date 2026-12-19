@@ -83,6 +83,9 @@ export function formatErrorEnvelope(fault: Fault): ErrorRecoveryEnvelope {
     nextCommand = "cursor-use quota --json";
     hints.push("Low-cost quota bars are exhausted or tripped; escalation to high-cost @worker coding models is blocked by policy.");
     hints.push("Inspect bar cooldowns via `cursor-use quota --json` or reset after replenishing quota via `cursor-use quota --reset`.");
+  } else if (fault.code === "TIER_ESCALATION_BLOCKED") {
+    retryable = false;
+    hints.push("The requested model conflicts with the non-escalating --tier guard (cheap/tiny). Select a low-cost model or omit --tier.");
   } else if (fault.code === "LOCAL_RATE_LIMITED" || fault.code === "RATE_LIMITED" || fault.status === 429) {
     retryable = true;
     pollAfterSec = pollAfterSec ?? 5;

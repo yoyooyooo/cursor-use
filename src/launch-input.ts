@@ -190,11 +190,11 @@ export function resolveLaunchPlan(input: LaunchInput): {
     }
     if (kept.length === 0) {
       throw new Fault({
-        code: "QUOTA_EXHAUSTED",
+        code: "TIER_ESCALATION_BLOCKED",
         message: `Refusing to escalate --tier ${lowCostTier} to non-low-cost model candidates [${rejected.join(", ")}].`,
-        status: 402,
+        status: 400,
         uncertain: false,
-        nextStep: "inspect-or-reset-quota-bars",
+        nextStep: "select-low-cost-model-or-omit-tier",
         details: { tier: lowCostTier, allowEscalationToWorker: false, rejectedPremiumModels: rejected },
       });
     }

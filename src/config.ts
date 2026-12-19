@@ -107,9 +107,15 @@ export function parseUserConfig(text: string, path = "~/.cursor-use/config.json"
       validateInteger(parsed.vm.connectTimeoutSeconds, "Config vm.connectTimeoutSeconds", 1, 30);
     }
     if (parsed.quota) {
-      validateInteger(parsed.quota.perMinuteLimit, "Config quota.perMinuteLimit", 1, 10000);
-      validateInteger(parsed.quota.perHourLimit, "Config quota.perHourLimit", 1, 100000);
-      validateInteger(parsed.quota.cooldownSeconds, "Config quota.cooldownSeconds", 5, 86400);
+      const checkQuotaInt = (val: number | undefined, label: string, min: number, max: number) => {
+        if (val === undefined) return;
+        if (!Number.isInteger(val) || val < min || val > max) {
+          throw new Fault({ code: "INVALID_CONFIG", message: `${label} must be an integer from ${min} to ${max}.`, details: { path } });
+        }
+      };
+      checkQuotaInt(parsed.quota.perMinuteLimit, "Config quota.perMinuteLimit", 1, 10000);
+      checkQuotaInt(parsed.quota.perHourLimit, "Config quota.perHourLimit", 1, 100000);
+      checkQuotaInt(parsed.quota.cooldownSeconds, "Config quota.cooldownSeconds", 5, 86400);
     }
     return parsed;
   } catch (error) {
@@ -133,4 +139,14 @@ export function loadUserConfig(path = userConfigPath()): Effect.Effect<UserConfi
     },
     catch: (error) => error instanceof Fault ? error : new Fault({ code: "INVALID_CONFIG", message: "Unable to read ~/.cursor-use/config.json.", details: { path } }),
   });
+}
+
+export function tryLoadQuotaConfigSync(path = userConfigPath()): UserConfig["quota"] | undefined {
+  try {
+    const info = lstatSync(path);
+    if (info.isSymbolicLink() || !info.isFile() || info.size > 64 * 1024) return undefined;
+    return parseUserConfig(readFileSync(path, "utf8"), path).quota;
+  } catch {
+    return undefined;
+  }
 }

@@ -1,4 +1,5 @@
 import { Context, Effect, Layer, Stream } from "effect";
+import { tryLoadQuotaConfigSync } from "./config.ts";
 import { Fault } from "./errors.ts";
 import { httpFailure, networkFailure, openCursorResponse, readResponseText, type Method, type ClientOptions } from "./http-boundary.ts";
 import { cursorEvents, type WireEvent } from "./cursor-events.ts";
@@ -60,11 +61,13 @@ export function makeCursorApi(options: CursorApiOptions): typeof CursorApi.Servi
         : 250 * 2 ** attempt;
       yield* Effect.sleep(delayMs);
     }
-  }), events: (path, lastEventId) => cursorEvents(options, path, lastEventId) };
+  }), events: (path, lastEventId) => options.beforeRequest
+    ? Stream.unwrap(options.beforeRequest("GET", path).pipe(Effect.map(() => cursorEvents(options, path, lastEventId))))
+    : cursorEvents(options, path, lastEventId) };
 }
 
 export const CursorApiLive = Layer.sync(CursorApi, () => {
-  const quota = makeQuotaStore(defaultStateDir());
+  const quota = makeQuotaStore(defaultStateDir(), tryLoadQuotaConfigSync());
   return makeCursorApi({
     apiKey: process.env.CURSOR_API_KEY,
     beforeRequest: (method, path) => quota.acquireRateSlot(method, path).pipe(Effect.asVoid),
