@@ -1,0 +1,42 @@
+# VM Leases, Warm Pools & Multi-VM Clusters
+
+Use this reference for lease-locked warm Cloud VMs, multi-platform warm pools, Tailscale SSH data-plane sync, and multi-VM clusters.
+
+## Warm VM Lifecycle
+
+- `cursor-use vm up --env <env> --name <vm-name> --ttl 30m` launches, wakes, or 0-token hot-extends a warm Cloud VM.
+- `cursor-use vm list` discovers online Tailscale-tagged peers and remaining TTLs.
+- `cursor-use vm exec --name <vm-name> --cmd '<command>'` executes via `bash -lc` at 0 LLM tokens with sliding-lease renewal.
+- `cursor-use vm exec --name <vm-name> --cmd '<command>' --detach --log-file /tmp/run.log` starts a detached background session and closes SSH FDs immediately.
+- `cursor-use vm push <local> <remote>` and `cursor-use vm pull <remote> <local>` sync via `rsync` with `scp` fallback (and S3 artifact fallback on pull).
+- `cursor-use vm down --name <vm-name> --out <dir> --archive` waits for clean terminal run status, pulls `/opt/cursor/artifacts/*`, and optionally archives.
+
+## Autonomous Keep-Alive & Pinning
+
+- `cursor-use vm pin --name <vm-name> --ttl 1h --rollover-after 23h30m --max-hours 72` keeps a VM warm across epochs with staggered rollover jitter.
+- `cursor-use vm reconcile` runs an idempotent keeper tick: 0-pin short-circuit, 0-token SSH hot-extension, 23.5h epoch rollover, and thaw recovery.
+- `cursor-use vm unpin --name <vm-name>` removes local keeper pins without requiring Tailscale or API access.
+- Lease metadata is persisted at `~/.cursor-use-vm.json` so wake hooks and reconciliation can recover after thaw.
+
+## Multi-VM Clusters & Inter-VM Mesh
+
+- `cursor-use vm cluster up --prefix <name> --count 4 --env <env> --ttl 1h` provisions `<prefix>-01..NN` with bounded concurrency and optional `--allow-partial`.
+- `cursor-use vm cluster exec --prefix <name> --cmd '<command>'` fans out commands across all shards with `CURSOR_VM_SHARD_*` and `CURSOR_VM_PEERS` injected.
+- `cursor-use vm cluster down --prefix <name> --save-bundle ./bundles --archive` releases leases, unpins, and optionally archives all shards.
+- Keep `East-West vs. North-South Data Plane` traffic separated: transfer large payloads peer-to-peer over Tailscale mesh (East-West) instead of round-tripping through the caller (North-South).
+- For `Autonomous Cloud Master + Pure-Compute Peer Swarm`, designate one Cloud VM as coordinator and attach worker peers via SSH mesh.
+
+## Warm VM Pools
+
+- `cursor-use pool acquire --env <env> --min 1 --max 4 --keep-warm 15m --ttl 30m` acquires warm or elastic slots and emits zero-key descriptors.
+- Pass `--verbose` on `pool acquire` to include full lifecycle `events[]` in JSON output; by default only `eventCount` is returned.
+- Pass `--include-self` inside a Cloud VM to register the current sandbox as Slot 0 (protected from self-lock and `--archive`).
+- `cursor-use pool release --slot-id <id> --keep-warm 15m` returns slots to `HOT_IDLE` / `IDLE_WARM`, or add `--archive` to tear down non-Slot-0 VMs.
+- `cursor-use pool status --no-sync` inspects local SQLite pool state without probing live Tailscale peers.
+
+## Data-Plane Routing & Remote Host Forwarding
+
+- Use `--host ssh://[user@]host[:port]` (or `CURSOR_USE_HOST` / `config.json` `"host"`) to forward control-plane commands from a client machine to a hub host holding `CURSOR_API_KEY`.
+- Pass `--local` to force local execution and prevent forwarding recursion.
+- `sshUsers` in `config.json` configures ordered candidate SSH usernames for probing VMs.
+- Example project path: `$HOME/work/<project>`.

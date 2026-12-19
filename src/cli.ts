@@ -23,6 +23,7 @@ import * as poolOps from "./pool.ts";
 import { QuotaStore, type QuotaBarId } from "./quota.ts";
 import { ModelParam } from "./schemas.ts";
 import { loadUserConfig } from "./config.ts";
+import { parseOptionalDurationSeconds } from "./duration.ts";
 import * as vmOps from "./vm.ts";
 import * as vmClusterOps from "./vm-cluster.ts";
 import { getEmbeddedSkill, installBundledSkill, resolveBundledSkillPath, uninstallBundledSkill } from "./skill.ts";
@@ -35,10 +36,37 @@ const cursor = optionalString("cursor");
 const promptFlags = { prompt: optionalString("prompt"), promptFile: optionalString("prompt-file") };
 const optional = Option.getOrUndefined;
 const pageFlags = { all: Flag.boolean("all"), maxPages: Flag.integer("max-pages").pipe(Flag.withDefault(10)) };
-const waitTimeout = Flag.integer("timeout").pipe(Flag.optional);
+const waitTimeout = optionalString("timeout");
 const waitInterval = Flag.integer("interval").pipe(Flag.optional);
-const streamTimeout = Flag.integer("timeout").pipe(Flag.optional);
+const streamTimeout = optionalString("timeout");
 const streamReconnects = Flag.integer("reconnects").pipe(Flag.optional);
+
+function resolveAlias(
+  values: ReadonlyArray<readonly [string, string | undefined]>,
+): string | undefined {
+  let chosen: { readonly name: string; readonly value: string } | undefined;
+  for (const [name, value] of values) {
+    if (value === undefined) continue;
+    if (chosen === undefined) {
+      chosen = { name, value };
+    } else if (chosen.value !== value) {
+      throw new Fault({
+        code: "INVALID_INPUT",
+        message: `Conflicting values provided for ${chosen.name} ("${chosen.value}") and ${name} ("${value}"). Pass only one.`,
+      });
+    }
+  }
+  return chosen?.value;
+}
+
+function parseDur(raw: Option.Option<string>, flagName: string, minSeconds = 1, maxSeconds = 86_400 * 30): number | undefined {
+  return parseOptionalDurationSeconds(optional(raw), {
+    flagName,
+    minSeconds,
+    maxSeconds,
+    allowZero: minSeconds === 0,
+  });
+}
 
 const launchTargetFlags = {
   ...promptFlags,
@@ -83,7 +111,27 @@ function readPrompt(args: { prompt: Option.Option<string>; promptFile: Option.Op
   return Effect.gen(function* () {
     if (Option.isSome(args.prompt) === Option.isSome(args.promptFile)) return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "Provide exactly one of --prompt or --prompt-file." }));
     if (Option.isSome(args.prompt)) return args.prompt.value;
-    return yield* readInputFile(Option.getOrThrow(args.promptFile), 512 * 1024);
+    const promptPath = Option.getOrThrow(args.promptFile);
+    if (promptPath === "-") {
+      return yield* Effect.tryPromise({
+        try: async () => {
+          const maxBytes = 512 * 1024;
+          const chunks: Uint8Array[] = [];
+          let total = 0;
+          for await (const chunk of process.stdin) {
+            const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+            total += buf.byteLength;
+            if (total > maxBytes) {
+              throw new Fault({ code: "INVALID_INPUT", message: `Input from --prompt-file - exceeds ${maxBytes} bytes.` });
+            }
+            chunks.push(buf);
+          }
+          return Buffer.concat(chunks).toString("utf8");
+        },
+        catch: (err) => err instanceof Fault ? err : new Fault({ code: "INVALID_INPUT", message: "Unable to read prompt from stdin." }),
+      });
+    }
+    return yield* readInputFile(promptPath, 512 * 1024);
   });
 }
 
@@ -146,15 +194,23 @@ const oneShotRun = Command.make("run", {
   timeout: waitTimeout,
   interval: waitInterval,
   pullArtifacts: optionalString("pull-artifacts").pipe(Flag.withDescription("Download all produced artifacts into this local directory.")),
+  artifactsDir: optionalString("artifacts-dir").pipe(Flag.withDescription("Alias for --pull-artifacts.")),
+  out: optionalString("out").pipe(Flag.withDescription("Normalized alias for --pull-artifacts.")),
   archiveOnFinish: Flag.boolean("archive-on-finish").pipe(Flag.withDescription("Archive the Cloud Agent once the run finishes and artifacts are verified.")),
   allowEmptyResult: Flag.boolean("allow-empty-result"),
 }, (args) => respond(Effect.gen(function* () {
   const { input, config } = yield* buildLaunchInput(args);
+  const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
+  const pullArtifactsDir = yield* operations.validate(() => resolveAlias([
+    ["--pull-artifacts", optional(args.pullArtifacts)],
+    ["--artifacts-dir", optional(args.artifactsDir)],
+    ["--out", optional(args.out)],
+  ]));
   const taskInput = {
     launch: input,
-    timeoutSeconds: optional(args.timeout) ?? config.wait?.timeoutSeconds ?? 900,
+    timeoutSeconds: timeoutSeconds ?? config.wait?.timeoutSeconds ?? 900,
     intervalSeconds: optional(args.interval) ?? config.wait?.intervalSeconds ?? 5,
-    pullArtifactsDir: optional(args.pullArtifacts),
+    pullArtifactsDir,
     archiveOnFinish: args.archiveOnFinish,
     allowEmptyResult: args.allowEmptyResult,
   };
@@ -176,10 +232,11 @@ const agents = Command.make("agents").pipe(Command.withSubcommands([
   }, (args) => respond(Effect.gen(function* () {
     const prompt = yield* readPrompt(args);
     const config = yield* loadUserConfig();
+    const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
     return yield* operations.followUp({
       agentId: args.agentId, prompt, requestId: optional(args.requestId), mode: optional(args.mode),
       wait: args.wait,
-      timeoutSeconds: optional(args.timeout) ?? config.wait?.timeoutSeconds ?? 600,
+      timeoutSeconds: timeoutSeconds ?? config.wait?.timeoutSeconds ?? 600,
       intervalSeconds: optional(args.interval) ?? config.wait?.intervalSeconds ?? 5,
     });
   }))).pipe(Command.withDescription("Create a paid follow-up run. Busy agents never queue; prefer --wait, or treat 409 agent_busy as wait then a new --request-id.")),
@@ -201,11 +258,12 @@ const agents = Command.make("agents").pipe(Command.withSubcommands([
   }, (args) => respond(Effect.gen(function* () {
     const config = yield* loadUserConfig();
     const afterEvent = yield* operations.validate(() => resolveAfterEvent(optional(args.afterEvent), optional(args.cursor)));
+    const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
     return yield* streamAgent(
       args.agentId,
       {
         afterEvent,
-        timeoutSeconds: optional(args.timeout) ?? config.stream?.timeoutSeconds ?? 600,
+        timeoutSeconds: timeoutSeconds ?? config.stream?.timeoutSeconds ?? 600,
         reconnects: optional(args.reconnects) ?? config.stream?.reconnects ?? 3,
       },
       (event) => writeJson({ ok: true, type: "event", agentId: args.agentId, ...event }),
@@ -224,7 +282,8 @@ const runs = Command.make("runs").pipe(Command.withSubcommands([
     interval: waitInterval,
   }, (args) => respond(Effect.gen(function* () {
     const config = yield* loadUserConfig();
-    return yield* operations.waitRun(args.agentId, args.runId, optional(args.timeout) ?? config.wait?.timeoutSeconds ?? 600, optional(args.interval) ?? config.wait?.intervalSeconds ?? 5);
+    const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
+    return yield* operations.waitRun(args.agentId, args.runId, timeoutSeconds ?? config.wait?.timeoutSeconds ?? 600, optional(args.interval) ?? config.wait?.intervalSeconds ?? 5);
   }))),
   Command.make("cancel", { agentId: id, runId }, (args) => respond(operations.cancelRun(args.agentId, args.runId))),
   Command.make("stream", {
@@ -237,7 +296,8 @@ const runs = Command.make("runs").pipe(Command.withSubcommands([
   }, args => respond(Effect.gen(function* () {
     const config = yield* loadUserConfig();
     const afterEvent = yield* operations.validate(() => resolveAfterEvent(optional(args.afterEvent), optional(args.cursor)));
-    return yield* streamRun(args.agentId, args.runId, { afterEvent, timeoutSeconds: optional(args.timeout) ?? config.stream?.timeoutSeconds ?? 600, reconnects: optional(args.reconnects) ?? config.stream?.reconnects ?? 3 }, event => writeJson({ ok: true, type: "event", agentId: args.agentId, runId: args.runId, ...event }));
+    const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
+    return yield* streamRun(args.agentId, args.runId, { afterEvent, timeoutSeconds: timeoutSeconds ?? config.stream?.timeoutSeconds ?? 600, reconnects: optional(args.reconnects) ?? config.stream?.reconnects ?? 3 }, event => writeJson({ ok: true, type: "event", agentId: args.agentId, runId: args.runId, ...event }));
   }))),
 ]));
 
@@ -447,12 +507,13 @@ const environments = Command.make("envs").pipe(Command.withSubcommands([
     interval: waitInterval,
   }, (args) => respond(Effect.gen(function* () {
     const config = yield* loadUserConfig();
+    const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
     return yield* operations.rebuildEnvironment({
       name: optional(args.name),
       id: optional(args.id),
       draft: args.draft,
       wait: args.wait,
-      timeoutSeconds: optional(args.timeout) ?? config.wait?.timeoutSeconds ?? 900,
+      timeoutSeconds: timeoutSeconds ?? config.wait?.timeoutSeconds ?? 900,
       intervalSeconds: optional(args.interval) ?? config.wait?.intervalSeconds ?? 5,
     });
   }))).pipe(Command.withDescription("Trigger a fresh snapshot Build for a saved environment (--name or --id) and optionally --wait.")),
@@ -465,7 +526,7 @@ const artifactBundleCommand = Command.make("bundle").pipe(
     Command.make("push", {
       src: Flag.string("src").pipe(Flag.withDescription("Local file or directory to package into uncompressed .tar.partNN shards.")),
       dest: Flag.string("dest").pipe(Flag.withDefault(DEFAULT_ARTIFACTS_DIR), Flag.withDescription("Destination artifact directory (or /opt/cursor/artifacts/<name>).")),
-      name: optionalString("name").pipe(Flag.withDescription("Logical bundle name (<name>.tar.part00.. + <name>.bundle.json).")),
+      name: optionalString("name").pipe(Flag.withDescription("Logical bundle name (<name>.tar.partNN.. + <name>.bundle.json).")),
       chunkMb: Flag.integer("chunk-mb").pipe(Flag.withDefault(DEFAULT_BUNDLE_CHUNK_MB), Flag.withDescription("Target uncompressed part size in MiB (default 90).")),
     }, (args) => respond(bundlePush({
       src: args.src,
@@ -476,21 +537,30 @@ const artifactBundleCommand = Command.make("bundle").pipe(
     Command.make("pull", {
       agentId: id,
       name: Flag.string("name").pipe(Flag.withDescription("Bundle name matching <name>.bundle.json in /opt/cursor/artifacts.")),
-      dest: Flag.string("dest").pipe(Flag.withDescription("Local directory where verified bundle contents will be extracted.")),
+      dest: optionalString("dest").pipe(Flag.withDescription("Local directory where verified bundle contents will be extracted.")),
+      out: optionalString("out").pipe(Flag.withDescription("Normalized alias for --dest.")),
       artifactPrefix: Flag.string("artifact-prefix").pipe(Flag.withDefault("artifacts"), Flag.withDescription("Provider artifact prefix (default: artifacts).")),
       concurrency: Flag.integer("concurrency").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_CONCURRENCY), Flag.withDescription("Parallel part downloads (1-8; default 3).")),
       maxBytes: Flag.integer("max-bytes").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_MAX_BYTES), Flag.withDescription("Maximum bytes per part (default 512 MiB; max 2 GiB).")),
-      timeout: Flag.integer("timeout").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS), Flag.withDescription("Per-part download timeout in seconds (default 900).")),
+      timeout: optionalString("timeout").pipe(Flag.withDescription(`Per-part download timeout (e.g. 15m, 900; default ${DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS}s).`)),
       retries: Flag.integer("retries").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_RETRIES), Flag.withDescription("Transient network/timeout retries per part (0-5; default 2).")),
-    }, (args) => respond(bundlePull({
-      agentId: args.agentId,
-      name: args.name,
-      dest: args.dest,
-      artifactPrefix: args.artifactPrefix,
-      concurrency: args.concurrency,
-      maxBytes: args.maxBytes,
-      timeoutSeconds: args.timeout,
-      retries: args.retries,
+    }, (args) => respond(Effect.gen(function* () {
+      const dest = yield* operations.validate(() => resolveAlias([
+        ["--dest", optional(args.dest)],
+        ["--out", optional(args.out)],
+      ]));
+      if (!dest) return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "Provide --dest or --out for `artifacts bundle pull`." }));
+      const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
+      return yield* bundlePull({
+        agentId: args.agentId,
+        name: args.name,
+        dest,
+        artifactPrefix: args.artifactPrefix,
+        concurrency: args.concurrency,
+        maxBytes: args.maxBytes,
+        timeoutSeconds: timeoutSeconds ?? DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS,
+        retries: args.retries,
+      });
     }))).pipe(Command.withDescription("Concurrently pull, SHA-256 verify, and extract a sharded bundle with automatic .dl-* staging cleanup.")),
   ]),
 );
@@ -498,7 +568,29 @@ const artifactBundleCommand = Command.make("bundle").pipe(
 const artifacts = Command.make("artifacts").pipe(Command.withSubcommands([
   Command.make("list", { agentId: id }, (args) => respond(operations.artifacts(args.agentId))),
   Command.make("url", { agentId: id, path: Flag.string("path") }, (args) => respond(operations.artifacts(args.agentId, args.path))),
-  Command.make("download", { agentId: id, path: Flag.string("path"), output: Flag.string("output"), maxBytes: Flag.integer("max-bytes").pipe(Flag.withDefault(64 * 1024 * 1024)), timeout: Flag.integer("timeout").pipe(Flag.withDefault(120)), sha256: optionalString("sha256") }, args => respond(downloadArtifact(args.agentId, args.path, args.output, { maxBytes: args.maxBytes, timeoutSeconds: args.timeout, expectedSha256: optional(args.sha256) }))),
+  Command.make("download", {
+    agentId: id,
+    path: Flag.string("path"),
+    output: optionalString("output"),
+    out: optionalString("out").pipe(Flag.withDescription("Normalized alias for --output.")),
+    dest: optionalString("dest").pipe(Flag.withDescription("Alias for --output.")),
+    maxBytes: Flag.integer("max-bytes").pipe(Flag.withDefault(64 * 1024 * 1024)),
+    timeout: optionalString("timeout").pipe(Flag.withDescription("Download timeout (e.g. 2m, 120; default 120s).")),
+    sha256: optionalString("sha256"),
+  }, args => respond(Effect.gen(function* () {
+    const outputPath = yield* operations.validate(() => resolveAlias([
+      ["--output", optional(args.output)],
+      ["--out", optional(args.out)],
+      ["--dest", optional(args.dest)],
+    ]));
+    if (!outputPath) return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "Provide --output, --out, or --dest for `artifacts download`." }));
+    const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
+    return yield* downloadArtifact(args.agentId, args.path, outputPath, {
+      maxBytes: args.maxBytes,
+      timeoutSeconds: timeoutSeconds ?? 120,
+      expectedSha256: optional(args.sha256),
+    });
+  }))),
   artifactBundleCommand,
 ]));
 
@@ -506,10 +598,11 @@ const quotaCommand = Command.make("quota", {
   reset: Flag.boolean("reset").pipe(Flag.withDescription("Reset tripped low-cost quota bar circuit breaker(s) to healthy.")),
   bar: Flag.string("bar").pipe(Flag.withDefault("all"), Flag.withDescription("Target bar when used with --reset: bar1 | bar2 | all.")),
   trip: optionalString("trip").pipe(Flag.withDescription("Manually trip bar1 or bar2 circuit breaker for cooldown seconds.")),
-  cooldown: Flag.integer("cooldown").pipe(Flag.optional, Flag.withDescription("Cooldown duration in seconds when --trip is passed (default 900).")),
+  cooldown: optionalString("cooldown").pipe(Flag.withDescription("Cooldown duration when --trip is passed (e.g. 15m, 900; default 900s).")),
 }, (args) => respond(Effect.gen(function* () {
   const quota = yield* QuotaStore;
   const tripTarget = optional(args.trip);
+  const cooldownSeconds = yield* operations.validate(() => parseDur(args.cooldown, "--cooldown", 5, 86_400));
   yield* operations.validate(() => {
     assertInput(!(args.reset && tripTarget !== undefined), "Pass at most one of --reset or --trip.");
     assertInput(args.bar === "all" || args.bar === "bar1" || args.bar === "bar2", '--bar must be "bar1", "bar2", or "all".');
@@ -524,7 +617,7 @@ const quotaCommand = Command.make("quota", {
     return yield* quota.tripBar({
       bar: tripTarget as QuotaBarId,
       errorCode: "manual_trip",
-      cooldownSeconds: optional(args.cooldown),
+      cooldownSeconds,
     });
   }
   return yield* quota.inspect();
@@ -553,7 +646,8 @@ const jobCommand = Command.make("job").pipe(
   Command.withDescription("Detached single-turn Exit-0 cloud batch runner with bounded epoch checkpointing and verified bundle pull."),
   Command.withSubcommands([
     Command.make("submit", {
-      cmd: Flag.string("cmd").pipe(Flag.withDescription("Deterministic POSIX/Bash command to execute inside the single-turn Exit-0 wrapper.")),
+      cmd: optionalString("cmd").pipe(Flag.withDescription("Deterministic POSIX/Bash command to execute inside the single-turn Exit-0 wrapper.")),
+      command: optionalString("command").pipe(Flag.withDescription("Alias for --cmd.")),
       env: optionalString("env"),
       repo: optionalString("repo"),
       ref: optionalString("ref"),
@@ -574,13 +668,19 @@ const jobCommand = Command.make("job").pipe(
       interval: waitInterval,
       dryRun: Flag.boolean("dry-run"),
     }, (args) => respond(Effect.gen(function* () {
+      const cmdStr = yield* operations.validate(() => resolveAlias([
+        ["--cmd", optional(args.cmd)],
+        ["--command", optional(args.command)],
+      ]));
+      if (!cmdStr) return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "Provide --cmd or --command for `job submit`." }));
+      const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
       const repos = yield* readJson(args.repos, Schema.Array(Schema.Struct({
         url: Schema.String,
         startingRef: Schema.optional(Schema.String),
         prUrl: Schema.optional(Schema.String),
       })));
       return yield* jobOps.jobSubmit({
-        command: args.cmd,
+        command: cmdStr,
         env: optional(args.env),
         repo: optional(args.repo),
         ref: optional(args.ref),
@@ -597,7 +697,7 @@ const jobCommand = Command.make("job").pipe(
         maxEpochs: args.maxEpochs,
         requestId: optional(args.requestId),
         wait: args.wait,
-        timeoutSeconds: optional(args.timeout),
+        timeoutSeconds,
         intervalSeconds: optional(args.interval),
         dryRun: args.dryRun,
       });
@@ -625,13 +725,14 @@ const jobCommand = Command.make("job").pipe(
     }, (args) => respond(Effect.gen(function* () {
       const idVal = optional(args.jobId) ?? optional(args.positionalJobId);
       if (!idVal) return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "Provide <jobId> or --job-id for `job resume`." }));
+      const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
       return yield* jobOps.jobResume({
         jobId: idVal,
         requestId: optional(args.requestId),
         maxEpochs: optional(args.maxEpochs),
         drainAfter: optional(args.drainAfter),
         wait: args.wait,
-        timeoutSeconds: optional(args.timeout),
+        timeoutSeconds,
         intervalSeconds: optional(args.interval),
         dryRun: args.dryRun,
       });
@@ -643,18 +744,22 @@ const jobCommand = Command.make("job").pipe(
       dest: optionalString("dest").pipe(Flag.withDescription("Alias for --out.")),
       concurrency: Flag.integer("concurrency").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_CONCURRENCY)),
       maxBytes: Flag.integer("max-bytes").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_MAX_BYTES)),
-      timeout: Flag.integer("timeout").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS)),
+      timeout: optionalString("timeout").pipe(Flag.withDescription(`Per-part download timeout (e.g. 15m, 900; default ${DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS}s).`)),
       retries: Flag.integer("retries").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_RETRIES)),
       archive: Flag.boolean("archive").pipe(Flag.withDescription("Archive the Cloud Agent only after verified SHA-256 artifact pull.")),
     }, (args) => respond(Effect.gen(function* () {
-      const outDir = optional(args.out) ?? optional(args.dest);
+      const outDir = yield* operations.validate(() => resolveAlias([
+        ["--out", optional(args.out)],
+        ["--dest", optional(args.dest)],
+      ]));
       if (!outDir) return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "Provide --out <dir> for `job pull`." }));
+      const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
       return yield* jobOps.jobPull({
         jobId: optional(args.jobId) ?? optional(args.positionalJobId),
         outDir,
         concurrency: args.concurrency,
         maxBytes: args.maxBytes,
-        timeoutSeconds: args.timeout,
+        timeoutSeconds: timeoutSeconds ?? DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS,
         retries: args.retries,
         archive: args.archive,
       });
@@ -692,7 +797,7 @@ const poolCommand = Command.make("pool").pipe(
       min: Flag.integer("min").pipe(Flag.withDefault(1), Flag.withDescription("Minimum required compute slots (1-50; default 1).")),
       max: Flag.integer("max").pipe(Flag.optional, Flag.withDescription("Maximum elastic compute slots (defaults to --min).")),
       keepWarm: optionalString("keep-warm").pipe(Flag.withDescription("Warm retention window after release (e.g. 15m, 900s; default 15m).")),
-      ttl: Flag.integer("ttl").pipe(Flag.optional, Flag.withDescription("Pool lease TTL in seconds (default 1800).")),
+      ttl: optionalString("ttl").pipe(Flag.withDescription("Pool lease TTL (e.g. 30m, 1800; default 1800s).")),
       tier: optionalString("tier").pipe(Flag.withDescription("Low-cost quota tier guard (default: cheap; never escalates to @worker).")),
       includeSelf: Flag.boolean("include-self").pipe(Flag.withDescription("Inside a Cloud VM, register current sandbox as Slot 0 (exempt from self-lock and --archive).")),
       allowHostSlot0: Flag.boolean("allow-host-slot-0").pipe(Flag.withDescription("Allow Slot-0 registration even on a non-cloud host.")),
@@ -704,17 +809,19 @@ const poolCommand = Command.make("pool").pipe(
       exportDescriptor: Flag.boolean("export-descriptor").pipe(Flag.withDescription("Include single-slot keyless descriptor at top level.")),
       descriptorOut: optionalString("descriptor-out").pipe(Flag.withDescription("Write verified zero-key slot descriptor(s) atomically (0600) to file.")),
       format: Flag.string("format").pipe(Flag.withDefault("json"), Flag.withDescription("Output format: json (default) or ndjson lifecycle events.")),
+      verbose: Flag.boolean("verbose").pipe(Flag.withDescription("Include full lifecycle events[] array in JSON output (omitted by default to save tokens).")),
       dryRun: Flag.boolean("dry-run"),
     }, (args) => Effect.gen(function* () {
       yield* operations.validate(() => {
         assertInput(args.format === "json" || args.format === "ndjson", '--format must be "json" or "ndjson".');
       });
+      const ttlSeconds = yield* operations.validate(() => parseDur(args.ttl, "--ttl", 60, 86_400));
       const res = yield* poolOps.poolAcquire({
         env: args.env,
         min: args.min,
         max: optional(args.max),
         keepWarm: optional(args.keepWarm),
-        ttlSeconds: optional(args.ttl),
+        ttlSeconds,
         tier: optional(args.tier),
         includeSelf: args.includeSelf,
         allowHostSlot0: args.allowHostSlot0,
@@ -733,7 +840,11 @@ const poolCommand = Command.make("pool").pipe(
         }
         return;
       }
-      return yield* writeJson({ ok: true, data: res });
+      if (args.verbose) {
+        return yield* writeJson({ ok: true, data: res });
+      }
+      const { events, ...compact } = res;
+      return yield* writeJson({ ok: true, data: { ...compact, eventCount: events.length } });
     })).pipe(Command.withDescription("Acquire warm or elastic Cloud VM pool slots and emit zero-key descriptors.")),
     Command.make("release", {
       positionalSelector: Argument.string("selector").pipe(Argument.optional),
@@ -807,18 +918,21 @@ const vmClusterCommand = Command.make("cluster").pipe(
       pushToRef: Flag.boolean("push-to-ref"),
       skipReviewerRequest: Flag.boolean("skip-reviewer-request"),
       requestId: optionalString("request-id").pipe(Flag.withDescription("Optional request ID prefix (<request-id>-01 .. <request-id>-NN) for idempotent replay.")),
-      ttl: Flag.integer("ttl").pipe(Flag.optional, Flag.withDescription("Warm lease TTL in seconds (60-86400; default 3600).")),
+      ttl: optionalString("ttl").pipe(Flag.withDescription("Warm lease TTL (e.g. 1h, 3600; 60-86400s; default 3600s).")),
       timeout: waitTimeout,
       concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent VM cold-boots (1-16; default 5).")),
       allowPartial: Flag.boolean("allow-partial").pipe(Flag.withDescription("Succeed with available ready shards when account concurrency/quota ceiling is reached.")),
       pin: Flag.boolean("pin").pipe(Flag.withDescription("Automatically pin all ready shards with staggered 23.5h rollover jitter.")),
       maxHours: Flag.integer("max-hours").pipe(Flag.optional, Flag.withDescription("Maximum autonomous keep-alive window in hours when --pin is set (1-720; default 72).")),
-      rolloverAfter: Flag.integer("rollover-after").pipe(Flag.optional, Flag.withDescription("Base run epoch rollover threshold in seconds when --pin is set (60-85800; default 84600).")),
+      rolloverAfter: optionalString("rollover-after").pipe(Flag.withDescription("Base run epoch rollover threshold when --pin is set (e.g. 23h30m, 84600; 60-85800s).")),
       rolloverJitter: Flag.integer("rollover-jitter").pipe(Flag.optional, Flag.withDescription("Max deterministic per-agent rollover jitter window in seconds when --pin is set (0-7200; default 2700).")),
       sshUser: vmSelectorFlags.sshUser,
       tailscaleTag: vmSelectorFlags.tailscaleTag,
       dryRun: Flag.boolean("dry-run"),
     }, (args) => respond(Effect.gen(function* () {
+      const ttlSeconds = yield* operations.validate(() => parseDur(args.ttl, "--ttl", 60, 86_400));
+      const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
+      const rolloverAfterSeconds = yield* operations.validate(() => parseDur(args.rolloverAfter, "--rollover-after", 60, 85_800));
       const modelParams = yield* readJson(args.modelParams, Schema.Array(ModelParam));
       const repos = yield* readJson(args.repos, Schema.Array(Schema.Struct({
         url: Schema.String,
@@ -842,13 +956,13 @@ const vmClusterCommand = Command.make("cluster").pipe(
         pushToRef: args.pushToRef,
         skipReviewerRequest: args.skipReviewerRequest,
         requestIdPrefix: optional(args.requestId),
-        ttlSeconds: optional(args.ttl),
-        timeoutSeconds: optional(args.timeout),
+        ttlSeconds,
+        timeoutSeconds,
         concurrency: optional(args.concurrency),
         allowPartial: args.allowPartial,
         pin: args.pin,
         maxHours: optional(args.maxHours),
-        rolloverAfterSeconds: optional(args.rolloverAfter),
+        rolloverAfterSeconds,
         rolloverJitterSeconds: optional(args.rolloverJitter),
         sshUser: optional(args.sshUser),
         tailscaleTag: optional(args.tailscaleTag),
@@ -859,6 +973,7 @@ const vmClusterCommand = Command.make("cluster").pipe(
       prefix: optionalString("prefix").pipe(Flag.withDescription("Target cluster prefix (<prefix>-* or label cluster=<prefix>).")),
       label: vmLabelFlag,
       command: optionalString("command").pipe(Flag.withDescription("Shell command string to run via bash -lc across all matched shards.")),
+      cmd: optionalString("cmd").pipe(Flag.withDescription("Normalized alias for --command.")),
       cwd: optionalString("cwd").pipe(Flag.withDescription("Remote working directory before running the command.")),
       timeout: waitTimeout,
       concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent SSH executions (1-32; default 8).")),
@@ -868,19 +983,26 @@ const vmClusterCommand = Command.make("cluster").pipe(
       sshUser: vmSelectorFlags.sshUser,
       tailscaleTag: vmSelectorFlags.tailscaleTag,
       argv: Argument.string("argv").pipe(Argument.variadic()),
-    }, (args) => respond(vmClusterOps.vmClusterExec({
-      prefix: optional(args.prefix),
-      labels: args.label,
-      command: optional(args.command),
-      argv: args.argv,
-      cwd: optional(args.cwd),
-      timeoutSeconds: optional(args.timeout),
-      concurrency: optional(args.concurrency),
-      allowNonZero: args.allowNonZero,
-      stdin: args.stdin,
-      stdinFile: optional(args.stdinFile),
-      sshUser: optional(args.sshUser),
-      tailscaleTag: optional(args.tailscaleTag),
+    }, (args) => respond(Effect.gen(function* () {
+      const command = yield* operations.validate(() => resolveAlias([
+        ["--command", optional(args.command)],
+        ["--cmd", optional(args.cmd)],
+      ]));
+      const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
+      return yield* vmClusterOps.vmClusterExec({
+        prefix: optional(args.prefix),
+        labels: args.label,
+        command,
+        argv: args.argv,
+        cwd: optional(args.cwd),
+        timeoutSeconds,
+        concurrency: optional(args.concurrency),
+        allowNonZero: args.allowNonZero,
+        stdin: args.stdin,
+        stdinFile: optional(args.stdinFile),
+        sshUser: optional(args.sshUser),
+        tailscaleTag: optional(args.tailscaleTag),
+      });
     }))).pipe(Command.withDescription("Fan-out execute a command across all cluster shards at 0 LLM tokens with CURSOR_VM_SHARD_* and CURSOR_VM_PEERS injected.")),
     Command.make("down", {
       prefix: optionalString("prefix").pipe(Flag.withDescription("Target cluster prefix (<prefix>-* or label cluster=<prefix>).")),
@@ -890,22 +1012,25 @@ const vmClusterCommand = Command.make("cluster").pipe(
       savePatch: optionalString("save-patch").pipe(Flag.withDescription("Save git diff patches + uncommitted tarballs of dirty repos locally before teardown.")),
       allowDirty: Flag.boolean("allow-dirty").pipe(Flag.withDescription("Proceed with cluster teardown even if dirty/unpushed git worktrees are detected.")),
       concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent VM teardowns (1-16; default 6).")),
-      waitTimeout: Flag.integer("wait-timeout").pipe(Flag.optional, Flag.withDescription("Seconds to wait per shard for terminal run status (default 35).")),
+      waitTimeout: optionalString("wait-timeout").pipe(Flag.withDescription("Duration to wait per shard for terminal run status (e.g. 35s, 2m; default 35s).")),
       allowPartial: Flag.boolean("allow-partial").pipe(Flag.withDescription("Return ok:true even if individual shards fail to release.")),
       sshUser: vmSelectorFlags.sshUser,
       tailscaleTag: vmSelectorFlags.tailscaleTag,
-    }, (args) => respond(vmClusterOps.vmClusterDown({
-      prefix: optional(args.prefix),
-      labels: args.label,
-      archive: args.archive,
-      saveBundleDir: optional(args.saveBundle),
-      savePatchDir: optional(args.savePatch),
-      allowDirty: args.allowDirty,
-      concurrency: optional(args.concurrency),
-      waitTimeoutSeconds: optional(args.waitTimeout),
-      allowPartial: args.allowPartial,
-      sshUser: optional(args.sshUser),
-      tailscaleTag: optional(args.tailscaleTag),
+    }, (args) => respond(Effect.gen(function* () {
+      const waitTimeoutSeconds = yield* operations.validate(() => parseDur(args.waitTimeout, "--wait-timeout", 1, 3600));
+      return yield* vmClusterOps.vmClusterDown({
+        prefix: optional(args.prefix),
+        labels: args.label,
+        archive: args.archive,
+        saveBundleDir: optional(args.saveBundle),
+        savePatchDir: optional(args.savePatch),
+        allowDirty: args.allowDirty,
+        concurrency: optional(args.concurrency),
+        waitTimeoutSeconds,
+        allowPartial: args.allowPartial,
+        sshUser: optional(args.sshUser),
+        tailscaleTag: optional(args.tailscaleTag),
+      });
     }))).pipe(Command.withDescription("Release leases, unpin, and optionally soft-archive all shards of a multi-VM cluster in parallel.")),
   ]),
 );
@@ -929,11 +1054,13 @@ const vmCommand = Command.make("vm").pipe(
       pushToRef: Flag.boolean("push-to-ref"),
       skipReviewerRequest: Flag.boolean("skip-reviewer-request"),
       ...vmSelectorFlags,
-      ttl: Flag.integer("ttl").pipe(Flag.optional, Flag.withDescription("Warm lease TTL in seconds (60-86400; default 1800).")),
+      ttl: optionalString("ttl").pipe(Flag.withDescription("Warm lease TTL (e.g. 30m, 1800; 60-86400s; default 1800s).")),
       timeout: waitTimeout,
       verifyAgent: Flag.boolean("verify-agent").pipe(Flag.withDescription("Verify authoritative Cloud Agent run liveness via API before SSH hot-extension.")),
       dryRun: Flag.boolean("dry-run"),
     }, (args) => respond(Effect.gen(function* () {
+      const ttlSeconds = yield* operations.validate(() => parseDur(args.ttl, "--ttl", 60, 86_400));
+      const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
       const modelParams = yield* readJson(args.modelParams, Schema.Array(ModelParam));
       const repos = yield* readJson(args.repos, Schema.Array(Schema.Struct({
         url: Schema.String,
@@ -957,10 +1084,10 @@ const vmCommand = Command.make("vm").pipe(
         skipReviewerRequest: args.skipReviewerRequest,
         agentId: optional(args.agentId),
         requestId: optional(args.requestId),
-        ttlSeconds: optional(args.ttl),
+        ttlSeconds,
         sshUser: optional(args.sshUser),
         tailscaleTag: optional(args.tailscaleTag),
-        timeoutSeconds: optional(args.timeout),
+        timeoutSeconds,
         verifyAgent: args.verifyAgent,
         dryRun: args.dryRun,
       });
@@ -983,6 +1110,7 @@ const vmCommand = Command.make("vm").pipe(
     Command.make("exec", {
       ...vmSelectorFlags,
       command: optionalString("command").pipe(Flag.withDescription("Shell command string to run via bash -lc on the VM.")),
+      cmd: optionalString("cmd").pipe(Flag.withDescription("Normalized alias for --command.")),
       cwd: optionalString("cwd").pipe(Flag.withDescription("Remote working directory before running the command.")),
       timeout: waitTimeout,
       raw: Flag.boolean("raw").pipe(Flag.withDescription("Mirror remote stdout/stderr live while executing.")),
@@ -993,23 +1121,30 @@ const vmCommand = Command.make("vm").pipe(
       detach: Flag.boolean("detach").pipe(Flag.withDescription("Launch the remote command in a detached background session (closes SSH FDs and returns remotePid immediately).")),
       logFile: optionalString("log-file").pipe(Flag.withDescription("Remote file path to append stdout/stderr when --detach is passed (defaults to /dev/null).")),
       argv: Argument.string("argv").pipe(Argument.variadic()),
-    }, (args) => respond(vmOps.vmExec({
-      name: optional(args.name),
-      agentId: optional(args.agentId),
-      requestId: optional(args.requestId),
-      command: optional(args.command),
-      argv: args.argv,
-      cwd: optional(args.cwd),
-      sshUser: optional(args.sshUser),
-      tailscaleTag: optional(args.tailscaleTag),
-      timeoutSeconds: optional(args.timeout),
-      raw: args.raw,
-      allowNonZero: args.allowNonZero,
-      release: args.release,
-      stdin: args.stdin,
-      stdinFile: optional(args.stdinFile),
-      detach: args.detach,
-      logFile: optional(args.logFile),
+    }, (args) => respond(Effect.gen(function* () {
+      const command = yield* operations.validate(() => resolveAlias([
+        ["--command", optional(args.command)],
+        ["--cmd", optional(args.cmd)],
+      ]));
+      const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
+      return yield* vmOps.vmExec({
+        name: optional(args.name),
+        agentId: optional(args.agentId),
+        requestId: optional(args.requestId),
+        command,
+        argv: args.argv,
+        cwd: optional(args.cwd),
+        sshUser: optional(args.sshUser),
+        tailscaleTag: optional(args.tailscaleTag),
+        timeoutSeconds,
+        raw: args.raw,
+        allowNonZero: args.allowNonZero,
+        release: args.release,
+        stdin: args.stdin,
+        stdinFile: optional(args.stdinFile),
+        detach: args.detach,
+        logFile: optional(args.logFile),
+      });
     }))).pipe(Command.withDescription("Run a command over Tailscale SSH at 0 LLM tokens with automatic sliding-lease renewal.")),
     Command.make("push", {
       ...vmSelectorFlags,
@@ -1061,44 +1196,56 @@ const vmCommand = Command.make("vm").pipe(
     Command.make("down", {
       ...vmSelectorFlags,
       pullArtifacts: optionalString("pull-artifacts").pipe(Flag.withDescription("Download /opt/cursor/artifacts/* via v1 S3 API before closing.")),
+      out: optionalString("out").pipe(Flag.withDescription("Normalized alias for --pull-artifacts.")),
       archive: Flag.boolean("archive").pipe(Flag.withDescription("Soft-archive the Cloud Agent after the lease run finishes.")),
       saveBundle: optionalString("save-bundle").pipe(Flag.withDescription("Save git bundles + uncommitted tarballs of dirty/unpushed repos locally before teardown.")),
       savePatch: optionalString("save-patch").pipe(Flag.withDescription("Save git diff patches + uncommitted tarballs of dirty repos locally before teardown.")),
       allowDirty: Flag.boolean("allow-dirty").pipe(Flag.withDescription("Proceed with VM teardown even if dirty/unpushed git worktrees are detected.")),
-      waitTimeout: Flag.integer("wait-timeout").pipe(Flag.optional, Flag.withDescription("Seconds to wait for terminal run status (default 35).")),
-    }, (args) => respond(vmOps.vmDown({
-      name: optional(args.name),
-      agentId: optional(args.agentId),
-      requestId: optional(args.requestId),
-      pullArtifactsDir: optional(args.pullArtifacts),
-      archive: args.archive,
-      saveBundleDir: optional(args.saveBundle),
-      savePatchDir: optional(args.savePatch),
-      allowDirty: args.allowDirty,
-      sshUser: optional(args.sshUser),
-      tailscaleTag: optional(args.tailscaleTag),
-      waitTimeoutSeconds: optional(args.waitTimeout),
+      waitTimeout: optionalString("wait-timeout").pipe(Flag.withDescription("Duration to wait for terminal run status (e.g. 35s, 2m; default 35s).")),
+    }, (args) => respond(Effect.gen(function* () {
+      const pullArtifactsDir = yield* operations.validate(() => resolveAlias([
+        ["--pull-artifacts", optional(args.pullArtifacts)],
+        ["--out", optional(args.out)],
+      ]));
+      const waitTimeoutSeconds = yield* operations.validate(() => parseDur(args.waitTimeout, "--wait-timeout", 1, 3600));
+      return yield* vmOps.vmDown({
+        name: optional(args.name),
+        agentId: optional(args.agentId),
+        requestId: optional(args.requestId),
+        pullArtifactsDir,
+        archive: args.archive,
+        saveBundleDir: optional(args.saveBundle),
+        savePatchDir: optional(args.savePatch),
+        allowDirty: args.allowDirty,
+        sshUser: optional(args.sshUser),
+        tailscaleTag: optional(args.tailscaleTag),
+        waitTimeoutSeconds,
+      });
     }))).pipe(Command.withDescription("Release the VM lease cleanly, record run usage telemetry, optionally pull S3 artifacts, and archive.")),
     Command.make("pin", {
       ...vmSelectorFlags,
       host: optionalString("host").pipe(Flag.withDescription("Target Tailscale IP, MagicDNS name, or peer hostname.")),
-      ttl: Flag.integer("ttl").pipe(Flag.optional, Flag.withDescription("Pinned lease TTL in seconds (60-86400; default 3600).")),
+      ttl: optionalString("ttl").pipe(Flag.withDescription("Pinned lease TTL (e.g. 1h, 3600; 60-86400s; default 3600s).")),
       maxHours: Flag.integer("max-hours").pipe(Flag.optional, Flag.withDescription("Maximum autonomous keep-alive window in hours (1-720; default 72).")),
-      rolloverAfter: Flag.integer("rollover-after").pipe(Flag.optional, Flag.withDescription("Seamless run epoch rollover threshold in seconds (60-85800; default 84600 = 23.5h).")),
+      rolloverAfter: optionalString("rollover-after").pipe(Flag.withDescription("Seamless run epoch rollover threshold (e.g. 23h30m, 84600; 60-85800s).")),
       rolloverJitter: Flag.integer("rollover-jitter").pipe(Flag.optional, Flag.withDescription("Max deterministic rollover jitter window in seconds to prevent 23.5h fleet thundering herds (0-7200; default 2700).")),
       connectTimeout: Flag.integer("connect-timeout").pipe(Flag.optional, Flag.withDescription("SSH connect timeout in seconds (1-30; default 8).")),
-    }, (args) => respond(vmOps.vmPin({
-      name: optional(args.name),
-      agentId: optional(args.agentId),
-      requestId: optional(args.requestId),
-      host: optional(args.host),
-      ttlSeconds: optional(args.ttl),
-      maxHours: optional(args.maxHours),
-      rolloverAfterSeconds: optional(args.rolloverAfter),
-      rolloverJitterSeconds: optional(args.rolloverJitter),
-      tailscaleTag: optional(args.tailscaleTag),
-      sshUser: optional(args.sshUser),
-      connectTimeoutSeconds: optional(args.connectTimeout),
+    }, (args) => respond(Effect.gen(function* () {
+      const ttlSeconds = yield* operations.validate(() => parseDur(args.ttl, "--ttl", 60, 86_400));
+      const rolloverAfterSeconds = yield* operations.validate(() => parseDur(args.rolloverAfter, "--rollover-after", 60, 85_800));
+      return yield* vmOps.vmPin({
+        name: optional(args.name),
+        agentId: optional(args.agentId),
+        requestId: optional(args.requestId),
+        host: optional(args.host),
+        ttlSeconds,
+        maxHours: optional(args.maxHours),
+        rolloverAfterSeconds,
+        rolloverJitterSeconds: optional(args.rolloverJitter),
+        tailscaleTag: optional(args.tailscaleTag),
+        sshUser: optional(args.sshUser),
+        connectTimeoutSeconds: optional(args.connectTimeout),
+      });
     }))).pipe(Command.withDescription("Pin a Cloud VM for autonomous multi-day keep-alive, hot-extension, and 23.5h epoch rollover.")),
     Command.make("unpin", {
       name: vmSelectorFlags.name,
@@ -1114,45 +1261,55 @@ const vmCommand = Command.make("vm").pipe(
     Command.make("reconcile", {
       name: vmSelectorFlags.name,
       agentId: vmSelectorFlags.agentId,
-      rolloverAfter: Flag.integer("rollover-after").pipe(Flag.optional, Flag.withDescription("Override run age threshold in seconds for seamless 23.5h epoch rollover (60-85800).")),
-      extendBelow: Flag.integer("extend-below").pipe(Flag.optional, Flag.withDescription("Override remaining TTL threshold in seconds for 0-token SSH hot-extension (60-86400).")),
+      rolloverAfter: optionalString("rollover-after").pipe(Flag.withDescription("Override run age threshold for seamless 23.5h epoch rollover (e.g. 23h30m, 84600; 60-85800s).")),
+      extendBelow: optionalString("extend-below").pipe(Flag.withDescription("Override remaining TTL threshold for 0-token SSH hot-extension (e.g. 15m, 900; 60-86400s).")),
       concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent pinned-VM reconciliations per tick (1-20; default 5).")),
       verifyAgent: Flag.boolean("verify-agent").pipe(Flag.withDescription("Always verify Cloud Agent run liveness via GET /v1/agents/:id beyond the initial 30m phantom-lease guard window.")),
       tailscaleTag: vmSelectorFlags.tailscaleTag,
       sshUser: vmSelectorFlags.sshUser,
       connectTimeout: Flag.integer("connect-timeout").pipe(Flag.optional, Flag.withDescription("SSH connect timeout in seconds (1-30; default 8).")),
       dryRun: Flag.boolean("dry-run").pipe(Flag.withDescription("Inspect and classify pinned VMs without modifying leases or sending cloud requests.")),
-    }, (args) => respond(vmOps.vmReconcile({
-      name: optional(args.name),
-      agentId: optional(args.agentId),
-      rolloverAfterSeconds: optional(args.rolloverAfter),
-      extendBelowSeconds: optional(args.extendBelow),
-      concurrency: optional(args.concurrency),
-      verifyAgent: args.verifyAgent,
-      tailscaleTag: optional(args.tailscaleTag),
-      sshUser: optional(args.sshUser),
-      connectTimeoutSeconds: optional(args.connectTimeout),
-      dryRun: args.dryRun,
+    }, (args) => respond(Effect.gen(function* () {
+      const rolloverAfterSeconds = yield* operations.validate(() => parseDur(args.rolloverAfter, "--rollover-after", 60, 85_800));
+      const extendBelowSeconds = yield* operations.validate(() => parseDur(args.extendBelow, "--extend-below", 60, 86_400));
+      return yield* vmOps.vmReconcile({
+        name: optional(args.name),
+        agentId: optional(args.agentId),
+        rolloverAfterSeconds,
+        extendBelowSeconds,
+        concurrency: optional(args.concurrency),
+        verifyAgent: args.verifyAgent,
+        tailscaleTag: optional(args.tailscaleTag),
+        sshUser: optional(args.sshUser),
+        connectTimeoutSeconds: optional(args.connectTimeout),
+        dryRun: args.dryRun,
+      });
     }))).pipe(Command.withDescription("Idempotent keeper tick: 0-pin short-circuit, 0-token SSH hot-extend, 23.5h epoch rollover, and thaw recovery.")),
   ]),
 );
 
 const rootCommand = Command.make(name).pipe(
   Command.withDescription("Control Cursor Cloud Agents with recoverable requests and JSON results."),
-  Command.withSharedFlags({ json: Flag.boolean("json").pipe(Flag.withDescription("JSON is the default for business commands.")) }),
+  Command.withSharedFlags({
+    json: Flag.boolean("json").pipe(Flag.withDescription("JSON is the default for business commands.")),
+    compact: Flag.boolean("compact").pipe(Flag.withDescription("Emit single-line compact JSON output (also CURSOR_USE_COMPACT=1).")),
+    local: Flag.boolean("local").pipe(Flag.withDescription("Force local execution, overriding --host, CURSOR_USE_HOST, and config.json host.")),
+    host: optionalString("host").pipe(Flag.withDescription("Forward control-plane command to remote hub ssh://[user@]host[:port].")),
+  }),
 );
 
 const skillCommand = Command.make("skill", {
   path: Flag.boolean("path").pipe(Flag.withDescription("Print filesystem path to bundled SKILL.md (materializing a read-only cache copy for standalone compiled binaries).")),
-  install: Flag.boolean("install").pipe(Flag.withDescription("Install bundled cursor-use skill into host skills directory.")),
+  section: optionalString("section").pipe(Flag.withDescription("Print a specific embedded reference section: vm-pool | jobs-artifacts | envs-models | recovery | all.")),
+  install: Flag.boolean("install").pipe(Flag.withDescription("Install bundled cursor-use skill and references into host skills directory.")),
   uninstall: Flag.boolean("uninstall").pipe(Flag.withDescription("Remove cursor-use-managed skill directory from host skills directory.")),
   dest: optionalString("dest").pipe(Flag.withDescription("Target skills directory for --install/--uninstall (default: ~/.agents/skills).")),
   force: Flag.boolean("force").pipe(Flag.withDescription("Replace or remove an existing unmanaged or symlinked skill entry on --install/--uninstall.")),
 }, (args) => Effect.gen(function* () {
   const { json } = yield* rootCommand;
-  const modeCount = Number(args.path) + Number(args.install) + Number(args.uninstall);
+  const modeCount = Number(args.path) + Number(args.install) + Number(args.uninstall) + Number(Option.isSome(args.section));
   if (modeCount > 1) {
-    return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "Pass at most one of --path, --install, or --uninstall." }));
+    return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "Pass at most one of --path, --section, --install, or --uninstall." }));
   }
   if (!args.install && !args.uninstall && (Option.isSome(args.dest) || args.force)) {
     return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "--dest and --force apply only with --install or --uninstall." }));
@@ -1167,7 +1324,7 @@ const skillCommand = Command.make("skill", {
     const info = yield* resolveBundledSkillPath();
     return yield* json ? writeJson({ ok: true, data: info }) : writeText(info.path);
   }
-  const info = getEmbeddedSkill();
+  const info = yield* operations.validate(() => getEmbeddedSkill(optional(args.section)));
   return yield* json ? writeJson({ ok: true, data: info }) : writeText(info.content);
 })).pipe(Command.withDescription("Print or install the built-in cursor-use agent skill shipped with this CLI binary."));
 
