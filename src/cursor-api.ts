@@ -2,6 +2,7 @@ import { Context, Effect, Layer, Stream } from "effect";
 import { Fault } from "./errors.ts";
 import { httpFailure, networkFailure, openCursorResponse, readResponseText, type Method, type ClientOptions } from "./http-boundary.ts";
 import { cursorEvents, type WireEvent } from "./cursor-events.ts";
+import { defaultStateDir, makeQuotaStore } from "./quota.ts";
 export type { Method } from "./http-boundary.ts";
 
 export class CursorApi extends Context.Service<CursorApi, {
@@ -18,7 +19,11 @@ export function isIdempotentLifecycleWrite(method: Method, path: string, body?: 
   );
 }
 
-export function makeCursorApi(options: ClientOptions): typeof CursorApi.Service {
+export type CursorApiOptions = ClientOptions & {
+  readonly beforeRequest?: ((method: Method, path: string) => Effect.Effect<void, Fault>) | undefined;
+};
+
+export function makeCursorApi(options: CursorApiOptions): typeof CursorApi.Service {
   const maxBytes = options.maxBytes ?? 8 * 1024 * 1024;
 
   const once = (method: Method, path: string, body?: unknown) => Effect.tryPromise({
@@ -35,6 +40,9 @@ export function makeCursorApi(options: ClientOptions): typeof CursorApi.Service 
 
   return { request: (method, path, body) => Effect.gen(function* () {
     for (let attempt = 0; ; attempt++) {
+      if (options.beforeRequest) {
+        yield* options.beforeRequest(method, path);
+      }
       const result = yield* Effect.result(once(method, path, body));
       if (result._tag === "Success") return result.success;
       const error = result.failure;
@@ -55,4 +63,10 @@ export function makeCursorApi(options: ClientOptions): typeof CursorApi.Service 
   }), events: (path, lastEventId) => cursorEvents(options, path, lastEventId) };
 }
 
-export const CursorApiLive = Layer.sync(CursorApi, () => makeCursorApi({ apiKey: process.env.CURSOR_API_KEY }));
+export const CursorApiLive = Layer.sync(CursorApi, () => {
+  const quota = makeQuotaStore(defaultStateDir());
+  return makeCursorApi({
+    apiKey: process.env.CURSOR_API_KEY,
+    beforeRequest: (method, path) => quota.acquireRateSlot(method, path).pipe(Effect.asVoid),
+  });
+});

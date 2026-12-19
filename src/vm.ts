@@ -2087,6 +2087,7 @@ export type VmUpLaunchOptions = {
   readonly repos?: ReadonlyArray<{ url: string; startingRef?: string | undefined; prUrl?: string | undefined }> | undefined;
   readonly scratch?: boolean | undefined;
   readonly model?: string | undefined;
+  readonly tier?: string | undefined;
   readonly modelParams?: ReadonlyArray<{ id: string; value: string }> | undefined;
   readonly name?: string | undefined;
   readonly autoPr?: boolean | undefined;
@@ -2152,6 +2153,7 @@ export function previewVmUp(options: VmUpLaunchOptions, config: UserConfig) {
     repos: options.repos,
     scratch: options.scratch,
     model: chooseVmDefaultModel(options.model, config),
+    tier: options.tier,
     modelParams: options.modelParams,
     configModel: config.model,
     modelRoles: config.modelRoles,
@@ -2314,6 +2316,7 @@ export function vmUp(options: VmUpLaunchOptions) {
         repos: options.repos,
         scratch: options.scratch,
         model: chooseVmDefaultModel(options.model, config),
+        tier: options.tier,
         modelParams: options.modelParams,
         configModel: config.model,
         modelRoles: config.modelRoles,

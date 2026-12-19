@@ -6,6 +6,12 @@
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-19
+
+- 新增 `cursor-use quota`（`--reset`、`--bar bar1|bar2|all`、`--trip`、`--cooldown`）、双低成本额度条 SQLite 断路器（`bar1` 自家 `composer-*` 池与 `bar2` 非自家低成本 `haiku`/`luna`/`flash`/`mini` 池）、`--tier cheap|tiny|auto` 非越级硬护栏（严禁向高价 `@worker` 编码模型越级回退，耗尽时快速返回 `QUOTA_EXHAUSTED`），以及跨进程共享 SQLite 滑动窗口令牌桶（默认 `240 req/min`、`4,800 req/hr`）。
+- 新增跨平台（Ubuntu Linux + macOS Darwin）`cursor-use artifacts bundle push` 与 `cursor-use artifacts bundle pull`：流式直出非压缩 `90 MiB` POSIX USTAR/PAX `.tar.partNN` 分卷（免二次压缩 CPU 开销与双倍临时磁盘占用、自动剔除 macOS `._*` / `.DS_Store` 噪声、Write-Ahead 原子提交 `<name>.bundle.json` 清单），支持 `512 MiB` / `900s` 有界并发拉取、瞬态网络重试、分片与整包双重 `SHA-256` 校验及 `Effect.ensuring` `.dl-*` 临时目录强清理。
+- 标准错误输出（`stderr`）统一升级为 `schema: "v1"` 机器可读错误恢复信封（含 `error.retryable`、`hints[]`、`nextCommand`、`pollAfterSec`）。
+
 ## 0.7.0 - 2026-12-19
 
 - 新增 Linux（`ubuntu`）与 macOS（`lume`）双平台 Cloud VM 原生适配：

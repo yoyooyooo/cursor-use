@@ -160,9 +160,19 @@ printf '%s' "$SECRET_VAL" | cursor-use envs secrets set --name <env-name> --secr
 cursor-use envs secrets set --name <env-name> --secret-name MY_KEY --from-env MY_KEY --json
 cursor-use envs secrets delete --name <env-name> --secret-name MY_KEY --confirm --json
 cursor-use artifacts download --agent-id <bc-id> --path <artifact-path> --output <new-file> --json
+cursor-use artifacts bundle push --src <dir-or-file> --dest /opt/cursor/artifacts --name <bundle-name> --chunk-mb 90 --json
+cursor-use artifacts bundle pull --agent-id <bc-id> --name <bundle-name> --dest <local-dir> --concurrency 3 --json
+cursor-use quota --json
+cursor-use quota --reset --bar all --json
 cursor-use stats --days 30 --remote --json
 ```
 
+- **Dual Quota-Bar Non-Escalation Guard (`--tier cheap | tiny` & `cursor-use quota`)**:
+  - `cursor-use quota` tracks two independent low-cost quota bars in SQLite (`bar1`: proprietary `composer-*` pool; `bar2`: non-proprietary low-cost `haiku`/`luna`/`flash`/`mini` pool) alongside a cross-process sliding-window API token bucket (`240 req/min`, `4,800 req/hr`, reserving a 20% buffer below `300/min`, `6,000/hr` platform ceilings).
+  - Passing `--tier cheap` (or `--model @cheap`) allows `bar1 -> bar2` fallback on `402` / `quota_exceeded` / `usage_limit_exceeded` / `resource_exhausted` while tripping the exhausted bar's cooldown circuit breaker; `--tier tiny` (or `--model @tiny`) restricts execution strictly to `bar2`. Both **strictly forbid escalating to high-cost `@worker` coding models**, failing fast with `QUOTA_EXHAUSTED` (`schema: "v1"`, `allowEscalationToWorker: false`) when eligible low-cost bars are exhausted.
+- **Cross-Platform Uncompressed Artifact Sharding (`artifacts bundle push | pull`)**:
+  - Inside Linux or macOS Cloud VMs, `cursor-use artifacts bundle push --src <dir-or-file> --dest /opt/cursor/artifacts --name <name> [--chunk-mb 90]` streams files directly into uncompressed POSIX USTAR `.tar.part00/.part01...` shards (avoiding wasteful double compression on media/archives and stripping macOS `._*` / `.DS_Store` noise) and atomically commits `<name>.bundle.json` (whole-stream `tarSha256` + per-part `sha256` and `bytes`) last.
+  - On the client, `cursor-use artifacts bundle pull --agent-id <bc-id> --name <name> --dest <local-dir>` downloads parts concurrently (`512 MiB` / `900s` default per part, transient retry with exponential backoff), verifies per-part and whole-archive `SHA-256`, extracts safely with path-traversal/symlink guards, and unconditionally cleans `.dl-*` staging directories.
 - Multiple named environments can share the same repository (`--repo`) while storing distinct declarative `environmentJson` configurations (`--config-file`).
 - `envs create` and `envs update` support `--dry-run` for offline schema and payload validation without reading `CURSOR_API_KEY`.
 - `envs secrets set` accepts secret values strictly via `--value-stdin` or `--from-env <ENV_VAR>` (never inline CLI flags) and supports `runtime_secret` (default) or `environment_variable`. Secret values are write-only and never returned by `secrets list` or echoed in errors.
@@ -172,4 +182,5 @@ cursor-use stats --days 30 --remote --json
 ## Stream & uncertain outcome
 
 - `runs stream` and cross-run `agents stream` write JSONL (`type=event`), ending with `{ok:true,data:...}`. Handle `assistant` / `tool_call` or `interaction_update`, not both. Resume across processes with `--after-event` (or `--cursor`).
+- All CLI error responses on `stderr` emit a unified `schema: "v1"` recovery envelope (`{ schema: "v1", ok: false, error: { code, message, retryable, ... }, hints, nextCommand, pollAfterSec }`). Never auto-retry when `error.uncertain === true` (`retryable: false`).
 - On `OUTCOME_UNKNOWN`, `RECEIPT_UPDATE_FAILED`, or a killed process: keep the original request ID and run `cursor-use agents reconcile --request-id <request-id> --json` (never POSTs again). For unknown follow-up/steer, inspect `runs list` against `baselineRunId` and use `receipts bind-run --request-id <id> --run-id <id> --confirm` only after verification.

@@ -186,4 +186,8 @@ artifacts download 必须显式给 --output，父目录必须已存在。默认�
 
 使用独占创建和 0600 权限，不覆盖已有文件或符号链接。失败可能保留未验证或部分写入的文件，并在错误 details 中给出位置和已记录字节数。不会自动删除、覆盖或盲目续写；需要重试时使用新路径，旧文件按废纸篓策略处理。
 
+对于大于单文件传输阈值的大目录或媒体归档，`artifacts bundle push` 在云端以流式非压缩 POSIX USTAR/PAX 格式切分为默认 `90 MiB` 的 `<name>.tar.partNN` 分片并最后原子写入 `<name>.bundle.json` 提交清单（自动过滤 macOS `._*` 与 `.DS_Store` 元数据）；`artifacts bundle pull` 在客户端默认以 `512 MiB` 单片上限、`900s` 超时与有界并发拉取分片，执行分片级与整包级双重 `SHA-256` 校验后解压，并通过 `Effect.ensuring` 保证清理 `.dl-*` 暂存目录。
+
+`cursor-use quota` 在本地状态库维护双低成本额度条（`bar1` 与 `bar2`）断路器冷却态与跨进程共享令牌桶（默认 `240 req/min`、`4,800 req/hr`）；显式指定 `--tier cheap` / `--tier tiny`（或 `@cheap` / `@tiny`）时严禁越级回退至高价 `@worker` 模型，耗尽时返回 `QUOTA_EXHAUSTED`。所有 `stderr` 错误统一携带 `schema: "v1"`、`error.retryable`、`hints`、`nextCommand` 与 `pollAfterSec`。
+
 agents result 省略 --run-id 时选择 latestRunId，并标为 latest-observed；它不代表首轮。artifact 和 git 信息属于 Agent，不能冒称某个 Run 的独立产物或提交。`emptyResult` 在 `result` 为 null 或空白文本时为 true；`ok:true` 且 `FINISHED` 并不表示任务已被接受。最终业务验收仍由调用方根据要求完成。

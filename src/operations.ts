@@ -1,10 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
-import { Clock, Effect, Schema } from "effect";
+import { Clock, Effect, Option, Schema } from "effect";
 import { CursorApi, type Method } from "./cursor-api.ts";
 import { assertInput, Fault, FOLLOW_UP_BUSY_NEXT_STEP, updateFault, validateAgentId, validateRunId } from "./errors.ts";
 import { ReceiptStore, type Receipt, type ReceiptUsage } from "./receipts.ts";
 import * as S from "./schemas.ts";
 import { resolveModelsAgainstCatalog, type ResolvedModelChoice } from "./model-roles.ts";
+import {
+  classifyModelQuotaBar,
+  filterPlanForLowCostTier,
+  isQuotaExhaustionError,
+  QuotaStore,
+} from "./quota.ts";
 import {
   parsePullRequestUrl,
   resolveLaunchPlan,
@@ -77,7 +83,9 @@ export const capabilities = {
     "envs secrets list/set/delete (zero-argv secret writes via --value-stdin or --from-env)",
     "usage",
     "stats (local receipt + remote usage telemetry)",
+    "quota (dual low-cost quota-bar circuit breaker with non-escalation guard + shared 240/min, 4800/hr SQLite token bucket)",
     "artifacts list/url/download (up to 2 GiB per file via --max-bytes)",
+    "artifacts bundle push/pull (cross-platform uncompressed 90 MiB POSIX USTAR .tar.partNN splitter & verified parallel puller)",
     "bounded pagination",
     "modelRoles (@role aliases, :level/:fast variant matching, fallback chains)",
     "PR targeting (--pr, mainline-guarded --push-to-ref)",
@@ -116,7 +124,9 @@ export const capabilities = {
     "envs secrets set",
     "envs secrets delete (--confirm)",
     "receipts bind-run (local)",
+    "quota --reset/--trip (local)",
     "artifacts download (local file)",
+    "artifacts bundle push/pull (artifact directory / local directory)",
     "skill --install/--uninstall (local skill directory)",
   ],
 };
@@ -347,9 +357,16 @@ function saveOutcome<A extends { run: typeof S.Run.Type }>(
 
 export function launch(input: LaunchInput) {
   return Effect.gen(function* () {
-    const { body, modelPlan } = yield* validate(() => resolveLaunchPlan(input));
+    const { body, modelPlan: initialPlan, lowCostTier } = yield* validate(() => resolveLaunchPlan(input));
+    const quotaOpt = yield* Effect.serviceOption(QuotaStore);
+    let modelPlan = initialPlan;
+    if (lowCostTier !== undefined && modelPlan !== undefined && Option.isSome(quotaOpt)) {
+      const liveReport = yield* quotaOpt.value.inspect();
+      const filtered = yield* validate(() => filterPlanForLowCostTier(modelPlan!, lowCostTier, liveReport));
+      modelPlan = filtered.filteredPlan;
+    }
     const fingerprintPayload = modelPlan
-      ? { ...body, modelSelection: { requested: modelPlan.requested, candidates: modelPlan.candidates } }
+      ? { ...body, modelSelection: { requested: modelPlan.requested, candidates: initialPlan?.candidates ?? modelPlan.candidates } }
       : body;
     const me = yield* whoami();
     const candidate = yield* validate(() => newReceipt({
@@ -397,6 +414,7 @@ export function launch(input: LaunchInput) {
 
     let chosenModelId: string | undefined;
     const dispatchWithQuotaFallback = Effect.gen(function* () {
+      const exhaustedBars: string[] = [];
       for (let i = 0; i < modelChoices.length; i++) {
         if (i > 0) {
           receipt = yield* store.update(receipt.requestId, {
@@ -404,20 +422,54 @@ export function launch(input: LaunchInput) {
             agentId: `bc-${randomUUID()}`,
           });
         }
-        const outcome = yield* Effect.result(attemptChoice(modelChoices[i], receipt));
+        const currentChoice = modelChoices[i];
+        const outcome = yield* Effect.result(attemptChoice(currentChoice, receipt));
         if (outcome._tag === "Success") {
           chosenModelId = outcome.success.resolvedModelId;
+          if (chosenModelId && Option.isSome(quotaOpt)) {
+            const barCls = classifyModelQuotaBar(chosenModelId);
+            if (barCls === "bar1" || barCls === "bar2") {
+              yield* Effect.ignore(quotaOpt.value.recordSuccess(barCls, chosenModelId));
+            }
+          }
           return outcome.success.created;
         }
         const err = outcome.failure;
-        const quotaExhausted = err.providerCode === "usage_limit_exceeded"
-          || err.providerCode === "quota_exceeded"
-          || err.providerCode === "resource_exhausted"
-          || err.status === 402;
+        const quotaExhausted = isQuotaExhaustionError(err);
+        if (quotaExhausted && err.uncertain === false && currentChoice) {
+          const barCls = classifyModelQuotaBar(currentChoice.id);
+          if (barCls === "bar1" || barCls === "bar2") {
+            exhaustedBars.push(`${barCls}:${currentChoice.id}`);
+            if (Option.isSome(quotaOpt)) {
+              yield* Effect.ignore(quotaOpt.value.tripBar({
+                bar: barCls,
+                modelId: currentChoice.id,
+                errorCode: err.providerCode ?? String(err.status ?? "quota_exceeded"),
+              }));
+            }
+          }
+        }
         const canFallback = i + 1 < modelChoices.length
           && err.uncertain === false
           && quotaExhausted;
         if (!canFallback) {
+          if (lowCostTier !== undefined && quotaExhausted && err.uncertain === false) {
+            return yield* Effect.fail(new Fault({
+              code: "QUOTA_EXHAUSTED",
+              message: `All eligible low-cost candidates for --tier ${lowCostTier} exhausted (${exhaustedBars.join(", ")}); refusing escalation to high-cost @worker tier.`,
+              status: 402,
+              uncertain: false,
+              providerCode: err.providerCode ?? "quota_exceeded",
+              retryAfterSeconds: err.retryAfterSeconds ?? 300,
+              nextStep: "inspect-or-reset-quota-bars",
+              details: {
+                tier: lowCostTier,
+                allowEscalationToWorker: false,
+                exhaustedCandidates: exhaustedBars,
+                providerDetails: err.details,
+              },
+            }));
+          }
           return yield* Effect.fail(err);
         }
       }

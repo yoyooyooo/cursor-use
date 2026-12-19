@@ -58,6 +58,10 @@ test("the skill matches shipped CLI contract, zero-key data plane, multi-VM mesh
   expect(text).toContain("sshUsers");
   expect(text).toContain("--detach");
   expect(text).toContain("2 GiB");
+  expect(text).toContain("cursor-use quota");
+  expect(text).toContain("artifacts bundle push");
+  expect(text).toContain("artifacts bundle pull");
+  expect(text).toContain("QUOTA_EXHAUSTED");
 
   // Full tracked-repository public desensitization gate across src/, test/, skills/, docs/, and root manifests
   const repoRoot = new URL("../", import.meta.url).pathname;
