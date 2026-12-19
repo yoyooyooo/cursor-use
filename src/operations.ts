@@ -4,6 +4,7 @@ import { CursorApi, type Method } from "./cursor-api.ts";
 import { assertInput, Fault, FOLLOW_UP_BUSY_NEXT_STEP, updateFault, validateAgentId, validateRunId } from "./errors.ts";
 import { ReceiptStore, type Receipt, type ReceiptUsage } from "./receipts.ts";
 import * as S from "./schemas.ts";
+import { PoolStore } from "./pool.ts";
 import { resolveModelsAgainstCatalog, type ResolvedModelChoice } from "./model-roles.ts";
 import {
   classifyModelQuotaBar,
@@ -86,6 +87,7 @@ export const capabilities = {
     "quota (dual low-cost quota-bar circuit breaker with non-escalation guard + shared 240/min, 4800/hr SQLite token bucket)",
     "artifacts list/url/download (up to 2 GiB per file via --max-bytes)",
     "artifacts bundle push/pull (cross-platform uncompressed 90 MiB POSIX USTAR .tar.partNN splitter & verified parallel puller)",
+    "pool acquire/release/status/ls (HOT_IDLE warm-pool pickup, Slot-0 self-compute anti-deadlock guard, dual-platform wake self-healing & keyless slot descriptors)",
     "bounded pagination",
     "modelRoles (@role aliases, :level/:fast variant matching, fallback chains)",
     "PR targeting (--pr, mainline-guarded --push-to-ref)",
@@ -127,6 +129,8 @@ export const capabilities = {
     "quota --reset/--trip (local)",
     "artifacts download (local file)",
     "artifacts bundle push/pull (artifact directory / local directory)",
+    "pool acquire",
+    "pool release",
     "skill --install/--uninstall (local skill directory)",
   ],
 };
@@ -686,6 +690,8 @@ export function archiveAgent(agentId: string) {
     }
     const store = yield* ReceiptStore;
     yield* Effect.ignore(store.recordTelemetryByAgent(agentId, undefined, { archived: true }));
+    const poolOpt = yield* Effect.serviceOption(PoolStore);
+    if (Option.isSome(poolOpt)) yield* Effect.ignore(poolOpt.value.markArchivedByAgent(agentId));
     return { id: agentId, archived: true };
   });
 }
@@ -716,6 +722,8 @@ export function deleteAgent(agentId: string, confirmed: boolean) {
     const store = yield* ReceiptStore;
     yield* Effect.ignore(store.recordTelemetryByAgent(agentId, undefined, { terminalStatus: "DELETED" }));
     yield* Effect.ignore(store.unpin({ agentId, reason: "deleted" }));
+    const poolOpt = yield* Effect.serviceOption(PoolStore);
+    if (Option.isSome(poolOpt)) yield* Effect.ignore(poolOpt.value.markArchivedByAgent(agentId));
     return { id: agentId, deleted: true, response };
   });
 }

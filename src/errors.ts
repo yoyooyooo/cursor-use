@@ -86,6 +86,22 @@ export function formatErrorEnvelope(fault: Fault): ErrorRecoveryEnvelope {
   } else if (fault.code === "TIER_ESCALATION_BLOCKED") {
     retryable = false;
     hints.push("The requested model conflicts with the non-escalating --tier guard (cheap/tiny). Select a low-cost model or omit --tier.");
+  } else if (fault.code === "POOL_CAPACITY_EXHAUSTED") {
+    retryable = true;
+    pollAfterSec = pollAfterSec ?? 15;
+    nextCommand = "cursor-use pool status --json";
+    hints.push("Active pool leases reached maxActiveVms; wait for micro-lease drain or inspect `cursor-use pool status --json`.");
+  } else if (fault.code === "POOL_LEASE_CONFLICT") {
+    retryable = false;
+    hints.push("Supply a fresh --request-id when acquiring a new warm-pool lease after a previous lease expired or released.");
+  } else if (fault.code === "POOL_WAKE_FAILED") {
+    retryable = true;
+    pollAfterSec = pollAfterSec ?? 10;
+    nextCommand = "cursor-use pool status --json";
+    hints.push("Warm slot wake or Tailscale SSH probe failed; inspect peer reachability via `cursor-use vm list --json`.");
+  } else if (fault.code === "DESCRIPTOR_SECRET_LEAK") {
+    retryable = false;
+    hints.push("Pool slot descriptors exported for zero-key data-plane hosts must never contain API keys or credential tokens.");
   } else if (fault.code === "LOCAL_RATE_LIMITED" || fault.code === "RATE_LIMITED" || fault.status === 429) {
     retryable = true;
     pollAfterSec = pollAfterSec ?? 5;

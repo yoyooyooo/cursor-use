@@ -164,6 +164,9 @@ cursor-use artifacts bundle push --src <dir-or-file> --dest /opt/cursor/artifact
 cursor-use artifacts bundle pull --agent-id <bc-id> --name <bundle-name> --dest <local-dir> --concurrency 3 --json
 cursor-use quota --json
 cursor-use quota --reset --bar all --json
+cursor-use pool acquire --env <env-name> --min 1 --max 4 --keep-warm 15m --tier cheap --export-descriptor --json
+cursor-use pool status --json
+cursor-use pool release --owner-id <owner> --keep-warm 15m --json
 cursor-use stats --days 30 --remote --json
 ```
 
@@ -173,6 +176,9 @@ cursor-use stats --days 30 --remote --json
 - **Cross-Platform Uncompressed Artifact Sharding (`artifacts bundle push | pull`)**:
   - Inside Linux or macOS Cloud VMs, `cursor-use artifacts bundle push --src <dir-or-file> --dest /opt/cursor/artifacts --name <name> [--chunk-mb 90]` streams files directly into uncompressed POSIX USTAR `.tar.part00/.part01...` shards (avoiding wasteful double compression on media/archives and stripping macOS `._*` / `.DS_Store` noise) and atomically commits `<name>.bundle.json` (whole-stream `tarSha256` + per-part `sha256` and `bytes`) last.
   - On the client, `cursor-use artifacts bundle pull --agent-id <bc-id> --name <name> --dest <local-dir>` downloads parts concurrently (`512 MiB` / `900s` default per part, transient retry with exponential backoff), verifies per-part and whole-archive `SHA-256`, extracts safely with path-traversal/symlink guards, and unconditionally cleans `.dl-*` staging directories.
+- **Multi-Platform Warm VM Pools & Zero-Key Slot Descriptors (`cursor-use pool acquire | release | status | ls`)**:
+  - `cursor-use pool acquire --env <common|tts|env-macos> --min <n> --max <m> [--keep-warm 15m] [--tier cheap] [--include-self]` claims `HOT_IDLE`/`IDLE_WARM` slots atomically in SQLite before cold-booting new instances, differentiates Linux `ram_and_disk` vs. macOS `disk_only` wake self-healing (`0700` `tmpfs` and Tailscale IP rotation re-resolution), and exports `cursor-use.pool.descriptor.v1` zero-key slot descriptors (`assertZeroKeyDescriptor`) for stateless data-plane workers.
+  - Passing `--include-self` inside a Cloud VM registers the current sandbox as `slot-0` (`selfCompute: true`), preventing self-lock contention and protecting the calling sandbox from `pool release --archive`.
 - Multiple named environments can share the same repository (`--repo`) while storing distinct declarative `environmentJson` configurations (`--config-file`).
 - `envs create` and `envs update` support `--dry-run` for offline schema and payload validation without reading `CURSOR_API_KEY`.
 - `envs secrets set` accepts secret values strictly via `--value-stdin` or `--from-env <ENV_VAR>` (never inline CLI flags) and supports `runtime_secret` (default) or `environment_variable`. Secret values are write-only and never returned by `secrets list` or echoed in errors.
