@@ -18,6 +18,7 @@ import {
   DEFAULT_BUNDLE_PULL_RETRIES,
   DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS,
 } from "./artifact-bundle.ts";
+import * as poolOps from "./pool.ts";
 import { QuotaStore, type QuotaBarId } from "./quota.ts";
 import { ModelParam } from "./schemas.ts";
 import { loadUserConfig } from "./config.ts";
@@ -538,6 +539,94 @@ const statsCommand = Command.make("stats", {
   Command.withDescription("Summarize local receipt token/cost telemetry and optional remote account usage."),
 );
 
+const poolStatusSubcommand = (subName: string) => Command.make(subName, {
+  env: optionalString("env"),
+  state: optionalString("state").pipe(Flag.withDescription("Filter by slot state (HOT_IDLE | IDLE_WARM | LEASED | FROZEN | ARCHIVED | DEAD).")),
+  ownerId: optionalString("owner-id"),
+  noSync: Flag.boolean("no-sync").pipe(Flag.withDescription("Inspect local SQLite pool ledger without probing live Tailscale peers.")),
+}, (args) => respond(poolOps.poolStatus({
+  env: optional(args.env),
+  state: optional(args.state),
+  ownerId: optional(args.ownerId),
+  syncLive: !args.noSync,
+}))).pipe(Command.withDescription("Inspect warm-pool slot states, active leases, and cooperative preemption flags."));
+
+const poolCommand = Command.make("pool").pipe(
+  Command.withDescription("Manage multi-platform warm Cloud VM pools, Slot-0 self-compute guards, and keyless data-plane descriptors."),
+  Command.withSubcommands([
+    Command.make("acquire", {
+      env: Flag.string("env").pipe(Flag.withDescription("Target saved Cloud Agent environment name (e.g. common, tts, env-macos).")),
+      min: Flag.integer("min").pipe(Flag.withDefault(1), Flag.withDescription("Minimum required compute slots (1-50; default 1).")),
+      max: Flag.integer("max").pipe(Flag.optional, Flag.withDescription("Maximum elastic compute slots (defaults to --min).")),
+      keepWarm: optionalString("keep-warm").pipe(Flag.withDescription("Warm retention window after release (e.g. 15m, 900s; default 15m).")),
+      ttl: Flag.integer("ttl").pipe(Flag.optional, Flag.withDescription("Pool lease TTL in seconds (default 1800).")),
+      tier: optionalString("tier").pipe(Flag.withDescription("Low-cost quota tier guard (default: cheap; never escalates to @worker).")),
+      includeSelf: Flag.boolean("include-self").pipe(Flag.withDescription("Inside a Cloud VM, register current sandbox as Slot 0 (exempt from self-lock and --archive).")),
+      allowHostSlot0: Flag.boolean("allow-host-slot-0").pipe(Flag.withDescription("Allow Slot-0 registration even on a non-cloud host.")),
+      ownerId: optionalString("owner-id").pipe(Flag.withDescription("Caller lease owner identifier.")),
+      priority: optionalString("priority").pipe(Flag.withDescription("Lease priority: high | normal | eco (default: normal).")),
+      maxActiveVms: Flag.integer("max-active-vms").pipe(Flag.withDefault(poolOps.DEFAULT_POOL_MAX_ACTIVE_VMS), Flag.withDescription("Global active pool VM ceiling (default 24).")),
+      keepSimulator: Flag.boolean("keep-simulator").pipe(Flag.withDescription("Pass MACOS_KEEP_SIMULATOR=1 during macOS wake self-healing.")),
+      requestId: optionalString("request-id"),
+      exportDescriptor: Flag.boolean("export-descriptor").pipe(Flag.withDescription("Include single-slot keyless descriptor at top level.")),
+      descriptorOut: optionalString("descriptor-out").pipe(Flag.withDescription("Write verified zero-key slot descriptor(s) atomically (0600) to file.")),
+      format: Flag.string("format").pipe(Flag.withDefault("json"), Flag.withDescription("Output format: json (default) or ndjson lifecycle events.")),
+      dryRun: Flag.boolean("dry-run"),
+    }, (args) => Effect.gen(function* () {
+      yield* operations.validate(() => {
+        assertInput(args.format === "json" || args.format === "ndjson", '--format must be "json" or "ndjson".');
+      });
+      const res = yield* poolOps.poolAcquire({
+        env: args.env,
+        min: args.min,
+        max: optional(args.max),
+        keepWarm: optional(args.keepWarm),
+        ttlSeconds: optional(args.ttl),
+        tier: optional(args.tier),
+        includeSelf: args.includeSelf,
+        allowHostSlot0: args.allowHostSlot0,
+        ownerId: optional(args.ownerId),
+        priority: optional(args.priority) as poolOps.PoolPriority | undefined,
+        maxActiveVms: args.maxActiveVms,
+        keepSimulator: args.keepSimulator,
+        requestId: optional(args.requestId),
+        exportDescriptor: args.exportDescriptor,
+        descriptorOut: optional(args.descriptorOut),
+        dryRun: args.dryRun,
+      });
+      if (args.format === "ndjson") {
+        for (const ev of res.events) {
+          yield* writeJson(ev);
+        }
+        return;
+      }
+      return yield* writeJson({ ok: true, data: res });
+    })).pipe(Command.withDescription("Acquire warm or elastic Cloud VM pool slots and emit zero-key descriptors.")),
+    Command.make("release", {
+      positionalSelector: Argument.string("selector").pipe(Argument.optional),
+      slotId: optionalString("slot-id"),
+      agentId: optionalString("agent-id"),
+      ownerId: optionalString("owner-id"),
+      keepWarm: optionalString("keep-warm").pipe(Flag.withDescription("Warm retention window (e.g. 15m, 0; default 15m).")),
+      archive: Flag.boolean("archive").pipe(Flag.withDescription("Archive leased Cloud VMs instead of returning to warm pool (Slot 0 is always protected).")),
+    }, (args) => respond(Effect.gen(function* () {
+      const pos = optional(args.positionalSelector);
+      const slotId = optional(args.slotId) ?? (pos?.startsWith("slot-") ? pos : undefined);
+      const agentId = optional(args.agentId) ?? (pos?.startsWith("bc-") ? pos : undefined);
+      const ownerId = optional(args.ownerId) ?? (pos && !pos.startsWith("slot-") && !pos.startsWith("bc-") ? pos : undefined);
+      return yield* poolOps.poolRelease({
+        slotId,
+        agentId,
+        ownerId,
+        keepWarm: optional(args.keepWarm),
+        archive: args.archive,
+      });
+    }))).pipe(Command.withDescription("Release pool lease(s) back to HOT_IDLE/IDLE_WARM or optionally archive.")),
+    poolStatusSubcommand("status"),
+    poolStatusSubcommand("ls"),
+  ]),
+);
+
 const vmLabelFlag = Flag.string("label").pipe(
   Flag.atLeast(0),
   Flag.withDescription("Persistent VM metadata label key=value (repeatable or comma-separated)."),
@@ -935,6 +1024,7 @@ const command = rootCommand.pipe(
     Command.make("usage", { agentId: id, runId: optionalString("run-id") }, (args) => respond(operations.usage(args.agentId, optional(args.runId)))),
     statsCommand,
     quotaCommand,
+    poolCommand,
     Command.make("projects").pipe(Command.withSubcommands([
       Command.make("list", {}, () => Effect.fail(new Fault({ code: "UNSUPPORTED", message: "Native Projects operations are out of cursor-use scope. Repositories and environment groups are not Projects.", details: { url: "https://cursor.com/docs/agent/projects" } }))),
     ])),

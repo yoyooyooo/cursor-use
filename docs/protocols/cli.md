@@ -61,8 +61,11 @@
 | envs secrets delete | --name 或 --id，--secret-name，可选 --version-id，--confirm | 删除环境密钥或指定版本（必须显式传 `--confirm`） |
 | usage | --agent-id, 可选 --run-id | 查询服务端提供的用量及费用信息 |
 | stats | --days, 可选 --remote, --limit | 聚合本地回执或远端近期 Agent 的 Token 与费用遥测（含 `overageDetected`） |
+| quota | 可选 --reset, --bar, --trip, --cooldown | 读取或重置双低成本额度条断路器（`bar1`/`bar2` 非越级保护）及 `240/min, 4800/hr` 共享令牌桶 |
 | artifacts list / url | --agent-id，url 另需 --path | 列出 Agent 产物或获取临时下载 URL |
 | artifacts download | --agent-id, --path, --output, --sha256, --max-bytes, --timeout | 下载到新文件，计算并可核对 SHA-256，不覆盖已有文件 |
+| artifacts bundle push / pull | push: --src, --dest, --name, --chunk-mb；pull: --agent-id, --name, --dest, --concurrency | 跨平台非压缩 `90 MiB` POSIX USTAR `.tar.partNN` 流式分卷与并发 SHA-256 校验拉取 |
+| pool acquire / release / status / ls | acquire: --env, --min, --max, --keep-warm, --include-self, --export-descriptor, --format json\|ndjson | 多平台温池原子抢锁捡拾、Linux/macOS 差异化唤醒自愈、`Slot 0` 自算防自锁与无钥槽位描述符导出 |
 | projects list | 无 | 明确返回 UNSUPPORTED，不返回伪造空列表 |
 
 ## 创建与续派输入
