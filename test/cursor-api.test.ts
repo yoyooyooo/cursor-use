@@ -96,6 +96,39 @@ test("long rate-limit delays are exposed without hidden retry loops", async () =
   expect(count).toBe(1);
 });
 
+test("GET and idempotent lifecycle POSTs retry transient 429 burst limits without Retry-After", async () => {
+  let getCount = 0;
+  let archiveCount = 0;
+  const api = makeCursorApi({
+    apiKey: "unit-test-key",
+    fetch: async (url) => {
+      if (url.endsWith("/archive")) {
+        return ++archiveCount < 3
+          ? Response.json({ error: { code: "rate_limit_exceeded", message: "burst" } }, { status: 429 })
+          : Response.json({ id: "bc-example" });
+      }
+      return ++getCount < 4
+        ? Response.json({ error: { code: "rate_limit_exceeded", message: "burst" } }, { status: 429 })
+        : Response.json({ items: [] });
+    },
+  });
+  const runsVal = await Effect.runPromise(Effect.gen(function* () {
+    const fiber = yield* Effect.forkChild(api.request("GET", "/v1/agents/bc-example/runs"));
+    for (let i = 0; i < 4; i++) yield* TestClock.adjust("5 seconds");
+    return yield* Fiber.join(fiber);
+  }).pipe(Effect.provide(TestClock.layer())));
+  expect(runsVal).toEqual({ items: [] });
+  expect(getCount).toBe(4);
+
+  const archVal = await Effect.runPromise(Effect.gen(function* () {
+    const fiber = yield* Effect.forkChild(api.request("POST", "/v1/agents/bc-example/archive"));
+    for (let i = 0; i < 3; i++) yield* TestClock.adjust("5 seconds");
+    return yield* Fiber.join(fiber);
+  }).pipe(Effect.provide(TestClock.layer())));
+  expect(archVal).toEqual({ id: "bc-example" });
+  expect(archiveCount).toBe(3);
+});
+
 test("agent_busy writes are rejected without retry and expose the provider code", async () => {
   let count = 0;
   const api = makeCursorApi({ apiKey: "unit-test-key", fetch: async () => {

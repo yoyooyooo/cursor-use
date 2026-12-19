@@ -721,6 +721,7 @@ export function makeVmTransport(): typeof VmTransport.Service {
         });
         return yield* Effect.tryPromise({
           try: async () => {
+            const stdinFlags = stdin === undefined ? ["-n"] : [];
             const muxArgs = resolveSafeSshMuxArgs();
             const tearDownStaleMux = async () => {
               if (muxArgs.length === 0) return;
@@ -731,18 +732,18 @@ export function makeVmTransport(): typeof VmTransport.Service {
             if (disableMux) {
               await tearDownStaleMux();
               return await runSubprocess(
-                ["ssh", ...sshBaseArgs(connectTimeoutSeconds, { disableMux: true }), `${user}@${host}`, remoteCommand],
+                ["ssh", ...stdinFlags, ...sshBaseArgs(connectTimeoutSeconds, { disableMux: true }), `${user}@${host}`, remoteCommand],
                 { timeoutMs: timeoutSeconds * 1000, streamRaw, stdin },
               );
             }
             const first = await runSubprocess(
-              ["ssh", ...sshBaseArgs(connectTimeoutSeconds), `${user}@${host}`, remoteCommand],
+              ["ssh", ...stdinFlags, ...sshBaseArgs(connectTimeoutSeconds), `${user}@${host}`, remoteCommand],
               { timeoutMs: timeoutSeconds * 1000, streamRaw, stdin },
             );
             if (muxArgs.length > 0 && first.exitCode === 255 && /ControlSocket|mux_client|ControlPath/i.test(first.stderr)) {
               await tearDownStaleMux();
               return await runSubprocess(
-                ["ssh", ...sshBaseArgs(connectTimeoutSeconds, { disableMux: true }), `${user}@${host}`, remoteCommand],
+                ["ssh", ...stdinFlags, ...sshBaseArgs(connectTimeoutSeconds, { disableMux: true }), `${user}@${host}`, remoteCommand],
                 { timeoutMs: timeoutSeconds * 1000, streamRaw, stdin },
               );
             }
@@ -783,6 +784,7 @@ export function makeVmTransport(): typeof VmTransport.Service {
           [
             "rsync",
             "-az",
+            "--partial",
             ...(deleteExtraneous ? ["--delete"] : []),
             "-e",
             (() => { const a = ["ssh", ...sshBaseArgs(connectTimeoutSeconds)]; if (!a.every((x) => /^[A-Za-z0-9._/%:=-]+$/.test(x))) throw new Error("Unsafe SSH transport option token for rsync -e."); return a.join(" "); })(),
@@ -1904,7 +1906,8 @@ function waitForVmReady(options: {
         orElse: () => Effect.fail(new Fault({
           code: "WAIT_TIMEOUT",
           message: "Timed out waiting for the Cloud VM lease handshake (CURSOR_USE_VM_READY). The remote run was not cancelled.",
-          details: { agentId: options.agentId, runId: options.runId },
+          nextStep: "check-vm-list-or-retry-vm-up",
+          details: { agentId: options.agentId, runId: options.runId, ...(options.requestId ? { requestId: options.requestId } : {}) },
         })),
       }),
       Effect.ensuring(Fiber.interrupt(sseFiber)),
@@ -1941,10 +1944,14 @@ export type VmUpLaunchOptions = {
   readonly verifyAgent?: boolean | undefined;
 };
 
-function chooseVmDefaultModel(cliModel: string | undefined, config: UserConfig): string | undefined {
+export function chooseVmDefaultModel(cliModel: string | undefined, config: UserConfig): string | undefined {
   if (cliModel !== undefined) return cliModel;
-  if (config.modelRoles && Object.prototype.hasOwnProperty.call(config.modelRoles, "flash")) {
-    return "@flash";
+  if (config.modelRoles) {
+    for (const role of ["cheap", "tiny", "flash"] as const) {
+      if (Object.prototype.hasOwnProperty.call(config.modelRoles, role)) {
+        return `@${role}`;
+      }
+    }
   }
   return undefined;
 }
@@ -2086,9 +2093,9 @@ export function vmUp(options: VmUpLaunchOptions) {
         tailscaleTag: options.tailscaleTag,
       }),
     );
-    const timeoutSeconds = options.timeoutSeconds ?? 180;
+    const timeoutSeconds = options.timeoutSeconds ?? 300;
     yield* operations.validate(() => {
-      assertInput(Number.isInteger(timeoutSeconds) && timeoutSeconds >= 10 && timeoutSeconds <= 600, "--timeout must be between 10 and 600 seconds.");
+      assertInput(Number.isInteger(timeoutSeconds) && timeoutSeconds >= 10 && timeoutSeconds <= 900, "--timeout must be between 10 and 900 seconds.");
     });
 
     const hasLaunchTarget = [
@@ -2616,7 +2623,29 @@ export type VmExecOptions = {
   readonly release?: boolean | undefined;
   readonly stdin?: boolean | Uint8Array | string | undefined;
   readonly stdinFile?: string | undefined;
+  readonly detach?: boolean | undefined;
+  readonly logFile?: string | undefined;
 };
+
+function buildDetachedLaunchCommand(shellExpr: string, logTarget: string): string {
+  const pyBootstrap = [
+    "import os, subprocess, sys",
+    "log, cmd = sys.argv[1], sys.argv[2]",
+    "if log != '/dev/null':",
+    "    parent = os.path.dirname(log)",
+    "    if parent: os.makedirs(parent, exist_ok=True)",
+    "    out = open(log, 'ab')",
+    "else:",
+    "    out = subprocess.DEVNULL",
+    "p = subprocess.Popen(['bash', '-lc', cmd], stdin=subprocess.DEVNULL, stdout=out, stderr=out, close_fds=True, start_new_session=True)",
+    "print(p.pid)",
+  ].join("\n");
+  const dirSetup = logTarget !== "/dev/null" && logTarget.includes("/")
+    ? `mkdir -p -- ${shellQuote(logTarget.slice(0, logTarget.lastIndexOf("/")) || "/")} && `
+    : "";
+  const shFallback = `${dirSetup}(nohup bash -lc ${shellQuote(shellExpr)} </dev/null >>${shellQuote(logTarget)} 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- & echo $!)`;
+  return `if command -v python3 >/dev/null 2>&1; then python3 -c ${shellQuote(pyBootstrap)} ${shellQuote(logTarget)} ${shellQuote(shellExpr)}; else ${shFallback}; fi`;
+}
 
 export function vmExec(options: VmExecOptions) {
   return Effect.gen(function* () {
@@ -2625,7 +2654,7 @@ export function vmExec(options: VmExecOptions) {
       resolveVmDefaults(config, { sshUser: options.sshUser, tailscaleTag: options.tailscaleTag }),
     );
     const timeoutSeconds = options.timeoutSeconds ?? 600;
-    const shellExpr = yield* operations.validate(() => {
+    const { shellExpr, detach, logTarget } = yield* operations.validate(() => {
       const hasCmd = options.command !== undefined && options.command.trim().length > 0;
       const hasArgv = options.argv !== undefined && options.argv.length > 0;
       assertInput(hasCmd !== hasArgv, "Provide either `-- <cmd...>` positional arguments or `--command <shell-cmd>`, not both.");
@@ -2633,8 +2662,21 @@ export function vmExec(options: VmExecOptions) {
       if (options.cwd !== undefined) {
         assertInput(options.cwd.length > 0 && !/[\0\r\n]/.test(options.cwd), "Invalid --cwd path.");
       }
+      const isDetach = Boolean(options.detach);
+      if (options.logFile !== undefined) {
+        assertInput(isDetach, "--log-file requires --detach.");
+      }
+      if (isDetach) {
+        assertInput(!options.stdin && options.stdinFile === undefined, "Do not combine --detach with --stdin or --stdin-file.");
+        assertInput(!options.release, "Do not combine --detach with --release (releasing the lease allows the VM to freeze while background work runs).");
+      }
+      const validatedLog = isDetach ? (options.logFile !== undefined ? validateRemoteSyncPath(options.logFile) : "/dev/null") : undefined;
       const baseExpr = hasCmd ? options.command! : options.argv!.map(shellQuote).join(" ");
-      return options.cwd ? `cd -- ${shellQuote(options.cwd)} && ${baseExpr}` : baseExpr;
+      return {
+        shellExpr: options.cwd ? `cd -- ${shellQuote(options.cwd)} && ${baseExpr}` : baseExpr,
+        detach: isDetach,
+        logTarget: validatedLog,
+      };
     });
     const stdinBytes = yield* resolveVmExecStdin({ stdin: options.stdin, stdinFile: options.stdinFile });
 
@@ -2657,6 +2699,9 @@ export function vmExec(options: VmExecOptions) {
     const host = target.host;
     const transport = yield* VmTransport;
     const startMs = yield* Clock.currentTimeMillis;
+    const remoteCommand = detach
+      ? buildDetachedLaunchCommand(shellExpr, logTarget!)
+      : `bash -lc ${shellQuote(shellExpr)}`;
     const execResult = yield* withSlidingLeaseRenewal(
       host,
       sshUser,
@@ -2664,10 +2709,10 @@ export function vmExec(options: VmExecOptions) {
       transport.sshExec({
         host,
         user: sshUser,
-        remoteCommand: `bash -lc ${shellQuote(shellExpr)}`,
+        remoteCommand,
         connectTimeoutSeconds,
-        timeoutSeconds,
-        streamRaw: options.raw,
+        timeoutSeconds: detach ? Math.min(timeoutSeconds, 30) : timeoutSeconds,
+        streamRaw: detach ? false : options.raw,
         stdin: stdinBytes,
       }),
     );
@@ -2693,6 +2738,9 @@ export function vmExec(options: VmExecOptions) {
       }
     }
 
+    const parsedPid = detach && execResult.exitCode === 0
+      ? Number.parseInt(execResult.stdout.trim().split(/\s+/).at(-1) ?? "", 10)
+      : undefined;
     const payload = {
       ...(target.agentId ? { agentId: target.agentId } : {}),
       ...(target.runId ? { runId: target.runId } : {}),
@@ -2704,6 +2752,11 @@ export function vmExec(options: VmExecOptions) {
       stderr: execResult.stderr,
       durationMs,
       ...(stdinBytes !== undefined ? { stdinBytes: stdinBytes.byteLength } : {}),
+      ...(detach ? {
+        detached: true as const,
+        ...(parsedPid !== undefined && Number.isInteger(parsedPid) && parsedPid > 0 ? { remotePid: parsedPid } : {}),
+        logFile: logTarget!,
+      } : {}),
       woken,
       ...(!woken ? { tokensBurned: 0 } : {}),
       released,
@@ -2731,7 +2784,36 @@ export type VmSyncOptions = {
   readonly tailscaleTag?: string | undefined;
   readonly deleteExtraneous?: boolean | undefined;
   readonly artifactOptions?: DownloadOptions | undefined;
+  readonly maxRetries?: number | undefined;
 };
+
+const TRANSIENT_RSYNC_EXIT_CODES = new Set([12, 23, 24, 30, 35, 255]);
+
+export function normalizePushSyncOperands(
+  localPath: string,
+  remotePath: string,
+  driver: "rsync" | "scp",
+  localIsDirectory: boolean,
+): { readonly localOperand: string; readonly remoteOperand: string; readonly remoteParentDir?: string | undefined } {
+  if (driver === "rsync" && localIsDirectory && !localPath.endsWith("/") && !remotePath.endsWith("/")) {
+    // Normalize `vm push ./dir /remote/dir` -> `./dir/` + `/remote/dir/` so retries or pre-existing
+    // `/remote/dir` never nest `/remote/dir/dir/...` while `vm push ./dir /remote/parent/` keeps `/remote/parent/dir`.
+    return {
+      localOperand: `${localPath}/`,
+      remoteOperand: `${remotePath}/`,
+      remoteParentDir: remotePath,
+    };
+  }
+  const slashIdx = remotePath.lastIndexOf("/");
+  const parent = remotePath.endsWith("/")
+    ? remotePath.replace(/\/+$/, "") || undefined
+    : (slashIdx > 0 ? remotePath.slice(0, slashIdx) : undefined);
+  return {
+    localOperand: localPath,
+    remoteOperand: remotePath,
+    ...(parent && parent !== "." && parent !== "~" ? { remoteParentDir: parent } : {}),
+  };
+}
 
 export function vmSync(options: VmSyncOptions) {
   return Effect.gen(function* () {
@@ -2745,6 +2827,10 @@ export function vmSync(options: VmSyncOptions) {
     const remotePath = yield* operations.validate(() =>
       validateRemoteSyncPath(options.direction === "push" ? options.destination : options.source),
     );
+    const maxAttempts = (options.maxRetries ?? 2) + 1;
+    yield* operations.validate(() => {
+      assertInput(Number.isInteger(maxAttempts) && maxAttempts >= 1 && maxAttempts <= 6, "--retries must be between 0 and 5.");
+    });
 
     const startMs = yield* Clock.currentTimeMillis;
     const initialTarget = yield* resolveTargetVm({
@@ -2803,39 +2889,77 @@ export function vmSync(options: VmSyncOptions) {
     }
 
     const host = target.host;
-    const remoteSpec = `${sshUser}@${host}:${remotePath}`;
-    const transferSrc = options.direction === "push" ? localPath : remoteSpec;
-    const transferDst = options.direction === "push" ? remoteSpec : localPath;
     const driver = target.syncDriver === "rsync" ? "rsync" : "scp";
+    const localIsDir = options.direction === "push"
+      && Boolean(statSync(localPath, { throwIfNoEntry: false })?.isDirectory());
+    const pushNorm = options.direction === "push"
+      ? normalizePushSyncOperands(localPath, remotePath, driver, localIsDir)
+      : undefined;
+    const effectiveLocal = pushNorm ? pushNorm.localOperand : localPath;
+    const effectiveRemote = pushNorm ? pushNorm.remoteOperand : remotePath;
+    const remoteSpec = `${sshUser}@${host}:${effectiveRemote}`;
+    const transferSrc = options.direction === "push" ? effectiveLocal : remoteSpec;
+    const transferDst = options.direction === "push" ? remoteSpec : effectiveLocal;
 
-    const res = yield* withSlidingLeaseRenewal(
-      host,
-      sshUser,
-      connectTimeoutSeconds,
-      driver === "rsync"
-        ? transport.rsyncTransfer({
-            source: transferSrc,
-            destination: transferDst,
-            connectTimeoutSeconds,
-            deleteExtraneous: options.deleteExtraneous,
-          })
-        : transport.scpTransfer({
-            source: transferSrc,
-            destination: transferDst,
-            connectTimeoutSeconds,
-          }),
-    );
-    if (res.exitCode !== 0) {
+    if (pushNorm?.remoteParentDir && localIsDir) {
+      yield* Effect.ignore(transport.sshExec({
+        host,
+        user: sshUser,
+        remoteCommand: `mkdir -p -- ${shellQuote(pushNorm.remoteParentDir)}`,
+        connectTimeoutSeconds,
+        timeoutSeconds: Math.max(connectTimeoutSeconds + 8, 15),
+      }));
+    }
+
+    let attempts = 0;
+    let lastRes: ExecResult | undefined;
+    let lastFault: Fault | undefined;
+    while (attempts < maxAttempts) {
+      attempts++;
+      const step = yield* Effect.result(withSlidingLeaseRenewal(
+        host,
+        sshUser,
+        connectTimeoutSeconds,
+        driver === "rsync"
+          ? transport.rsyncTransfer({
+              source: transferSrc,
+              destination: transferDst,
+              connectTimeoutSeconds,
+              deleteExtraneous: options.deleteExtraneous,
+            })
+          : transport.scpTransfer({
+              source: transferSrc,
+              destination: transferDst,
+              connectTimeoutSeconds,
+            }),
+      ));
+      if (step._tag === "Success") {
+        lastRes = step.success;
+        lastFault = undefined;
+        if (lastRes.exitCode === 0) break;
+        const retryableExit = driver === "rsync" ? TRANSIENT_RSYNC_EXIT_CODES.has(lastRes.exitCode) : lastRes.exitCode === 1;
+        if (!retryableExit || attempts >= maxAttempts) break;
+      } else {
+        lastFault = step.failure;
+        const retryableFault = lastFault.code === "VM_SYNC_ERROR" || lastFault.code === "WAIT_TIMEOUT";
+        if (!retryableFault || attempts >= maxAttempts) break;
+      }
+      yield* Effect.sleep(500 * 2 ** (attempts - 1));
+    }
+
+    if (lastFault) return yield* Effect.fail(lastFault);
+    if (!lastRes || lastRes.exitCode !== 0) {
       return yield* Effect.fail(new Fault({
         code: "VM_SYNC_FAILED",
-        message: `vm ${options.direction} via ${driver} failed with exit code ${res.exitCode}.`,
+        message: `vm ${options.direction} via ${driver} failed with exit code ${lastRes?.exitCode ?? -1} after ${attempts} attempt(s).`,
         details: {
           direction: options.direction,
           driver,
           host,
-          exitCode: res.exitCode,
-          stdout: res.stdout,
-          stderr: res.stderr,
+          attempts,
+          exitCode: lastRes?.exitCode ?? -1,
+          stdout: lastRes?.stdout ?? "",
+          stderr: lastRes?.stderr ?? "",
         },
       }));
     }
@@ -2849,6 +2973,7 @@ export function vmSync(options: VmSyncOptions) {
       source: options.source,
       destination: options.destination,
       durationMs: Math.max(0, (yield* Clock.currentTimeMillis) - startMs),
+      ...(attempts > 1 ? { attempts } : {}),
       woken,
       ...(!woken ? { tokensBurned: 0 } : {}),
     };

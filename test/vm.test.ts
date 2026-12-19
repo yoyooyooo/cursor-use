@@ -10,10 +10,12 @@ import { deleteAgent, launchBody, listReceipts } from "../src/operations.ts";
 import { makeReceiptStore, ReceiptStore } from "../src/receipts.ts";
 import {
   buildVmLeasePrompt,
+  chooseVmDefaultModel,
   computeRolloverJitterOffsetSeconds,
   computeVmFreezePrediction,
   listVms,
   normalizeLocalSyncOperand,
+  normalizePushSyncOperands,
   parseVmLabels,
   resolveSafeSshMuxArgs,
   resolveVmExecStdin,
@@ -2317,4 +2319,146 @@ test("v0.6.4: stale SSH mux no-mux retry, forceRelock live-lease protection on d
   ]);
 
   rmSync(home, { recursive: true, force: true });
+});
+
+test("v0.6.6: chooseVmDefaultModel prefers @cheap -> @tiny -> @flash, vmSync retries & normalizes dirs, and vmExec --detach returns remotePid", async () => {
+  expect(chooseVmDefaultModel(undefined, {
+    version: 2,
+    modelRoles: { cheap: ["composer-2.5:slow"], tiny: ["claude-haiku-5-5:low"], flash: ["deepseek-v41-flash-1017:max"] },
+  })).toBe("@cheap");
+  expect(chooseVmDefaultModel(undefined, {
+    version: 2,
+    modelRoles: { tiny: ["claude-haiku-5-5:low"], flash: ["deepseek-v41-flash-1017:max"] },
+  })).toBe("@tiny");
+  expect(chooseVmDefaultModel(undefined, {
+    version: 2,
+    modelRoles: { flash: ["deepseek-v41-flash-1017:max"] },
+  })).toBe("@flash");
+  expect(chooseVmDefaultModel("@worker", {
+    version: 2,
+    modelRoles: { cheap: ["composer-2.5:slow"] },
+  })).toBe("@worker");
+
+  // Directory push normalization prevents nesting /remote/stage/stage across retries
+  expect(normalizePushSyncOperands("/tmp/stage", "/home/ubuntu/recovery/stage", "rsync", true)).toEqual({
+    localOperand: "/tmp/stage/",
+    remoteOperand: "/home/ubuntu/recovery/stage/",
+    remoteParentDir: "/home/ubuntu/recovery/stage",
+  });
+  expect(normalizePushSyncOperands("/tmp/raw/shard-01", "/home/ubuntu/recovery/raw/", "rsync", true)).toEqual({
+    localOperand: "/tmp/raw/shard-01",
+    remoteOperand: "/home/ubuntu/recovery/raw/",
+    remoteParentDir: "/home/ubuntu/recovery/raw",
+  });
+
+  const home = mkdtempSync(join(tmpdir(), "cu-v066-"));
+  try {
+    mkdirSync(join(home, ".cursor-use"));
+    const localStageDir = join(home, "stage");
+    mkdirSync(localStageDir);
+    writeFileSync(join(localStageDir, "a.wav"), "RIFF");
+    writeFileSync(join(home, ".cursor-use", "config.json"), JSON.stringify({
+      version: 2,
+      modelRoles: { flash: ["deepseek-v41-flash-1017:max"] },
+      vm: { tailscaleTag: "tag:cursor-cloud", defaultTtlSeconds: 1800, sshUser: "ubuntu" },
+    }));
+    const h = makeMockVmHarness({
+      home,
+      peers: [{ ip: "100.88.1.9", hostName: "vm-v066", online: true, tags: ["tag:cursor-cloud"] }],
+    });
+    const up = await h.run(vmUp({ env: "common", name: "v066-box", timeoutSeconds: 850, requestId: "req-v066-up" }));
+    if ("dryRun" in up) throw new Error("Expected live up");
+
+    // Detach validation & execution
+    await expect(h.run(vmExec({ name: "v066-box", command: "sleep 10", logFile: "/tmp/bg.log" }))).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    await expect(h.run(vmExec({ name: "v066-box", command: "sleep 10", detach: true, release: true }))).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    await expect(h.run(vmExec({ name: "v066-box", command: "sleep 10", detach: true, stdin: "x" }))).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+    const detached = await h.run(vmExec({
+      name: "v066-box",
+      command: "python3 -u worker.py",
+      cwd: "/home/ubuntu/work",
+      detach: true,
+      logFile: "/home/ubuntu/work/worker.log",
+    }));
+    expect(detached).toMatchObject({
+      host: "100.88.1.9",
+      detached: true,
+      logFile: "/home/ubuntu/work/worker.log",
+    });
+
+    // Transient rsync exit 255 retries automatically and normalizes directory trailing slashes
+    let rsyncTries = 0;
+    const origRsync = h.rsyncCalls;
+    const customLayer = Layer.mergeAll(
+      Layer.succeed(VmTransport, {
+        tailscalePeers: () => Effect.succeed(h.peers),
+        hasLocalBinary: () => Effect.succeed(true),
+        sshExec: (req) => Effect.sync(() => {
+          h.sshCalls.push({ host: req.host, user: req.user, remoteCommand: req.remoteCommand });
+          if (req.remoteCommand.includes("---JSON---")) {
+            return {
+              exitCode: 0,
+              stdout: `NOW=1800000000\nHOST=cursor\nRSYNC=1\nEXP=1800001800\n---JSON---\n${h.ensureHostFiles("100.88.1.9").get(VM_LEASE_JSON_PATH) ?? "{}"}\n---CURSOR_USE_PERSIST_JSON---\n${h.ensureHostFiles("100.88.1.9").get(MOCK_PERSIST_PATH) ?? "{}"}\n`,
+              stderr: "",
+            };
+          }
+          if (req.remoteCommand.includes(VM_LEASE_EXPIRES_PATH)) {
+            return { exitCode: 0, stdout: "ok\n", stderr: "" };
+          }
+          return { exitCode: 0, stdout: "4242\n", stderr: "" };
+        }),
+        sshInteractive: () => Effect.succeed(0),
+        rsyncTransfer: (req) => Effect.sync(() => {
+          origRsync.push(req);
+          rsyncTries++;
+          if (rsyncTries < 3) {
+            return { exitCode: 255, stdout: "", stderr: "rsync: connection unexpectedly closed (EOF)" };
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }),
+        scpTransfer: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+        isInteractiveTty: () => false,
+      }),
+      Layer.succeed(ReceiptStore, h.store),
+      Layer.succeed(CursorApi, {
+        request: (_m, path) => path === "/v1/me"
+          ? Effect.succeed({ userId: "42", apiKeyName: "unit" })
+          : Effect.die(`Unexpected HTTP ${path}`),
+        events: () => Stream.empty,
+      }),
+      Layer.succeed(ArtifactDownloader, {
+        download: (_url, output) => Effect.succeed({ output, bytes: 0, sha256: "0".repeat(64) }),
+      }),
+    );
+    const prevHome = process.env.HOME;
+    const prevKey = process.env.CURSOR_API_KEY;
+    process.env.HOME = home;
+    delete process.env.CURSOR_API_KEY;
+    try {
+      const synced = await Effect.runPromise(
+        vmSync({
+          name: "v066-box",
+          direction: "push",
+          source: localStageDir,
+          destination: "/home/ubuntu/recovery/stage",
+        }).pipe(Effect.provide(customLayer)),
+      );
+      expect(synced).toMatchObject({
+        direction: "push",
+        driver: "rsync",
+        attempts: 3,
+      });
+      expect(origRsync.at(-1)).toMatchObject({
+        source: `${localStageDir}/`,
+        destination: "ubuntu@100.88.1.9:/home/ubuntu/recovery/stage/",
+      });
+      expect(h.sshCalls.some((c) => c.remoteCommand.includes("mkdir -p -- '/home/ubuntu/recovery/stage'"))).toBe(true);
+    } finally {
+      process.env.HOME = prevHome;
+      if (prevKey !== undefined) process.env.CURSOR_API_KEY = prevKey;
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

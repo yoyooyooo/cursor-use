@@ -68,6 +68,19 @@ test("oversized streaming downloads retain the partial file without retrying or 
   expect(calls).toBe(1);
 });
 
+test("streaming maxBytes accepts 1 GiB..2 GiB ceilings and rejects > 2 GiB", async () => {
+  const client = makeArtifactDownloader(async () => new Response("ok-1gib-cap"));
+  const outOk = target();
+  const okRes = await Effect.runPromise(client.download(signed, outOk, { maxBytes: 1024 * 1024 * 1024 }));
+  expect(okRes.bytes).toBe(11);
+
+  const badRes = await Effect.runPromise(Effect.result(client.download(signed, target(), { maxBytes: 2 * 1024 * 1024 * 1024 + 1 })));
+  expect(badRes._tag).toBe("Failure");
+  if (badRes._tag === "Failure") {
+    expect(badRes.failure.code).toBe("INVALID_INPUT");
+  }
+});
+
 test("expired URLs leave no output and are not copied into errors", async () => {
   const client = makeArtifactDownloader(async () => new Response("expired", { status: 403 }));
   const output = target();

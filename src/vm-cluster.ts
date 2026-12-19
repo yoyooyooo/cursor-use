@@ -45,7 +45,14 @@ export function formatShardName(prefix: string, index1Based: number, totalCount:
   return `${validPrefix}-${String(index1Based).padStart(width, "0")}`;
 }
 
+function isTransientBurstRateLimit(fault: Fault): boolean {
+  const pcode = (fault.providerCode ?? "").toLowerCase();
+  return (fault.code === "RATE_LIMITED" || fault.status === 429)
+    && (pcode === "rate_limit_exceeded" || pcode === "too_many_requests");
+}
+
 function isQuotaOrCapacityFault(fault: Fault): boolean {
+  if (isTransientBurstRateLimit(fault)) return false;
   if (fault.code === "RATE_LIMITED") return true;
   if (fault.status === 429 || fault.status === 402) return true;
   const pcode = (fault.providerCode ?? "").toLowerCase();

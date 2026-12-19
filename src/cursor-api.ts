@@ -4,6 +4,9 @@ import { httpFailure, networkFailure, openCursorResponse, readResponseText, type
 import { cursorEvents, type WireEvent } from "./cursor-events.ts";
 export type { Method } from "./http-boundary.ts";
 
+const IDEMPOTENT_LIFECYCLE_POST_RE = /^\/v1\/agents\/[^/]+\/(?:archive|unarchive|runs\/[^/]+\/cancel)$/;
+const MAX_RATE_LIMIT_RETRY_AFTER_SECONDS = 15;
+
 export class CursorApi extends Context.Service<CursorApi, {
   readonly request: (method: Method, path: string, body?: unknown) => Effect.Effect<unknown, Fault>;
   readonly events: (path: string, lastEventId?: string) => Stream.Stream<WireEvent, Fault>;
@@ -30,9 +33,18 @@ export function makeCursorApi(options: ClientOptions): typeof CursorApi.Service 
       if (result._tag === "Success") return result.success;
       const error = result.failure;
       const retryAfter = (error.details as { retryAfterSeconds?: number } | undefined)?.retryAfterSeconds;
-      const rateRetry = error.status === 429 && retryAfter !== undefined && retryAfter <= 5;
-      if (method !== "GET" || attempt >= 2 || (!(error.status && error.status >= 500) && !rateRetry)) return yield* Effect.fail(error);
-      yield* Effect.sleep(rateRetry ? Math.max(250, retryAfter! * 1000) : 250 * 2 ** attempt);
+      const canRateRetryMethod = method === "GET" || (method === "POST" && IDEMPOTENT_LIFECYCLE_POST_RE.test(path));
+      const rateRetry = canRateRetryMethod
+        && error.status === 429
+        && error.uncertain === false
+        && (retryAfter === undefined || retryAfter <= MAX_RATE_LIMIT_RETRY_AFTER_SECONDS)
+        && attempt < 4;
+      const transientGet5xx = method === "GET" && Boolean(error.status && error.status >= 500) && attempt < 2;
+      if (!rateRetry && !transientGet5xx) return yield* Effect.fail(error);
+      const delayMs = rateRetry
+        ? (retryAfter !== undefined ? Math.max(250, retryAfter * 1000) : Math.min(8_000, 500 * 2 ** attempt))
+        : 250 * 2 ** attempt;
+      yield* Effect.sleep(delayMs);
     }
   }), events: (path, lastEventId) => cursorEvents(options, path, lastEventId) };
 }
