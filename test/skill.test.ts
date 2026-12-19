@@ -55,6 +55,9 @@ test("the skill matches shipped CLI contract, zero-key data plane, multi-VM mesh
   expect(text).toContain("Data-plane routing & swarm topologies");
   expect(text).toContain("East-West vs. North-South Data Plane");
   expect(text).toContain("Autonomous Cloud Master + Pure-Compute Peer Swarm");
+  expect(text).toContain("sshUsers");
+  expect(text).toContain("--detach");
+  expect(text).toContain("2 GiB");
 
   // Full tracked-repository public desensitization gate across src/, test/, skills/, docs/, and root manifests
   const repoRoot = new URL("../", import.meta.url).pathname;

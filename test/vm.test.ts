@@ -13,6 +13,7 @@ import {
   chooseVmDefaultModel,
   computeRolloverJitterOffsetSeconds,
   computeVmFreezePrediction,
+  DEFAULT_VM_UP_TIMEOUT_SECONDS,
   listVms,
   normalizeLocalSyncOperand,
   normalizePushSyncOperands,
@@ -55,6 +56,8 @@ function makeMockVmHarness(options: {
   readonly interactiveTty?: boolean;
   readonly initialAgentStatus?: string;
   readonly legacyProbeFormat?: boolean;
+  readonly vmRemoteUser?: string;
+  readonly emptySseEvents?: boolean;
 } = {}) {
   const home = options.home ?? mkdtempSync(join(tmpdir(), "cursor-use-vm-home-"));
   const stateDir = mkdtempSync(join(tmpdir(), "cursor-use-vm-state-"));
@@ -75,7 +78,8 @@ function makeMockVmHarness(options: {
     disableMux?: boolean | undefined;
     stdin?: Uint8Array | undefined;
   }> = [];
-  const rsyncCalls: Array<{ source: string; destination: string; deleteExtraneous?: boolean | undefined }> = [];
+  const rsyncCalls: Array<{ source: string; destination: string; connectTimeoutSeconds?: number | undefined; deleteExtraneous?: boolean | undefined; disableMux?: boolean | undefined }> = [];
+  const rsyncExitQueue: Array<{ exitCode: number; stderr?: string }> = [];
   const scpCalls: Array<{ source: string; destination: string }> = [];
   let tailscalePeerCalls = 0;
   let staleMuxMode: "off" | "exit255" | "timeout" = "off";
@@ -93,6 +97,7 @@ function makeMockVmHarness(options: {
   let nowEpoch = 1_800_000_000;
   let anchorWallMs = Date.now();
 
+  const expectedRemoteUser = options.vmRemoteUser ?? "ubuntu";
   const extractNonceAndSeedVm = (promptText: string, targetHostOverride?: string) => {
     const m = promptText.match(/'"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"'/i);
     if (m?.[1]) latestNonce = m[1];
@@ -113,7 +118,7 @@ function makeMockVmHarness(options: {
         agentId: latestAgentId,
         host: actualHost,
         hostname: "cursor-cloud-vm01",
-        user: "ubuntu",
+        user: expectedRemoteUser,
         startedAtEpoch: nowEpoch,
         expiresAtEpoch: nowEpoch + ttl,
         ttlSeconds: ttl,
@@ -252,6 +257,9 @@ function makeMockVmHarness(options: {
       throw new Error(`Unexpected API call: ${method} ${path}`);
     }),
     events: () => {
+      if (options.emptySseEvents) {
+        return Stream.empty;
+      }
       const hostIp = options.sseReadyHostOverride !== undefined
         ? options.sseReadyHostOverride
         : (latestSeededHost ?? (options.sshReachable === false ? "" : "100.88.1.9"));
@@ -261,7 +269,7 @@ function makeMockVmHarness(options: {
         agentId: latestAgentId,
         host: hostIp,
         hostname: "cursor-cloud-vm01",
-        user: "ubuntu",
+        user: expectedRemoteUser,
         startedAtEpoch: nowEpoch,
         expiresAtEpoch: nowEpoch + 1800,
         ttlSeconds: 1800,
@@ -292,6 +300,9 @@ function makeMockVmHarness(options: {
       }
       if (options.sshReachable === false || options.unreachableHosts?.includes(host)) {
         return { exitCode: 255, stdout: "", stderr: "Connection timed out" };
+      }
+      if (options.vmRemoteUser && user !== options.vmRemoteUser) {
+        return { exitCode: 255, stdout: "", stderr: `${user}@${host}: Permission denied (publickey).` };
       }
       const files = ensureHostFiles(host);
       // Probe script (v0.5.0 dual-file format or legacy v0.4.0 fallback)
@@ -388,11 +399,18 @@ function makeMockVmHarness(options: {
         const stdinText = stdin ? new TextDecoder().decode(stdin) : "";
         return { exitCode: 0, stdout: `stdin[${stdin?.byteLength ?? 0}]:${stdinText}`, stderr: "" };
       }
+      if (remoteCommand.includes("start_new_session=True") || remoteCommand.includes("CURSOR_USE_DETACHED_PID=")) {
+        return { exitCode: 0, stdout: "4242\n", stderr: "" };
+      }
       return { exitCode: 0, stdout: `ran:${remoteCommand}\n`, stderr: "" };
     }),
     sshInteractive: () => Effect.succeed(0),
     rsyncTransfer: (req) => Effect.sync(() => {
       rsyncCalls.push(req);
+      const queued = rsyncExitQueue.shift();
+      if (queued) {
+        return { exitCode: queued.exitCode, stdout: "", stderr: queued.stderr ?? "" };
+      }
       return { exitCode: 0, stdout: "", stderr: "" };
     }),
     scpTransfer: (req) => Effect.sync(() => {
@@ -469,6 +487,7 @@ function makeMockVmHarness(options: {
     setAgentStatus: (s: string) => { agentStatus = s; },
     setStaleMuxMode: (m: "off" | "exit255" | "timeout") => { staleMuxMode = m; },
     setTransientBlackoutProbes: (n: number) => { transientBlackoutProbesRemaining = n; },
+    enqueueRsyncResult: (res: { exitCode: number; stderr?: string }) => { rsyncExitQueue.push(res); },
     getLatestIds: () => ({ agentId: latestAgentId, runId: latestRunId }),
     run,
   };
@@ -2462,3 +2481,111 @@ test("v0.6.6: chooseVmDefaultModel prefers @cheap -> @tiny -> @flash, vmSync ret
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("v0.7.0: dual-platform ubuntu/lume SSH discovery & stickiness, vm exec --detach, rsync --partial retry, and 360s/900s vm up timeout diagnostics", async () => {
+  expect(DEFAULT_VM_UP_TIMEOUT_SECONDS).toBe(360);
+
+  const home = mkdtempSync(join(tmpdir(), "cursor-use-v070-home-"));
+  mkdirSync(join(home, ".cursor-use"), { recursive: true });
+  writeFileSync(
+    join(home, ".cursor-use", "config.json"),
+    JSON.stringify({ version: 2, vm: { tailscaleTag: "tag:cursor-cloud", sshUser: "ubuntu" } }),
+  );
+  const h = makeMockVmHarness({
+    home,
+    vmRemoteUser: "lume",
+    peers: [{ ip: "100.88.2.21", hostName: "macos-cloud-vm01", online: true, tags: ["tag:cursor-cloud"] }],
+    vmActualHost: "100.88.2.21",
+  });
+
+  await expect(h.run(vmUp({ env: "env-macos", timeoutSeconds: 901 }))).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+  const launched = await h.run(vmUp({ env: "env-macos", name: "mac-probe", ttlSeconds: 1800, requestId: "req-v070-mac-1" }));
+  expect(launched).toMatchObject({
+    mode: "launched",
+    transport: "ssh",
+    host: "100.88.2.21",
+    sshUser: "lume",
+    vmName: "mac-probe",
+  });
+  if ("dryRun" in launched || !("agentId" in launched)) throw new Error("Expected live launch");
+
+  const listed = await h.run(listVms({ name: "mac-probe" }));
+  expect(listed.items).toHaveLength(1);
+  expect(listed.items[0]).toMatchObject({
+    host: "100.88.2.21",
+    sshUser: "lume",
+    leased: true,
+    vmName: "mac-probe",
+  });
+
+  await expect(
+    h.run(vmExec({ name: "mac-probe", command: "sleep 30", detach: true, stdin: "nope" })),
+  ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+  const sshCountBeforeDetach = h.sshCalls.length;
+  const detached = await h.run(vmExec({ name: "mac-probe", command: "python3 -m http.server 8080", detach: true }));
+  expect(detached).toMatchObject({
+    host: "100.88.2.21",
+    sshUser: "lume",
+    exitCode: 0,
+    detached: true,
+    remotePid: 4242,
+  });
+  expect(h.sshCalls.slice(sshCountBeforeDetach).every((c) => c.user === "lume")).toBe(true);
+
+  h.enqueueRsyncResult({ exitCode: 255, stderr: "ssh_exchange_identification: Connection closed" });
+  h.enqueueRsyncResult({ exitCode: 0 });
+  const pushed = await h.run(vmSync({ direction: "push", name: "mac-probe", source: "./bundle", destination: "/tmp/bundle" }));
+  expect(pushed).toMatchObject({
+    direction: "push",
+    driver: "rsync",
+    host: "100.88.2.21",
+    sshUser: "lume",
+    attempts: 2,
+  });
+  expect(h.rsyncCalls.slice(-2)).toEqual([
+    { source: "./bundle", destination: "lume@100.88.2.21:/tmp/bundle", connectTimeoutSeconds: 8, deleteExtraneous: undefined },
+    { source: "./bundle", destination: "lume@100.88.2.21:/tmp/bundle", connectTimeoutSeconds: 8, deleteExtraneous: undefined, disableMux: true },
+  ]);
+
+  h.enqueueRsyncResult({ exitCode: 11, stderr: 'rsync: mkdir "/tmp/missing/parent/out" failed: No such file or directory (2)' });
+  await expect(
+    h.run(vmSync({ direction: "push", name: "mac-probe", source: "./bundle", destination: "/tmp/missing/parent/out" })),
+  ).rejects.toMatchObject({
+    code: "VM_SYNC_FAILED",
+    details: {
+      sshUser: "lume",
+      attempts: 1,
+      partialRetained: true,
+    },
+  });
+
+  const pinned = await h.run(vmPin({ name: "mac-probe", ttlSeconds: 3600 }));
+  const savedPin = await Effect.runPromise(h.store.getPin(pinned.pin.agentId));
+  expect(savedPin?.sshUser).toBe("lume");
+
+  const sshMeta = await h.run(vmSsh({ name: "mac-probe", printOnly: true }));
+  expect(sshMeta.target).toBe("lume@100.88.2.21");
+
+  const down = await h.run(vmDown({ name: "mac-probe", archive: true }));
+  expect(down).toMatchObject({ released: true, releaseMethod: "ssh-lease-file", archived: true });
+
+  const slowHarness = makeMockVmHarness({
+    home,
+    sshReachable: false,
+    emptySseEvents: true,
+  });
+  await expect(
+    slowHarness.run(vmUp({ scratch: true, timeoutSeconds: 10, requestId: "req-v070-slow-1" })),
+  ).rejects.toMatchObject({
+    code: "WAIT_TIMEOUT",
+    nextStep: "recheck-vm-list-or-rerun-vm-up",
+    details: {
+      timeoutSeconds: 10,
+      mayStillBecomeReady: true,
+    },
+  });
+
+  rmSync(home, { recursive: true, force: true });
+}, 25_000);

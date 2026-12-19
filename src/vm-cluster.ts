@@ -264,7 +264,7 @@ export function vmClusterUp(options: VmClusterUpOptions) {
     const store = yield* ReceiptStore;
     const existingSnapshot = yield* listVms({
       tailscaleTag,
-      sshUser,
+      ...(options.sshUser !== undefined ? { sshUser: options.sshUser } : {}),
       connectTimeoutSeconds,
       concurrency: Math.max(6, Math.min(20, concurrency * 2)),
     });
@@ -317,7 +317,7 @@ export function vmClusterUp(options: VmClusterUpOptions) {
               name: spec.vmName,
               labels: spec.labelEntries,
               ttlSeconds,
-              sshUser,
+              ...(options.sshUser !== undefined ? { sshUser: options.sshUser } : {}),
               tailscaleTag,
               timeoutSeconds: options.timeoutSeconds,
               skipDuplicateNameCheck: true,
@@ -338,7 +338,7 @@ export function vmClusterUp(options: VmClusterUpOptions) {
               skipReviewerRequest: options.skipReviewerRequest,
               requestId: spec.requestId,
               ttlSeconds,
-              sshUser,
+              ...(options.sshUser !== undefined ? { sshUser: options.sshUser } : {}),
               tailscaleTag,
               timeoutSeconds: options.timeoutSeconds,
               skipDuplicateNameCheck: true,
@@ -381,6 +381,7 @@ export function vmClusterUp(options: VmClusterUpOptions) {
         const valHostname = "hostname" in val && typeof val.hostname === "string" ? val.hostname : undefined;
         const valRunId = "runId" in val && typeof val.runId === "string" ? val.runId : undefined;
         const valReqId = "requestId" in val && typeof val.requestId === "string" ? val.requestId : spec.requestId;
+        const valSshUser = "sshUser" in val && typeof val.sshUser === "string" ? val.sshUser : sshUser;
         const valLabels = "labels" in val && val.labels && typeof val.labels === "object"
           ? (val.labels as Readonly<Record<string, string>>)
           : undefined;
@@ -391,7 +392,7 @@ export function vmClusterUp(options: VmClusterUpOptions) {
           rolloverAfterSeconds: options.rolloverAfterSeconds,
           rolloverJitterSeconds: options.rolloverJitterSeconds,
           tailscaleTag,
-          sshUser,
+          ...(options.sshUser !== undefined ? { sshUser: options.sshUser } : {}),
           connectTimeoutSeconds,
           preResolvedTarget: {
             agentId: val.agentId,
@@ -399,7 +400,7 @@ export function vmClusterUp(options: VmClusterUpOptions) {
             requestId: valReqId,
             environmentName: options.env,
             host: valHost,
-            sshUser,
+            sshUser: valSshUser,
             sshReachable: val.transport === "ssh" && valHost !== undefined,
             syncDriver: val.syncDriver,
             leased: true,
@@ -553,7 +554,7 @@ export function vmClusterExec(options: VmClusterExecOptions) {
     const startMs = yield* Clock.currentTimeMillis;
     const discovered = yield* listVms({
       tailscaleTag,
-      sshUser,
+      ...(options.sshUser !== undefined ? { sshUser: options.sshUser } : {}),
       connectTimeoutSeconds,
       concurrency: Math.max(8, Math.min(24, concurrency * 2)),
     });
@@ -579,6 +580,7 @@ export function vmClusterExec(options: VmClusterExecOptions) {
         return {
           vmName: vm.vmName ?? vm.hostName ?? vm.host,
           host: vm.host,
+          sshUser: options.sshUser ?? vm.sshUser ?? sshUser,
           agentId: vm.agentId,
           runId: vm.runId,
           requestId: vm.requestId,
@@ -588,7 +590,7 @@ export function vmClusterExec(options: VmClusterExecOptions) {
       if (vm.agentId && process.env.CURSOR_API_KEY) {
         const woken = yield* vmUp({
           agentId: vm.agentId,
-          sshUser,
+          ...(options.sshUser !== undefined ? { sshUser: options.sshUser } : {}),
           tailscaleTag,
           skipDuplicateNameCheck: true,
         });
@@ -596,6 +598,7 @@ export function vmClusterExec(options: VmClusterExecOptions) {
           return {
             vmName: vm.vmName ?? vm.hostName ?? woken.host,
             host: woken.host,
+            sshUser: options.sshUser ?? woken.sshUser ?? sshUser,
             agentId: vm.agentId,
             runId: woken.runId,
             requestId: woken.requestId,
@@ -619,6 +622,7 @@ export function vmClusterExec(options: VmClusterExecOptions) {
     const items = yield* Effect.forEach(readyShards, (shard, idx) => Effect.gen(function* () {
       const shardStartMs = yield* Clock.currentTimeMillis;
       const envExports = [
+        'PATH="${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}:/opt/homebrew/bin:/usr/local/bin:${HOME:-/tmp}/.local/bin:${HOME:-/tmp}/.bun/bin"; export PATH',
         `export CURSOR_VM_CLUSTER_SIZE=${shellQuote(String(shardCount))}`,
         `export CURSOR_VM_SHARD_INDEX=${shellQuote(String(idx))}`,
         `export CURSOR_VM_SHARD_NUMBER=${shellQuote(String(idx + 1))}`,
@@ -634,11 +638,11 @@ export function vmClusterExec(options: VmClusterExecOptions) {
       const execOutcome = yield* Effect.result(
         withSlidingLeaseRenewal(
           shard.host,
-          sshUser,
+          shard.sshUser,
           connectTimeoutSeconds,
           transport.sshExec({
             host: shard.host,
-            user: sshUser,
+            user: shard.sshUser,
             remoteCommand: `bash -lc ${shellQuote(fullShellExpr)}`,
             connectTimeoutSeconds,
             timeoutSeconds,
@@ -657,7 +661,7 @@ export function vmClusterExec(options: VmClusterExecOptions) {
           ...(shard.agentId ? { agentId: shard.agentId } : {}),
           ...(shard.runId ? { runId: shard.runId } : {}),
           ...(shard.requestId ? { requestId: shard.requestId } : {}),
-          sshUser,
+          sshUser: shard.sshUser,
           exitCode: -1,
           stdout: "",
           stderr: execOutcome.failure.message,
@@ -677,7 +681,7 @@ export function vmClusterExec(options: VmClusterExecOptions) {
         ...(shard.agentId ? { agentId: shard.agentId } : {}),
         ...(shard.runId ? { runId: shard.runId } : {}),
         ...(shard.requestId ? { requestId: shard.requestId } : {}),
-        sshUser,
+        sshUser: shard.sshUser,
         exitCode: execOutcome.success.exitCode,
         stdout: execOutcome.success.stdout,
         stderr: execOutcome.success.stderr,
@@ -763,7 +767,7 @@ export function vmClusterDown(options: VmClusterDownOptions) {
     const discovered = yield* listVms({
       all: true,
       tailscaleTag,
-      sshUser,
+      ...(options.sshUser !== undefined ? { sshUser: options.sshUser } : {}),
       connectTimeoutSeconds,
       concurrency: Math.max(8, Math.min(24, concurrency * 2)),
     });
@@ -786,7 +790,7 @@ export function vmClusterDown(options: VmClusterDownOptions) {
         environmentName: vm.environmentName,
         target: vm.target,
         host: vm.online ? vm.host : undefined,
-        sshUser,
+        sshUser: options.sshUser ?? vm.sshUser ?? sshUser,
         sshReachable: vm.sshReachable,
         syncDriver: vm.syncDriver,
         leased: vm.leased,
@@ -812,7 +816,7 @@ export function vmClusterDown(options: VmClusterDownOptions) {
         environmentName: pin.environmentName ?? cached?.environmentName,
         target: pin.target ?? cached?.target,
         host: undefined,
-        sshUser,
+        sshUser: options.sshUser ?? pin.sshUser ?? cached?.vm?.sshUser ?? sshUser,
         sshReachable: false,
         syncDriver: "artifacts",
         leased: false,
@@ -836,7 +840,7 @@ export function vmClusterDown(options: VmClusterDownOptions) {
         environmentName: r.environmentName,
         target: r.target,
         host: undefined,
-        sshUser,
+        sshUser: options.sshUser ?? r.vm?.sshUser ?? sshUser,
         sshReachable: false,
         syncDriver: "artifacts",
         leased: false,
@@ -889,7 +893,7 @@ export function vmClusterDown(options: VmClusterDownOptions) {
           agentId: target.agentId,
           requestId: target.requestId,
           archive: options.archive,
-          sshUser,
+          ...(options.sshUser !== undefined ? { sshUser: options.sshUser } : {}),
           tailscaleTag,
           waitTimeoutSeconds: options.waitTimeoutSeconds,
           artifactOptions: options.artifactOptions,

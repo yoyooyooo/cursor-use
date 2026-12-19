@@ -6,6 +6,13 @@
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-19
+
+- 新增 Linux（`ubuntu`）与 macOS（`lume`）双平台 Cloud VM 原生适配：
+  - `~/.cursor-use/config.json` 支持 `vm.sshUsers` 候选登录用户列表（未显式强传 `--ssh-user` 时默认自动按序探测 `ubuntu` 与 `lume`），自动采信 `CURSOR_USE_VM_READY` 回传的实机 `user` 并将 `sshUser` 持久化至本地 SQLite 回执与 `vm_pins`，实现 Linux / macOS 混部集群免手传 `--ssh-user` 无感切换。
+  - 远端租约初始化、续租探测与 `vm exec` 全面去 Linux 硬编码（自动补齐 `/opt/homebrew/bin` 与 `/usr/local/bin` `PATH`、非致命创建 `/opt/cursor/artifacts`、兼容 `/run/cursor-tailscale` 与 `/tmp/cursor-tailscale` 双套接字路径及 `$HOME/agent/repos/*` 检出目录，并在 Darwin 休眠唤醒时自动触发 `profiles/macos/start.sh` 自愈，移除 GNU `timeout` 依赖）。
+- `vm push` / `vm pull` 在瞬态 `rsync` 重试时自动执行 `disableMux: true` 拆除僵死 OpenSSH `ControlPersist` 复用套接字，将 `vm up --timeout` 默认值提升至 `360s`（超时附带 `mayStillBecomeReady`），并将 `GET` 与无请求体幂等生命周期 `POST` 的 `429 Retry-After` 自动退避窗口提升至 `30s`。
+
 ## 0.6.6 - 2026-12-19
 
 - 纯算力 VM 租约（`vm up` / `vm cluster up`）默认模型优先级升级为 `@cheap` -> `@tiny` -> `@flash` 最低成本档位，并将 `modelRoles` 额度耗尽自动回退条件扩展至 `usage_limit_exceeded`、`quota_exceeded`、`resource_exhausted` 与 HTTP `402`。

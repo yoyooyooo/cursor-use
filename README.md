@@ -32,12 +32,13 @@ Cursor Cloud Agents already run in the cloud. A terminal still needs a way to:
 
 - One-shot batch `run` (launch, wait, pull artifacts, and archive-on-finish) plus granular launch, follow-up, steer, archive, wait, cancel, and result inspection
 - Lease-locked warm Cloud VMs and multi-VM clusters (`cursor-use vm up/list/exec/push/pull/ssh/down/pin/unpin/reconcile` and `cursor-use vm cluster up/exec/down`):
+  - Dual-platform Linux (`ubuntu`) and macOS (`lume`) SSH discovery (`vm.sshUsers`) with per-VM `sshUser` persistence across receipts and keeper pins
   - Persistent `--name` and `--label key=val` identity written atomically to `~/.cursor-use-vm.json` so stateless cross-machine discovery survives Firecracker thaws, `/tmp` wipes, and Tailscale IP rotations
   - Zero-extra-turn 24h foreground lease hold via a single unified `is_background: false` (`timeout: 84600000`) script plus automatic control-plane `IDLE` phantom-lease self-healing inside the 15m hot window
   - Deterministic 4-tier freeze confidence in `vm list` (`LOCKED`, `LEASE_EXPIRING`, `HOT_IDLE`, `FREEZE_IMMINENT`) combining remaining lease TTL, the 24h single-run hard cap, and the 15-minute post-run Firecracker hot-idle window
   - Autonomous keeper (`vm pin`, `vm unpin`, `vm reconcile --concurrency`) with 0-token/0-network fast short-circuit when 0 VMs are pinned, 0-token SSH hot-extension, automatic thaw/wake, and deterministic per-agent jittered 23.5h (`22h45m..23h30m`) Epoch Rollover to prevent fleet thundering herds across multi-day `--max-hours` lifecycles
   - Native multi-VM cluster primitives (`vm cluster up --prefix --count --allow-partial --pin`, zero-key `vm cluster exec` injecting `CURSOR_VM_SHARD_*` and `CURSOR_VM_PEERS`, and parallel zero-orphan `vm cluster down --archive`) with $O(N)$ linear SSH discovery
-  - 0-token `vm exec` and `rsync`/`scp` transfers with sliding-lease renewal, plus graceful fallback to control-plane/S3 artifacts when Tailscale is absent
+  - 0-token `vm exec` (including `--detach` background daemons and `--stdin`/`--stdin-file`) and resilient `rsync --partial` transfers with transient retry and sliding-lease renewal, plus graceful fallback to control-plane/S3 artifacts (up to `2 GiB` per file) when Tailscale is absent
 - Local SQLite receipts and `vm_pins`, including recovery when the submit result is unknown
 - Full Cloud Environment & secret lifecycle (`envs list/show/create/update/delete/history/builds/rebuild` and zero-argv `envs secrets list/set/delete`), PR targeting (`--pr`, mainline-guarded `--push-to-ref`), and OMP-style `modelRoles` (`@worker`, `@reviewer`, `@flash`, `:high`)
 - Per-run (`runs stream`) and cross-run (`agents stream`) SSE event streaming with bounded reconnects and `--after-event` / `--cursor` resume

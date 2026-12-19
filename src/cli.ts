@@ -465,7 +465,7 @@ const vmSelectorFlags = {
   name: optionalString("name").pipe(Flag.withDescription("Persistent VM name stored in ~/.cursor-use-vm.json across thaws and IP changes.")),
   agentId: optionalString("agent-id").pipe(Flag.withDescription("Target Cloud Agent ID (bc-...). Omit to auto-select the sole online tagged VM.")),
   requestId: optionalString("request-id").pipe(Flag.withDescription("Resolve target VM by request receipt ID across local state or live Tailnet tags.")),
-  sshUser: optionalString("ssh-user").pipe(Flag.withDescription("SSH POSIX user (defaults to config vm.sshUser or ubuntu).")),
+  sshUser: optionalString("ssh-user").pipe(Flag.withDescription("SSH POSIX user override (defaults to VM identity, config vm.sshUsers/sshUser, or ubuntu/lume).")),
   tailscaleTag: optionalString("tailscale-tag").pipe(Flag.withDescription("Tailscale peer tag for zero-ID cross-machine discovery (e.g. tag:cursor-cloud).")),
 };
 

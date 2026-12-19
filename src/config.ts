@@ -22,6 +22,7 @@ const ConfigVm = Schema.Struct({
   tailscaleTag: Schema.optional(Schema.String),
   defaultTtlSeconds: Schema.optional(Schema.Number),
   sshUser: Schema.optional(Schema.String),
+  sshUsers: Schema.optional(Schema.Array(Schema.String)),
   connectTimeoutSeconds: Schema.optional(Schema.Number),
 });
 const ModelRoleEntry = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
@@ -51,9 +52,11 @@ export function validateTailscaleTag(tag: string, label = "tailscaleTag"): strin
   return tag;
 }
 
+export const SSH_USER_RE = /^[A-Za-z_][A-Za-z0-9._-]{0,63}$/;
+
 export function validateSshUser(user: string, label = "sshUser"): string {
   assertInput(
-    /^[A-Za-z_][A-Za-z0-9._-]{0,63}$/.test(user),
+    SSH_USER_RE.test(user),
     `${label} must be a valid POSIX username.`,
   );
   return user;
@@ -82,6 +85,19 @@ export function parseUserConfig(text: string, path = "~/.cursor-use/config.json"
       if (parsed.vm.tailscaleTag !== undefined) validateTailscaleTag(parsed.vm.tailscaleTag, "Config vm.tailscaleTag");
       validateInteger(parsed.vm.defaultTtlSeconds, "Config vm.defaultTtlSeconds", 60, 86400);
       if (parsed.vm.sshUser !== undefined) validateSshUser(parsed.vm.sshUser, "Config vm.sshUser");
+      if (parsed.vm.sshUsers !== undefined) {
+        assertInput(
+          parsed.vm.sshUsers.length >= 1 && parsed.vm.sshUsers.length <= 8,
+          "Config vm.sshUsers must contain between 1 and 8 usernames.",
+        );
+        for (const candidate of parsed.vm.sshUsers) {
+          validateSshUser(candidate, "Config vm.sshUsers");
+        }
+        assertInput(
+          new Set(parsed.vm.sshUsers).size === parsed.vm.sshUsers.length,
+          "Config vm.sshUsers must not contain duplicate usernames.",
+        );
+      }
       validateInteger(parsed.vm.connectTimeoutSeconds, "Config vm.connectTimeoutSeconds", 1, 30);
     }
     return parsed;

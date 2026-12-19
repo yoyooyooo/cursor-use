@@ -5,6 +5,9 @@ import { Context, Effect, Layer } from "effect";
 import { Fault, assertInput, updateFault } from "./errors.ts";
 import { artifacts, validate } from "./operations.ts";
 
+export const DEFAULT_ARTIFACT_DOWNLOAD_MAX_BYTES = 64 * 1024 * 1024;
+export const MAX_ARTIFACT_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024;
+
 export type DownloadOptions = { maxBytes?: number | undefined; timeoutSeconds?: number | undefined; expectedSha256?: string | undefined };
 export type DownloadReceipt = { output: string; bytes: number; sha256: string };
 export class ArtifactDownloader extends Context.Service<ArtifactDownloader, {
@@ -20,11 +23,9 @@ export function validateArtifactUrl(value: string) {
   return url.href;
 }
 
-export const MAX_ARTIFACT_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024;
-
 export function makeArtifactDownloader(transport: (url: string, init: RequestInit) => Promise<Response> = fetch): typeof ArtifactDownloader.Service {
   return { download: (value, output, options) => Effect.scoped(Effect.gen(function* () {
-    const maxBytes = options.maxBytes ?? 64 * 1024 * 1024;
+    const maxBytes = options.maxBytes ?? DEFAULT_ARTIFACT_DOWNLOAD_MAX_BYTES;
     const timeoutSeconds = options.timeoutSeconds ?? 120;
     const url = yield* validate(() => {
       assertInput(Number.isInteger(maxBytes) && maxBytes > 0 && maxBytes <= MAX_ARTIFACT_DOWNLOAD_BYTES, `max-bytes must be between 1 and ${MAX_ARTIFACT_DOWNLOAD_BYTES}.`);
