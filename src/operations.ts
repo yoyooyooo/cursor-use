@@ -410,9 +410,13 @@ export function launch(input: LaunchInput) {
           return outcome.success.created;
         }
         const err = outcome.failure;
+        const quotaExhausted = err.providerCode === "usage_limit_exceeded"
+          || err.providerCode === "quota_exceeded"
+          || err.providerCode === "resource_exhausted"
+          || err.status === 402;
         const canFallback = i + 1 < modelChoices.length
           && err.uncertain === false
-          && err.providerCode === "usage_limit_exceeded";
+          && quotaExhausted;
         if (!canFallback) {
           return yield* Effect.fail(err);
         }

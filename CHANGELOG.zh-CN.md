@@ -6,6 +6,14 @@
 
 ## Unreleased
 
+## 0.6.6 - 2026-12-19
+
+- 纯算力 VM 租约（`vm up` / `vm cluster up`）默认模型优先级升级为 `@cheap` -> `@tiny` -> `@flash` 最低成本档位，并将 `modelRoles` 额度耗尽自动回退条件扩展至 `usage_limit_exceeded`、`quota_exceeded`、`resource_exhausted` 与 HTTP `402`。
+- 对 `GET` 读取及幂等生命周期接口（`archive`、`unarchive`、`cancel`）新增 HTTP `429` 有界指数退避重试（无 `Retry-After` 或 `<= 15s` 时最多重试 4 次），并在 `vm cluster up` 中区分瞬时 `rate_limit_exceeded` 与账号并发槽位上限，防止误短路后续分片。
+- 加固 `vm push` / `vm pull`：启用 `rsync --partial` 断点续传与瞬断自动重试（`--retries` 默认重试 2 次），并对本地目录推送做幂等路径规范化与远端父目录预建，消除重试时嵌套生成 `/remote/dir/dir` 的歧义。
+- `vm exec` 新增 `--detach [--log-file <remote-path>]` 后台脱离执行模式（无标准输入时默认追加 `ssh -n`），关闭继承的 SSH 文件描述符并立即返回 `remotePid`，彻底解决远端后台任务挂起本地通道超时。
+- `vm up` 默认握手/冷解冻超时提升至 `300s`（最高支持 `900s`），`artifacts download --max-bytes` 流式下载上限放宽至 `2 GiB`（`2147483648` 字节）。
+
 ## 0.6.5 - 2026-12-16
 
 - 补齐 `cursor-use envs` 云端命名环境全生命周期管理：

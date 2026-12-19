@@ -662,6 +662,8 @@ const vmCommand = Command.make("vm").pipe(
       release: Flag.boolean("release").pipe(Flag.withDescription("Release the VM lease immediately after this command exits.")),
       stdin: Flag.boolean("stdin").pipe(Flag.withDescription("Pipe local standard input (up to 16 MiB) into the remote SSH command.")),
       stdinFile: optionalString("stdin-file").pipe(Flag.withDescription("Pipe a local regular file (up to 16 MiB) into the remote SSH command.")),
+      detach: Flag.boolean("detach").pipe(Flag.withDescription("Launch the remote command in a detached background session (closes SSH FDs and returns remotePid immediately).")),
+      logFile: optionalString("log-file").pipe(Flag.withDescription("Remote file path to append stdout/stderr when --detach is passed (defaults to /dev/null).")),
       argv: Argument.string("argv").pipe(Argument.variadic()),
     }, (args) => respond(vmOps.vmExec({
       name: optional(args.name),
@@ -678,10 +680,13 @@ const vmCommand = Command.make("vm").pipe(
       release: args.release,
       stdin: args.stdin,
       stdinFile: optional(args.stdinFile),
+      detach: args.detach,
+      logFile: optional(args.logFile),
     }))).pipe(Command.withDescription("Run a command over Tailscale SSH at 0 LLM tokens with automatic sliding-lease renewal.")),
     Command.make("push", {
       ...vmSelectorFlags,
       delete: Flag.boolean("delete").pipe(Flag.withDescription("Delete extraneous files on destination when using rsync.")),
+      retries: Flag.integer("retries").pipe(Flag.optional, Flag.withDescription("Max transient transfer retries on rsync/scp disconnect (0-5; default 2).")),
       source: Argument.string("local"),
       destination: Argument.string("remote"),
     }, (args) => respond(vmOps.vmSync({
@@ -694,10 +699,12 @@ const vmCommand = Command.make("vm").pipe(
       sshUser: optional(args.sshUser),
       tailscaleTag: optional(args.tailscaleTag),
       deleteExtraneous: args.delete,
+      maxRetries: optional(args.retries),
     }))).pipe(Command.withDescription("Sync local file or directory to Cloud VM (rsync with automatic scp fallback).")),
     Command.make("pull", {
       ...vmSelectorFlags,
       delete: Flag.boolean("delete").pipe(Flag.withDescription("Delete extraneous files on destination when using rsync.")),
+      retries: Flag.integer("retries").pipe(Flag.optional, Flag.withDescription("Max transient transfer retries on rsync/scp disconnect (0-5; default 2).")),
       source: Argument.string("remote"),
       destination: Argument.string("local"),
     }, (args) => respond(vmOps.vmSync({
@@ -710,6 +717,7 @@ const vmCommand = Command.make("vm").pipe(
       sshUser: optional(args.sshUser),
       tailscaleTag: optional(args.tailscaleTag),
       deleteExtraneous: args.delete,
+      maxRetries: optional(args.retries),
     }))).pipe(Command.withDescription("Sync remote file or directory from Cloud VM (rsync -> scp -> S3 artifacts fallback).")),
     Command.make("ssh", {
       ...vmSelectorFlags,

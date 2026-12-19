@@ -141,7 +141,7 @@ SQLite 保存 request ID、账号、操作类型、请求摘要哈希、Agent/Ru
 
 去重范围是同一状态库。不同机器或不同 CURSOR_USE_STATE_DIR 不共享提交权，不得通过换目录或换机器重试未知结果。CLI 没有宣称提供方的重复 POST 本身具有幂等性。
 
-JSON GET 的 5xx 最多自动重试两次；429 仅在服务端明确给出不超过 5 秒的 Retry-After 时有限重试。其他限流直接返回等待提示。POST 不自动重试；HTTP 408、5xx 和 agent_id_conflict 也不能当作确定未创建。创建前生成 client agentId，恢复时查询该 ID。
+JSON GET 的 5xx 最多自动重试两次；对于 HTTP 429 突发限流，JSON GET 与幂等生命周期接口（`archive`、`unarchive`、`runs/.../cancel`）在未附带 Retry-After 或 Retry-After 不超过 15 秒时最多做 4 次有界指数退避重试，更长限流直接返回等待提示。计费创建/续派 POST 不在传输层盲目重试；HTTP 408、5xx 和 agent_id_conflict 也不能当作确定未创建。创建前生成 client agentId，恢复时查询该 ID。
 
 receipt.runAttribution 持续保留 Run 来源：confirmed 是创建/续派响应确认，latest-observed 只是回查时看到的最新 Run，operator-selected 是人工指定。旧回执缺失该字段时不补造证明。晚到的超时或较弱观察不能覆盖已提交回执；较晚的确切响应可以纠正此前的观察归属。
 
@@ -180,7 +180,7 @@ runs stream 默认最长 600 秒、最多 3600 秒，断线最多重连 3 次，
 
 ## 下载与结果验收
 
-artifacts download 必须显式给 --output，父目录必须已存在。默认上限 64 MiB，可用 --max-bytes 调整至最多 512 MiB；timeout 默认 120 秒、最多 3600 秒。--sha256 可指定预期摘要。
+artifacts download 必须显式给 --output，父目录必须已存在。默认上限 64 MiB，可用 --max-bytes 调整至最多 2 GiB（2147483648 字节，流式落盘不占内存）；timeout 默认 120 秒、最多 3600 秒。--sha256 可指定预期摘要。
 
 下载只接受文档或实测确认的 cloud-agent-artifacts / agent-stores S3 HTTPS 主机及对应 S3 path-style URL，不发送 API Authorization、Cookie 或 referrer，不跟随重定向。成功返回本地绝对路径、字节数和 SHA-256，不输出临时签名 URL。
 

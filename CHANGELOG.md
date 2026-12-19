@@ -6,6 +6,14 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.6.6 - 2026-12-19
+
+- Prefer lowest-cost `modelRoles` tiers (`@cheap` -> `@tiny` -> `@flash`) for pure-compute `vm up` / `vm cluster up` lease holders, and widen `modelRoles` quota fallback triggers across `usage_limit_exceeded`, `quota_exceeded`, `resource_exhausted`, and HTTP `402`.
+- Add bounded exponential backoff (up to 4 retries) on HTTP `429 RATE_LIMITED` for `GET` reads and idempotent lifecycle calls (`archive`, `unarchive`, `cancel`) when `Retry-After` is absent or `<= 15s`, and avoid treating transient `rate_limit_exceeded` bursts as permanent account concurrency ceilings in `vm cluster up`.
+- Harden `vm push` / `vm pull` (`--partial` delta-resume, up to 3 attempts on transient `rsync`/`scp` disconnects via `--retries`, and idempotent directory operand normalization so `vm push ./dir /remote/dir` never nests `/remote/dir/dir` across retries).
+- Add `vm exec --detach [--log-file <remote-path>]` (plus `ssh -n` when stdin is unused) so detached remote background jobs close SSH file descriptors and return `remotePid` immediately without local timeouts.
+- Raise `vm up` default cold-thaw handshake timeout to `300s` (configurable up to `900s`) and widen streaming `artifacts download --max-bytes` ceiling to `2 GiB` (`2147483648`).
+
 ## 0.6.5 - 2026-12-16
 
 - Add full Cloud Agent Environment lifecycle management under `cursor-use envs`:

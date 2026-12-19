@@ -20,12 +20,14 @@ export function validateArtifactUrl(value: string) {
   return url.href;
 }
 
+export const MAX_ARTIFACT_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024;
+
 export function makeArtifactDownloader(transport: (url: string, init: RequestInit) => Promise<Response> = fetch): typeof ArtifactDownloader.Service {
   return { download: (value, output, options) => Effect.scoped(Effect.gen(function* () {
     const maxBytes = options.maxBytes ?? 64 * 1024 * 1024;
     const timeoutSeconds = options.timeoutSeconds ?? 120;
     const url = yield* validate(() => {
-      assertInput(Number.isInteger(maxBytes) && maxBytes > 0 && maxBytes <= 512 * 1024 * 1024, "max-bytes must be between 1 and 536870912.");
+      assertInput(Number.isInteger(maxBytes) && maxBytes > 0 && maxBytes <= MAX_ARTIFACT_DOWNLOAD_BYTES, `max-bytes must be between 1 and ${MAX_ARTIFACT_DOWNLOAD_BYTES}.`);
       assertInput(Number.isFinite(timeoutSeconds) && timeoutSeconds > 0 && timeoutSeconds <= 3600, "Download timeout must be between 0 and 3600 seconds.");
       assertInput(output.length > 0, "An explicit output file is required.");
       assertInput(!options.expectedSha256 || /^[a-fA-F0-9]{64}$/.test(options.expectedSha256), "Expected SHA-256 must contain 64 hexadecimal characters.");
