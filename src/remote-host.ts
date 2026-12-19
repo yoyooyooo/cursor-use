@@ -1,0 +1,539 @@
+import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { parseSshHostUrl, tryLoadUserConfigSync, type ParsedSshHost } from "./config.ts";
+import { assertInput, Fault } from "./errors.ts";
+
+export interface ForwardDecision {
+  readonly shouldForward: boolean;
+  readonly host?: ParsedSshHost;
+  readonly strippedArgs: ReadonlyArray<string>;
+}
+
+export interface RemoteCommandResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export interface RelayExecutionOptions {
+  readonly sshBin?: string;
+  readonly remoteBin?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly cwd?: string;
+  readonly stdinBytes?: Uint8Array;
+  readonly stdoutStream?: (chunk: string) => void;
+  readonly stderrStream?: (chunk: string) => void;
+  readonly writeStdout?: (text: string) => void;
+  readonly writeStderr?: (text: string) => void;
+}
+
+export function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function getSubcommandPath(args: ReadonlyArray<string>): ReadonlyArray<string> {
+  const path: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") break;
+    if (arg.startsWith("-")) {
+      if (arg === "--host" && i + 1 < args.length && !args[i + 1]!.startsWith("-")) {
+        i++;
+      }
+      continue;
+    }
+    path.push(arg);
+    if (path.length >= 3) break;
+  }
+  return path;
+}
+
+function isLocalOnlyCommand(args: ReadonlyArray<string>, subPath: ReadonlyArray<string>): boolean {
+  if (args.includes("--help") || args.includes("-h") || args.includes("--version") || args.includes("-v")) {
+    return true;
+  }
+  const first = subPath[0];
+  if (!first || first === "skill") return true;
+  if (args.includes("--dry-run")) {
+    const key2 = subPath.slice(0, 2).join(" ");
+    const key3 = subPath.slice(0, 3).join(" ");
+    if (
+      first === "run"
+      || key2 === "agents launch"
+      || key2 === "envs create"
+      || key2 === "envs update"
+      || key2 === "job submit"
+      || key2 === "job resume"
+      || key2 === "vm up"
+      || key2 === "pool acquire"
+      || key3 === "vm cluster up"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractFlagValue(
+  args: ReadonlyArray<string>,
+  flagNames: ReadonlyArray<string>,
+): { readonly value?: string | undefined; readonly index?: number | undefined; readonly inline?: boolean | undefined; readonly flagName?: string | undefined } {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") break;
+    for (const flagName of flagNames) {
+      if (arg === flagName && i + 1 < args.length) {
+        return { value: args[i + 1], index: i, inline: false, flagName };
+      }
+      if (arg.startsWith(`${flagName}=`)) {
+        return { value: arg.slice(flagName.length + 1), index: i, inline: true, flagName };
+      }
+    }
+  }
+  return {};
+}
+
+function replaceFlagValue(
+  args: string[],
+  flagNames: ReadonlyArray<string>,
+  newValue: string,
+): { readonly oldValue?: string | undefined; readonly flagName?: string | undefined } {
+  const found = extractFlagValue(args, flagNames);
+  if (found.index === undefined || found.value === undefined) return {};
+  if (found.inline) {
+    args[found.index] = `${found.flagName}=${newValue}`;
+  } else {
+    args[found.index + 1] = newValue;
+  }
+  return { oldValue: found.value, flagName: found.flagName };
+}
+
+function stripGlobalHostAndLocalFlags(
+  args: ReadonlyArray<string>,
+  isVmPin: boolean,
+): {
+  readonly localFlag: boolean;
+  readonly hostFlag?: string | undefined;
+  readonly remaining: string[];
+} {
+  let localFlag = false;
+  let hostFlag: string | undefined;
+  const remaining: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") {
+      remaining.push(...args.slice(i));
+      break;
+    }
+    if (arg === "--local") {
+      localFlag = true;
+      continue;
+    }
+    if (arg === "--host" && i + 1 < args.length) {
+      const val = args[i + 1]!;
+      // On `vm pin`, `--host <tailscale-ip>` targets a VM peer unless it is an ssh:// URL.
+      if (isVmPin && !val.startsWith("ssh://")) {
+        remaining.push(arg, val);
+      } else {
+        hostFlag = val;
+      }
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--host=")) {
+      const val = arg.slice("--host=".length);
+      if (isVmPin && !val.startsWith("ssh://")) {
+        remaining.push(arg);
+      } else {
+        hostFlag = val;
+      }
+      continue;
+    }
+    remaining.push(arg);
+  }
+
+  return { localFlag, hostFlag, remaining };
+}
+
+/**
+ * Determine whether the invocation should forward to a remote `--host ssh://...`.
+ * Precedence:
+ *   1. --local -> force local
+ *   2. --host <ssh://[user@]host[:port]>
+ *   3. CURSOR_USE_HOST env var
+ *   4. config.json "host"
+ *   5. local execution
+ */
+export function resolveForwardDecision(
+  rawArgs: ReadonlyArray<string>,
+  options: { readonly env?: NodeJS.ProcessEnv; readonly configHost?: string } = {},
+): ForwardDecision {
+  const env = options.env ?? process.env;
+  const subPath = getSubcommandPath(rawArgs);
+  const isVmPin = subPath[0] === "vm" && subPath[1] === "pin";
+
+  const { localFlag, hostFlag, remaining } = stripGlobalHostAndLocalFlags(rawArgs, isVmPin);
+  if (localFlag) {
+    return { shouldForward: false, strippedArgs: remaining };
+  }
+
+  if (isLocalOnlyCommand(remaining, subPath)) {
+    return { shouldForward: false, strippedArgs: remaining };
+  }
+
+  const candidateHost =
+    hostFlag
+    ?? (env.CURSOR_USE_HOST?.trim() || undefined)
+    ?? (options.configHost !== undefined ? options.configHost : tryLoadUserConfigSync()?.host);
+
+  if (!candidateHost) {
+    return { shouldForward: false, strippedArgs: remaining };
+  }
+
+  const parsed = parseSshHostUrl(
+    candidateHost,
+    hostFlag !== undefined
+      ? "--host"
+      : env.CURSOR_USE_HOST?.trim()
+        ? "CURSOR_USE_HOST"
+        : "config.json host",
+  );
+  return {
+    shouldForward: true,
+    host: parsed,
+    strippedArgs: remaining,
+  };
+}
+
+function buildSshBaseArgs(host: ParsedSshHost): string[] {
+  const sshArgs = ["-T", "-o", "BatchMode=yes"];
+  if (host.port !== undefined) {
+    sshArgs.push("-p", String(host.port));
+  }
+  sshArgs.push(host.target);
+  return sshArgs;
+}
+
+function runSshCommand(
+  sshBin: string,
+  host: ParsedSshHost,
+  remoteShellCmd: string,
+  options: { readonly input?: Uint8Array | Buffer | undefined; readonly env?: NodeJS.ProcessEnv | undefined; readonly cwd?: string | undefined } = {},
+): RemoteCommandResult {
+  const proc = spawnSync(sshBin, [...buildSshBaseArgs(host), remoteShellCmd], {
+    input: options.input,
+    env: options.env ?? process.env,
+    cwd: options.cwd ?? process.cwd(),
+    maxBuffer: 256 * 1024 * 1024,
+  });
+  if (proc.error) {
+    throw new Fault({
+      code: "REMOTE_HOST_ERROR",
+      message: `Failed to execute SSH transport "${sshBin}" to ${host.target}: ${proc.error.message}`,
+    });
+  }
+  return {
+    exitCode: proc.status ?? 1,
+    stdout: proc.stdout ? proc.stdout.toString("utf8") : "",
+    stderr: proc.stderr ? proc.stderr.toString("utf8") : "",
+  };
+}
+
+function allocateRemoteRelayDir(sshBin: string, host: ParsedSshHost, env?: NodeJS.ProcessEnv): string {
+  const id = randomUUID();
+  const cmd = `set -eu; base="/var/tmp/cursor-use-relay"; if ! mkdir -p "$base" 2>/dev/null || [ ! -w "$base" ]; then base="/tmp/cursor-use-relay"; mkdir -p "$base"; fi; d="$base/${id}"; mkdir -p -m 700 "$d"; printf '%s\\n' "$d"`;
+  const res = runSshCommand(sshBin, host, cmd, { env });
+  if (res.exitCode !== 0) {
+    throw new Fault({
+      code: "REMOTE_RELAY_ERROR",
+      message: `Unable to allocate remote relay directory on ${host.target}.`,
+      details: { stderr: res.stderr.trim() },
+    });
+  }
+  const remoteDir = res.stdout.trim().split("\n").pop()?.trim() ?? "";
+  assertInput(
+    remoteDir.startsWith("/var/tmp/cursor-use-relay/") || remoteDir.startsWith("/tmp/cursor-use-relay/"),
+    `Unexpected remote relay directory returned by ${host.target}: "${remoteDir}".`,
+  );
+  return remoteDir;
+}
+
+function cleanupRemoteRelayDir(sshBin: string, host: ParsedSshHost, remoteDir: string, env?: NodeJS.ProcessEnv): void {
+  if (!remoteDir.startsWith("/var/tmp/cursor-use-relay/") && !remoteDir.startsWith("/tmp/cursor-use-relay/")) {
+    return;
+  }
+  try {
+    runSshCommand(sshBin, host, `rm -rf ${shellQuote(remoteDir)}`, { env });
+  } catch {
+    // Best-effort cleanup in finally block.
+  }
+}
+
+function stageLocalDirToRemote(
+  sshBin: string,
+  host: ParsedSshHost,
+  localDir: string,
+  remoteDir: string,
+  env?: NodeJS.ProcessEnv,
+): void {
+  const resolvedLocal = isAbsolute(localDir) ? localDir : resolve(process.cwd(), localDir);
+  if (!existsSync(resolvedLocal) || !statSync(resolvedLocal).isDirectory()) {
+    throw new Fault({
+      code: "INVALID_INPUT",
+      message: `Local --push directory does not exist or is not a directory: ${localDir}`,
+    });
+  }
+  const tarPack = spawnSync("tar", ["-cf", "-", "-C", resolvedLocal, "."], {
+    maxBuffer: 256 * 1024 * 1024,
+  });
+  if (tarPack.error || tarPack.status !== 0) {
+    throw new Fault({
+      code: "REMOTE_RELAY_ERROR",
+      message: `Failed to archive local directory "${localDir}" for remote relay.`,
+      details: { stderr: tarPack.stderr?.toString("utf8").trim() },
+    });
+  }
+  const unpackCmd = `mkdir -p ${shellQuote(remoteDir)} && tar -xf - -C ${shellQuote(remoteDir)}`;
+  const res = runSshCommand(sshBin, host, unpackCmd, { input: tarPack.stdout, env });
+  if (res.exitCode !== 0) {
+    throw new Fault({
+      code: "REMOTE_RELAY_ERROR",
+      message: `Failed to unpack staged directory into ${host.target}:${remoteDir}.`,
+      details: { stderr: res.stderr.trim() },
+    });
+  }
+}
+
+function pullRemoteRelayPathToLocal(
+  sshBin: string,
+  host: ParsedSshHost,
+  remotePath: string,
+  localPath: string,
+  isFile: boolean,
+  env?: NodeJS.ProcessEnv,
+): void {
+  const resolvedLocal = isAbsolute(localPath) ? localPath : resolve(process.cwd(), localPath);
+  if (isFile) {
+    const res = spawnSync(sshBin, [...buildSshBaseArgs(host), `cat ${shellQuote(remotePath)}`], {
+      env: env ?? process.env,
+      maxBuffer: 256 * 1024 * 1024,
+    });
+    if (res.error || res.status !== 0) {
+      throw new Fault({
+        code: "REMOTE_RELAY_ERROR",
+        message: `Failed to materialize remote file ${remotePath} into ${localPath}.`,
+        details: { stderr: res.stderr?.toString("utf8").trim() },
+      });
+    }
+    mkdirSync(dirname(resolvedLocal), { recursive: true });
+    writeFileSync(resolvedLocal, res.stdout);
+    return;
+  }
+
+  const tarFetch = spawnSync(
+    sshBin,
+    [...buildSshBaseArgs(host), `if [ -d ${shellQuote(remotePath)} ]; then tar -cf - -C ${shellQuote(remotePath)} .; fi`],
+    {
+      env: env ?? process.env,
+      maxBuffer: 256 * 1024 * 1024,
+    },
+  );
+  if (tarFetch.error || tarFetch.status !== 0) {
+    throw new Fault({
+      code: "REMOTE_RELAY_ERROR",
+      message: `Failed to pull staged output directory ${remotePath} from ${host.target}.`,
+      details: { stderr: tarFetch.stderr?.toString("utf8").trim() },
+    });
+  }
+  if (tarFetch.stdout && tarFetch.stdout.length > 0) {
+    mkdirSync(resolvedLocal, { recursive: true });
+    const tarExtract = spawnSync("tar", ["-xf", "-", "-C", resolvedLocal], {
+      input: tarFetch.stdout,
+      maxBuffer: 256 * 1024 * 1024,
+    });
+    if (tarExtract.error || tarExtract.status !== 0) {
+      throw new Fault({
+        code: "REMOTE_RELAY_ERROR",
+        message: `Failed to extract materialized artifacts into "${localPath}".`,
+        details: { stderr: tarExtract.stderr?.toString("utf8").trim() },
+      });
+    }
+  }
+}
+
+interface OutputRelayMapping {
+  readonly remotePath: string;
+  readonly localPath: string;
+  readonly isFile: boolean;
+}
+
+function readLocalRegularFile(path: string, maxBytes: number, flagLabel: string): Buffer {
+  const resolved = isAbsolute(path) ? path : resolve(process.cwd(), path);
+  let info: ReturnType<typeof lstatSync>;
+  try {
+    info = lstatSync(resolved);
+  } catch {
+    throw new Fault({ code: "INVALID_INPUT", message: `Unable to inspect local file for ${flagLabel}: ${path}` });
+  }
+  if (!info.isFile() || info.size > maxBytes) {
+    throw new Fault({
+      code: "INVALID_INPUT",
+      message: `Local input for ${flagLabel} must be a regular file of at most ${maxBytes} bytes.`,
+    });
+  }
+  return readFileSync(resolved);
+}
+
+function rewriteOutputPathsInJson(text: string, mappings: ReadonlyArray<OutputRelayMapping>): string {
+  let out = text;
+  for (const m of mappings) {
+    const resolvedLocal = isAbsolute(m.localPath) ? m.localPath : resolve(process.cwd(), m.localPath);
+    out = out.split(m.remotePath).join(resolvedLocal);
+  }
+  return out;
+}
+
+/**
+ * Execute a CLI invocation remotely over `--host ssh://[user@]host[:port]` with:
+ * - local input streaming (`--prompt-file`, `--config-file`, `--stdin-file`, `job submit --push`)
+ * - remote staging and local materialization for output flags (`--out`, `--dest`, `--pull-artifacts`, `--artifacts-dir`, `--output`, `--save-bundle`, `--save-patch`)
+ * - guaranteed `/var/tmp/cursor-use-relay/<uuid>` cleanup in `finally`.
+ */
+export function forwardToRemoteHost(
+  host: ParsedSshHost,
+  args: ReadonlyArray<string>,
+  options: RelayExecutionOptions = {},
+): RemoteCommandResult {
+  const env = options.env ?? process.env;
+  const sshBin = options.sshBin ?? env.CURSOR_USE_SSH_BIN ?? "ssh";
+  const remoteBin = options.remoteBin ?? env.CURSOR_USE_REMOTE_BIN ?? "cursor-use";
+  const subPath = getSubcommandPath(args);
+  const key2 = subPath.slice(0, 2).join(" ");
+  const key3 = subPath.slice(0, 3).join(" ");
+  const forwardedArgs = [...args];
+
+  let stdinBytes: Uint8Array | Buffer | undefined = options.stdinBytes;
+  let remoteRelayRoot: string | undefined;
+  const outputMappings: OutputRelayMapping[] = [];
+
+  const ensureRelayRoot = (): string => {
+    if (!remoteRelayRoot) {
+      remoteRelayRoot = allocateRemoteRelayDir(sshBin, host, env);
+    }
+    return remoteRelayRoot;
+  };
+
+  try {
+    // --- Local input file rewrites ---
+    const promptFile = extractFlagValue(forwardedArgs, ["--prompt-file"]);
+    if (promptFile.value !== undefined && promptFile.value !== "-") {
+      stdinBytes = readLocalRegularFile(promptFile.value, 512 * 1024, "--prompt-file");
+      replaceFlagValue(forwardedArgs, ["--prompt-file"], "-");
+    }
+
+    if (key2 === "envs create" || key2 === "envs update") {
+      const cfgFile = extractFlagValue(forwardedArgs, ["--config-file"]);
+      if (cfgFile.value !== undefined && cfgFile.value !== "-") {
+        const cfgText = readLocalRegularFile(cfgFile.value, 64 * 1024, "--config-file").toString("utf8");
+        const foundIdx = cfgFile.index!;
+        if (cfgFile.inline) {
+          forwardedArgs.splice(foundIdx, 1, "--config", cfgText);
+        } else {
+          forwardedArgs.splice(foundIdx, 2, "--config", cfgText);
+        }
+      }
+    }
+
+    if (key2 === "vm exec" || key3 === "vm cluster exec") {
+      const stdinFile = extractFlagValue(forwardedArgs, ["--stdin-file"]);
+      if (stdinFile.value !== undefined) {
+        stdinBytes = readLocalRegularFile(stdinFile.value, 16 * 1024 * 1024, "--stdin-file");
+        const foundIdx = stdinFile.index!;
+        if (stdinFile.inline) {
+          forwardedArgs.splice(foundIdx, 1, "--stdin");
+        } else {
+          forwardedArgs.splice(foundIdx, 2, "--stdin");
+        }
+      }
+    }
+
+    if (key2 === "job submit") {
+      const pushFlag = extractFlagValue(forwardedArgs, ["--push"]);
+      if (pushFlag.value !== undefined) {
+        const root = ensureRelayRoot();
+        const remotePushDir = join(root, "push");
+        stageLocalDirToRemote(sshBin, host, pushFlag.value, remotePushDir, env);
+        replaceFlagValue(forwardedArgs, ["--push"], remotePushDir);
+      }
+    }
+
+    // --- Local output path staging rewrites ---
+    const registerOutputFlag = (flagNames: ReadonlyArray<string>, slotName: string, isFile = false) => {
+      const found = extractFlagValue(forwardedArgs, flagNames);
+      if (found.value !== undefined && found.value.length > 0) {
+        const root = ensureRelayRoot();
+        const remotePath = isFile ? join(root, slotName, "download.bin") : join(root, slotName);
+        outputMappings.push({ remotePath, localPath: found.value, isFile });
+        replaceFlagValue(forwardedArgs, flagNames, remotePath);
+      }
+    };
+
+    if (subPath[0] === "run") {
+      registerOutputFlag(["--pull-artifacts", "--artifacts-dir", "--out"], "artifacts");
+    } else if (key2 === "job pull") {
+      registerOutputFlag(["--out", "--dest"], "job-out");
+    } else if (key2 === "artifacts download") {
+      registerOutputFlag(["--output", "--out", "--dest"], "artifact-file", true);
+    } else if (key3 === "artifacts bundle pull") {
+      registerOutputFlag(["--dest", "--out"], "bundle-out");
+    } else if (key2 === "vm down") {
+      registerOutputFlag(["--pull-artifacts", "--out"], "artifacts");
+      registerOutputFlag(["--save-bundle"], "save-bundle");
+      registerOutputFlag(["--save-patch"], "save-patch");
+    } else if (key3 === "vm cluster down") {
+      registerOutputFlag(["--save-bundle"], "save-bundle");
+      registerOutputFlag(["--save-patch"], "save-patch");
+    } else if (key2 === "pool release") {
+      registerOutputFlag(["--save-bundle"], "save-bundle");
+      registerOutputFlag(["--save-patch"], "save-patch");
+    }
+
+    // Always inject --local on remote invocation to prevent forwarding recursion.
+    const remoteCmdParts = [remoteBin, "--local", ...forwardedArgs];
+    const remoteShellCmd = remoteCmdParts.map(shellQuote).join(" ");
+    const res = runSshCommand(sshBin, host, remoteShellCmd, {
+      input: stdinBytes,
+      env,
+      cwd: options.cwd,
+    });
+
+    if (outputMappings.length > 0 && res.exitCode === 0) {
+      for (const mapping of outputMappings) {
+        pullRemoteRelayPathToLocal(sshBin, host, mapping.remotePath, mapping.localPath, mapping.isFile, env);
+      }
+    }
+
+    const finalStdout = outputMappings.length > 0 ? rewriteOutputPathsInJson(res.stdout, outputMappings) : res.stdout;
+    const finalStderr = outputMappings.length > 0 ? rewriteOutputPathsInJson(res.stderr, outputMappings) : res.stderr;
+
+    return {
+      exitCode: res.exitCode,
+      stdout: finalStdout,
+      stderr: finalStderr,
+    };
+  } finally {
+    if (remoteRelayRoot) {
+      cleanupRemoteRelayDir(sshBin, host, remoteRelayRoot, env);
+    }
+  }
+}

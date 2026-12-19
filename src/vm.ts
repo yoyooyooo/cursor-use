@@ -949,12 +949,11 @@ export function buildVmLeasePrompt(options: {
   ].join("; ");
 
   return [
-    "You are operating as a deterministic cursor-use VM lease holder. Do NOT inspect repositories, edit files, or run extra commands.",
-    `Execute this SINGLE bash script ONCE in the foreground by calling \`run_terminal_cmd\` with \`is_background: false\` and \`timeout: ${VM_FOREGROUND_HOLD_TIMEOUT_MS}\` (23.5 hours in ms). STRICT RULE: NEVER set \`is_background: true\` (backgrounding terminates the Cloud Run and freezes the VM):`,
+    `Run once via \`run_terminal_cmd\` (\`is_background: false\`, \`timeout: ${VM_FOREGROUND_HOLD_TIMEOUT_MS}\`). NEVER set \`is_background: true\` or run extra commands:`,
     "```bash",
     unifiedCmd,
     "```",
-    `If \`run_terminal_cmd\` ever returns or hits \`TIMEOUT_BEHAVIOR_BACKGROUND\` while \`${VM_LEASE_EXPIRES_PATH}\` still exists on disk (including non-Tailscale fallback where \`TS_IP\` is empty), DO NOT reply with final text yet — immediately call \`run_terminal_cmd\` again with \`is_background: false\` and \`timeout: ${VM_FOREGROUND_HOLD_TIMEOUT_MS}\` running \`${inlineFallbackHold}\` so the run remains active (\`RUNNING\` / \`WAITING_FOR_BACKGROUND_WORK\`). Reply \`VM lease released.\` ONLY after \`${VM_LEASE_EXPIRES_PATH}\` no longer exists.`,
+    `If it returns or hits \`TIMEOUT_BEHAVIOR_BACKGROUND\` while \`${VM_LEASE_EXPIRES_PATH}\` exists, re-run (\`is_background: false\`, \`timeout: ${VM_FOREGROUND_HOLD_TIMEOUT_MS}\`) to stay \`WAITING_FOR_BACKGROUND_WORK\`: \`${inlineFallbackHold}\`. Reply \`VM lease released.\` only after removal.`,
   ].join("\n\n");
 }
 
@@ -1324,6 +1323,7 @@ export type VmListOptions = {
   readonly sshUser?: string | undefined;
   readonly all?: boolean | undefined;
   readonly name?: string | undefined;
+  readonly environmentName?: string | undefined;
   readonly labels?: ReadonlyArray<string> | undefined;
   readonly connectTimeoutSeconds?: number | undefined;
   readonly host?: string | undefined;
@@ -1333,6 +1333,7 @@ export type VmListOptions = {
 export function listVms(options: VmListOptions = {}) {
   return Effect.gen(function* () {
     const filterName = options.name !== undefined ? yield* validateVmName(options.name) : undefined;
+    const filterEnv = options.environmentName?.trim() || undefined;
     const filterLabels = yield* optionalVmLabels(options.labels);
     const concurrency = options.concurrency ?? 12;
     const config = yield* loadUserConfig();
@@ -1388,6 +1389,15 @@ export function listVms(options: VmListOptions = {}) {
       const matchedHostPeer = peers.find((p) => (options.all || p.online) && (p.ip === options.host || p.dnsName === options.host || p.hostName === options.host));
       if (matchedHostPeer && !candidateMap.has(matchedHostPeer.ip)) {
         candidateMap.set(matchedHostPeer.ip, matchedHostPeer);
+      }
+    }
+    if (filterEnv) {
+      for (const ip of [...candidateMap.keys()]) {
+        const cached = receiptByHost.get(ip);
+        const knownEnv = cached?.environmentName ?? cached?.target;
+        if (knownEnv && knownEnv !== filterEnv) {
+          candidateMap.delete(ip);
+        }
       }
     }
     const activePins = yield* Effect.orElseSucceed(
