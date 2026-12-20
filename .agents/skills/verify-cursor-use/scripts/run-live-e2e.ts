@@ -482,10 +482,25 @@ key_re = re.compile(r"""^\\s*(?:export\\s+)?CURSOR_API_KEY\\s*=\\s*["']?(?!\\$|\
 cupd_re = re.compile(r"\\bcupd_[A-Za-z0-9_-]{16,}\\b")
 skip_markers = ${JSON.stringify(DISK_SCAN_SKIP_MARKERS)}
 
+def always_scanned(raw):
+    base = raw.rstrip("/").rsplit("/", 1)[-1]
+    if base == "env.fleet.sh" or base.endswith(".env"):
+        return True
+    stripped = raw.rstrip("/")
+    if stripped in ("/etc/environment", "/tmp", "/dev/shm"):
+        return True
+    if raw.startswith("/tmp/") or raw.startswith("/dev/shm/"):
+        return True
+    probe = raw if raw.endswith("/") else raw + "/"
+    return "/.config/" in probe
+
 def skipped(path):
-    norm = path.replace("\\\\", "/")
-    if not norm.endswith("/"):
-        norm += "/"
+    raw = path.replace("\\\\", "/")
+    if always_scanned(raw):
+        return False
+    if re.search(r"\\.(?:test|spec)\\.[A-Za-z0-9]+$", raw):
+        return True
+    norm = raw if raw.endswith("/") else raw + "/"
     return any(marker in norm for marker in skip_markers)
 
 for root in roots:
@@ -513,6 +528,27 @@ for root in roots:
             hits += 1
 print("HITS=%d" % hits)
 `;
+
+export function diskScanSkipMask(paths: readonly string[]): readonly boolean[] {
+  const markerAt = DISK_SCAN_PY.indexOf("for root in roots:");
+  if (markerAt < 0) throw new Error("disk scan walker is missing");
+  const script = `${DISK_SCAN_PY.slice(0, markerAt)}import json, sys\nprint(json.dumps([bool(skipped(p)) for p in json.loads(sys.argv[1])]))\n`;
+  const result = spawnSync("python3", ["-c", script, JSON.stringify(paths)], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  if (result.status !== 0) {
+    throw new Error((result.stderr || result.error?.message || "disk scan skip probe failed").trim());
+  }
+  const parsed: unknown = JSON.parse(result.stdout);
+  if (!Array.isArray(parsed) || parsed.length !== paths.length) {
+    throw new Error("disk scan skip probe returned an unexpected payload");
+  }
+  return parsed.map((item) => {
+    if (typeof item !== "boolean") throw new Error("disk scan skip probe returned an unexpected payload");
+    return item;
+  });
+}
 
 async function caseA(session: Session): Promise<LiveE2eCase> {
   const started = Date.now();
