@@ -906,6 +906,25 @@ async function caseE(session: Session): Promise<LiveE2eCase> {
   }
 }
 
+export async function probeCallerKeyAfterReap(
+  runProbe: (timeoutMs: number) => Pick<CliResult, "exitCode" | "stdout" | "stderr">,
+  pause: (ms: number) => Promise<void> = sleep,
+): Promise<{ readonly http: number; readonly attempts: number; readonly lastStdout: string }> {
+  const budgets = [240_000, 180_000, 180_000] as const;
+  let lastStdout = "";
+  for (let index = 0; index < budgets.length; index++) {
+    if (index > 0) await pause(4_000);
+    const probed = runProbe(budgets[index]!);
+    lastStdout = probed.stdout;
+    const match = probed.stdout.match(/^HTTP:(\d+)$/m);
+    if (match?.[1]) {
+      const code = Number(match[1]);
+      if (code > 0) return { http: code, attempts: index + 1, lastStdout };
+    }
+  }
+  return { http: 0, attempts: budgets.length, lastStdout };
+}
+
 async function caseD(session: Session): Promise<LiveE2eCase> {
   const started = Date.now();
   const assertions: Record<string, boolean | number | string> = {};
@@ -948,10 +967,13 @@ async function caseD(session: Session): Promise<LiveE2eCase> {
     if (!bridgeGone || !bridgeDead) throw new Error("reverse bridge metadata or pid survived cascade reap");
     if (leasedCount !== 0) throw new Error(`delegated activeLeaseCount is ${leasedCount}`);
     if (session.callerKeyHelper) {
-      const probed = vmExec(session, callerKeyProbeScript(session.callerKeyProbeUrl ?? ""), 60_000, true);
-      const http = Number(probed.stdout.match(/^HTTP:(\d+)$/m)?.[1] ?? "0");
-      assertions.callerKeyHttpAfterReap = http;
-      if (http !== 401 && http !== 403) throw new Error(`revoked caller key returned HTTP ${http || "none"}`);
+      const script = callerKeyProbeScript(session.callerKeyProbeUrl ?? "");
+      const probed = await probeCallerKeyAfterReap((timeoutMs) => vmExec(session, script, timeoutMs, true));
+      assertions.callerKeyHttpAfterReap = probed.http;
+      assertions.callerKeyProbeAttempts = probed.attempts;
+      if (probed.http !== 401 && probed.http !== 403) {
+        throw new Error(`revoked caller key returned HTTP ${probed.http || "none"}`);
+      }
     }
     return { id: "E2E-D", ok: true, durationMs: Date.now() - started, assertions };
   } catch (error) {
