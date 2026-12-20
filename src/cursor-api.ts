@@ -4,6 +4,7 @@ import { Fault } from "./errors.ts";
 import { httpFailure, networkFailure, openCursorResponse, readResponseText, type Method, type ClientOptions } from "./http-boundary.ts";
 import { cursorEvents, type WireEvent } from "./cursor-events.ts";
 import { defaultStateDir, makeQuotaStore } from "./quota.ts";
+import { recordLifecycleEventBestEffort } from "./trace.ts";
 export type { Method } from "./http-boundary.ts";
 
 export class CursorApi extends Context.Service<CursorApi, {
@@ -86,6 +87,10 @@ export function makeCursorApi(options: CursorApiOptions): typeof CursorApi.Servi
         delayMs = computeNetworkRetryDelayMs(networkRetries, retryBaseDelayMs);
         networkRetries++;
       } else if (rateRetry) {
+        recordLifecycleEventBestEffort(undefined, {
+          eventType: "api_retry_429",
+          details: { method, path, attempt, retryAfterSeconds: retryAfter },
+        });
         delayMs = retryAfter !== undefined ? Math.max(250, retryAfter * 1000) : Math.min(8_000, 500 * 2 ** attempt);
       } else {
         delayMs = 250 * 2 ** attempt;

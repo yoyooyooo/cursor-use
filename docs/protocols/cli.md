@@ -19,7 +19,7 @@
 | doctor | 无 | 只读核验 API Key 身份、运行时与能力 |
 | models / repos | 无 | 读取账号模型或可访问 GitHub 仓库 |
 | run | 目标、prompt、--request-id，可选 --pull-artifacts、--archive-on-finish | 一体式幂等发车/续等、非空结果门禁、拉取全部产物并可选完活软归档 |
-| vm up | 目标或 --name/--agent-id/--request-id，可选 --label、--ttl、--timeout（默认 360s，最高 900s）、--verify-agent、--ssh-user、--tailscale-tag | 创建、唤醒或零 Token 热顺延租约锁定的 Linux/macOS 云端 VM（自动探测 `ubuntu`/`lume` 用户并修复 `IDLE` 幻影租约），原子写入 `~/.cursor-use-vm.json` 持久化身份 |
+| vm up | 目标或 --name/--agent-id/--request-id，可选 --label、--ttl、--timeout（默认 360s，最高 900s）、--verify-agent、--ssh-user、--tailscale-tag、--delegate-pool、--max-hours、--no-auto-pin、--rollover-after、--caller-key-label | 创建、唤醒或零 Token 热顺延租约锁定的 Linux/macOS 云端 VM；`--delegate-pool` 仅 Linux 主机且默认自动 pin |
 | vm list | 可选 --name、--label、--concurrency、--tailscale-tag、--ssh-user、--all | 基于 Tailscale Tag 与有界并发多候选用户 SSH 探测零密钥跨机器发现在线云端 VM、逻辑名、标签与四档冻结置信度 |
 | vm exec | 可选 --name/--agent-id/--request-id、--cwd、--detach、--stdin/--stdin-file、--release，`-- <cmd...>` 或 `--command` | 走 Tailscale SSH 零 Token 远程执行命令（支持 `--detach` 后台守护脱钩返回 `remotePid` 及最大 16 MiB 标准输入流透传免落盘），附带 120s 滑动租约续期协程 |
 | vm push / vm pull | `<src> <dst>`，可选 --name/--agent-id/--request-id、--delete | `vm push` 走 `rsync --partial`（瞬态错误最多 3 次自动重试）/scp（需 SSH）；`vm pull` 走 rsync/scp，无 SSH 时支持拉取 `/opt/cursor/artifacts/*` S3 产物 |
@@ -66,7 +66,8 @@
 | artifacts download | --agent-id, --path, --output, --sha256, --max-bytes, --timeout | 下载到新文件，计算并可核对 SHA-256，不覆盖已有文件 |
 | artifacts bundle push / pull | push: --src, --dest, --name, --chunk-mb；pull: --agent-id, --name, --dest, --concurrency | 跨平台非压缩 `90 MiB` POSIX USTAR `.tar.partNN` 流式分卷与并发 SHA-256 校验拉取 |
 | job submit / status / resume / pull / ls / cancel | submit: 目标, --cmd, 可选 --tier, --push, --chunk-mb, --drain-after, --max-epochs | Exit-0 单回合确定性脱机作业执行器、禁自续链安全窗、同 Agent 受控 `job resume` 与校验后归档拉取 |
-| pool acquire / release / status / ls | acquire: --env, --min, --max, --keep-warm, --include-self, --export-descriptor, --format json\|ndjson | 多平台温池原子抢锁捡拾、Linux/macOS 差异化唤醒自愈、`Slot 0` 自算防自锁与无钥槽位描述符导出（`--format ndjson` 仅逐行输出裸 `PoolLifecycleEvent` JSON 事件而不附加 `{ok:true,data:...}` 信封，`--dry-run` 且无 `Slot 0` 时可为空输出，消费方以退出码 `0` 判定成功） |
+| pool acquire / release / status / ls / renew / heartbeat / complete | acquire: --env, --min, --max, --keep-warm, --delegate-pool；renew: --slot-id/--agent-id/--lease-id, --ttl, --recommend-rollover-after | 温池抢锁与零 Token 续租；`pool renew` 在 run age ≥ 22h 时返回 `rolloverRecommended`；`pool complete --pid` 级联回收子租约 |
+| trace | `<selector>`，可选 --limit、--event-type | 按时间顺序读取脱敏后的 `lifecycle_events` 飞行记录 |
 | projects list | 无 | 明确返回 UNSUPPORTED，不返回伪造空列表 |
 
 ## 创建与续派输入
@@ -199,7 +200,7 @@ agents result 省略 --run-id 时选择 latestRunId，并标为 latest-observed�
 ## 0.9.0 扩展契约
 
 - 远端控制面转发：支持 `--host ssh://[user@]host[:port]`、`CURSOR_USE_HOST` 与 `config.json` 的 `host` 字段，优先级为 `--local > --host > CURSOR_USE_HOST > config.host > 本地`。转发时自动流式透传 `--prompt-file`，并对 `job submit --push` / `job pull --out` 使用临时中转目录并在结束时清理。
-- 热池委托 RPC：`cursor-use pool serve` 通过 stdio JSON-RPC 提供受限热池接口；配合 `--delegate-pool <N>`（可选 `--delegate-envs`、`--delegate-endpoint`）为父任务签发 `CURSOR_USE_POOL_TOKEN` 与 `CURSOR_USE_POOL_ENDPOINT`。SQLite `pool_delegations` 仅存哈希值不存原始 `cupd_` 令牌，支持滑动续期、跨租户拒绝（`POOL_DELEGATION_FORBIDDEN`）、配额上限拒绝（`POOL_DELEGATION_QUOTA_EXCEEDED`）与父任务释放级联回收。
+- 热池委托 RPC：`cursor-use pool serve` 通过 stdio JSON-RPC 提供 `acquire/release/status/ls/heartbeat/renew/complete`。`--delegate-pool` 仅允许 Linux 主机、深度为 1，并默认自动 pin。子进程每次读取 `pool-delegation.env`，反向桥自愈后无需重启。`pool renew` 推进租约并在 22h 给出换班提示。
 - 脏工作树守卫与持久化暂存：`vm down --archive` 检测未提交修改与未推送提交（含无远端 `git init` 仓库）并抛出 `VM_DIRTY_WORKTREE`；传入 `--save-bundle <dir>` 可导出可克隆的 `.bundle`、补丁与未提交文件归档。`job.ts` 将暂存目录持久化至 `$HOME/.cursor-use-jobs/$JOB_ID/stage`，打包失败时保留原文件并在 `job_result.json` 记录 `hasBundle: false` 与 `bundleError`。
 - 三系统 Windows 快速失败：识别 `parsedConfiguration.platform: "windows"`（`inboundSsh: false`）后，`pool acquire`、`vm ssh`、`vm exec`、`vm push` 与 `job submit --push` 确定性返回 `UNSUPPORTED` 与 `nextCommand`。瞬态 `GET` `NETWORK_ERROR` 自动重试 2 次，`POST` 零重试。
 - 人性化时长与分节 Skill：时长参数支持 `30m`、`2h`、`23h30m`、`3d` 与整数秒；`config.json` 支持 `quota.pools` 自定义分池规则；`cursor-use skill --section <vm-pool|jobs-artifacts|envs-models|recovery|all>` 按需输出精简手册（主文件 `SKILL.md <= 8000` 字节）。

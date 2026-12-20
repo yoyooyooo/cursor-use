@@ -90,6 +90,14 @@ export const VmPinSchema = Schema.Struct({
   lastAction: Schema.optional(Schema.String),
   rolloverCount: Schema.optional(Schema.Number),
   unpinReason: Schema.optional(Schema.String),
+  callerKeyLabel: Schema.optional(Schema.String),
+  callerKeyTtlSeconds: Schema.optional(Schema.Number),
+  callerKeyExpiresAtEpoch: Schema.optional(Schema.Number),
+  callerKeyActiveLabel: Schema.optional(Schema.String),
+  previousCallerKeyLabel: Schema.optional(Schema.String),
+  previousCallerKeyRevokeAfterEpoch: Schema.optional(Schema.Number),
+  callerKeyHelper: Schema.optional(Schema.String),
+  delegationEphemeralRoot: Schema.optional(Schema.String),
 });
 export type VmPin = typeof VmPinSchema.Type;
 

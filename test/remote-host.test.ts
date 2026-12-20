@@ -97,6 +97,8 @@ describe("remote host forwarding precedence & local-only bypass", () => {
     expect(resolveForwardDecision(["--help"], { configHost: "ssh://cfg-hub" }).shouldForward).toBe(false);
     expect(resolveForwardDecision(["skill", "--section", "vm-pool"], { configHost: "ssh://cfg-hub" }).shouldForward).toBe(false);
     expect(resolveForwardDecision(["run", "--dry-run", "--prompt", "hi"], { configHost: "ssh://cfg-hub" }).shouldForward).toBe(false);
+    expect(resolveForwardDecision(["trace", "slot-1"], { configHost: "ssh://cfg-hub" }).shouldForward).toBe(true);
+    expect(resolveForwardDecision(["pool", "renew", "--slot-id", "slot-1"], { configHost: "ssh://cfg-hub" }).shouldForward).toBe(true);
 
     const pinDecision = resolveForwardDecision(["vm", "pin", "--name", "box", "--host", "100.64.0.10"], {
       env: {},

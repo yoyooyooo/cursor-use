@@ -30,6 +30,12 @@ Use this reference for recovering ambiguous launches, handling busy agents, veri
 - Preserve local copies before teardown with `--save-bundle ./bundles` (git bundle + uncommitted tarball) or `--save-patch ./patches` (git diff + uncommitted tarball).
 - Always keep `WAITING_FOR_BACKGROUND_WORK` runs foreground-held on Cloud VMs; backgrounding the lease-holder command terminates the run and freezes the VM.
 
+## Flight Recorder
+
+- `cursor-use trace <selector> [--limit N] [--event-type <type>]` matches `agent_id`, `vm_name`, `job_id`, `delegation_id`, `request_id`, `slot_id`, or `lease_id` and prints events oldest-first.
+- Secrets shaped like API keys, delegation tokens, and bearer headers are stored as `[REDACTED]`. Rows older than 30 days are pruned on write.
+- `pool renew`, `pool heartbeat`, and `pool complete` forward over `--host ssh://...` the same way as other control-plane commands.
+
 ## Human Durations & Normalized Flags
 
 - All duration flags accept human durations (`30m`, `15m`, `2h`, `23h30m`, `45s`, `3d`) or integer seconds (`1800`).

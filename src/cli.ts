@@ -27,6 +27,7 @@ import { parseOptionalDurationSeconds } from "./duration.ts";
 import * as vmOps from "./vm.ts";
 import * as vmClusterOps from "./vm-cluster.ts";
 import { getEmbeddedSkill, installBundledSkill, resolveBundledSkillPath, uninstallBundledSkill } from "./skill.ts";
+import { traceEvents } from "./trace.ts";
 
 const optionalString = (name: string) => Flag.string(name).pipe(Flag.optional);
 const id = Flag.string("agent-id");
@@ -826,11 +827,19 @@ const poolCommand = Command.make("pool").pipe(
       delegatePool: Flag.integer("delegate-pool").pipe(Flag.optional, Flag.withDescription("Mint a parent-lease-bound delegated pool capability allowing up to <N> (1-32) child VMs with zero CURSOR_API_KEY.")),
       delegateEnvs: optionalString("delegate-envs").pipe(Flag.withDescription("Comma-separated allowed environments for --delegate-pool (defaults to target --env).")),
       delegateEndpoint: optionalString("delegate-endpoint").pipe(Flag.withDescription("Control-plane SSH endpoint (ssh://user@host) for --delegate-pool (defaults to CURSOR_USE_POOL_ENDPOINT or auto-detected Tailscale host).")),
+      noAutoPin: Flag.boolean("no-auto-pin").pipe(Flag.withDescription("Do not automatically pin the master VM when --delegate-pool is set.")),
+      maxHours: Flag.integer("max-hours").pipe(Flag.optional, Flag.withDescription("Auto-pin keep-alive window in hours when --delegate-pool is set (1-720; default 48).")),
+      rolloverAfter: optionalString("rollover-after").pipe(Flag.withDescription("Auto-pin rollover threshold (e.g. 23h30m, 60s; 60-85800s).")),
+      callerKeyLabel: optionalString("caller-key-label").pipe(Flag.withDescription("Stable label for ephemeral caller-key rotation on the delegated master.")),
+      callerKeyTtl: optionalString("caller-key-ttl").pipe(Flag.withDescription("Ephemeral caller-key lifetime (e.g. 24h; minimum 60s).")),
+      callerKeyHelper: optionalString("caller-key-helper").pipe(Flag.withDescription("Executable that implements `mint` and `revoke` for ephemeral caller keys.")),
     }, (args) => Effect.gen(function* () {
       yield* operations.validate(() => {
         assertInput(args.format === "json" || args.format === "ndjson", '--format must be "json" or "ndjson".');
       });
       const ttlSeconds = yield* operations.validate(() => parseDur(args.ttl, "--ttl", 60, 86_400));
+      const rolloverAfterSeconds = yield* operations.validate(() => parseDur(args.rolloverAfter, "--rollover-after", 60, 85_800));
+      const callerKeyTtlSeconds = yield* operations.validate(() => parseDur(args.callerKeyTtl, "--caller-key-ttl", 60, 86_400 * 30));
       const res = yield* poolOps.poolAcquire({
         env: args.env,
         min: args.min,
@@ -851,6 +860,12 @@ const poolCommand = Command.make("pool").pipe(
         delegatePool: optional(args.delegatePool),
         delegateEnvs: optional(args.delegateEnvs),
         delegateEndpoint: optional(args.delegateEndpoint),
+        noAutoPin: args.noAutoPin,
+        maxHours: optional(args.maxHours),
+        rolloverAfterSeconds,
+        callerKeyLabel: optional(args.callerKeyLabel),
+        callerKeyTtlSeconds,
+        callerKeyHelper: optional(args.callerKeyHelper),
       });
       if (args.format === "ndjson") {
         for (const ev of res.events) {
@@ -901,6 +916,35 @@ const poolCommand = Command.make("pool").pipe(
     }))).pipe(Command.withDescription("Release pool lease(s) back to HOT_IDLE/IDLE_WARM or optionally archive.")),
     poolStatusSubcommand("status"),
     poolStatusSubcommand("ls"),
+    Command.make("renew", {
+      slotId: optionalString("slot-id"),
+      agentId: optionalString("agent-id"),
+      ownerId: optionalString("owner-id"),
+      leaseId: optionalString("lease-id"),
+      ttl: optionalString("ttl").pipe(Flag.withDescription("Renewed lease TTL (60-86400s; default 1800s), clamped to the 24h run ceiling.")),
+      recommendRolloverAfter: optionalString("recommend-rollover-after").pipe(Flag.withDescription("Run-age threshold for rolloverRecommended (default 22h / 79200s).")),
+    }, (args) => respond(Effect.gen(function* () {
+      const ttlSeconds = yield* operations.validate(() => parseDur(args.ttl, "--ttl", 60, 86_400));
+      const recommendRolloverAfterSeconds = yield* operations.validate(() => parseDur(args.recommendRolloverAfter, "--recommend-rollover-after", 60, 86_400));
+      return yield* poolOps.poolRenew({
+        slotId: optional(args.slotId),
+        agentId: optional(args.agentId),
+        ownerId: optional(args.ownerId),
+        leaseId: optional(args.leaseId),
+        ttlSeconds,
+        recommendRolloverAfterSeconds,
+      });
+    }))).pipe(Command.withDescription("Renew a child pool lease at 0 LLM tokens and report whether a 22h rollover is recommended.")),
+    Command.make("heartbeat", {
+      pid: Flag.integer("pid").pipe(Flag.optional, Flag.withDescription("Workload PID whose liveness this heartbeat represents.")),
+    }, (args) => respond(poolOps.poolHeartbeat({
+      pid: optional(args.pid),
+    }))).pipe(Command.withDescription("Record a delegated liveness heartbeat and slide the parent delegation TTL.")),
+    Command.make("complete", {
+      pid: Flag.integer("pid").pipe(Flag.optional, Flag.withDescription("Workload PID that exited; triggers cascade reap when watched.")),
+    }, (args) => respond(poolOps.poolComplete({
+      pid: optional(args.pid),
+    }))).pipe(Command.withDescription("Mark a watched workload complete, cascade-reap its child leases, and unpin the parent.")),
     Command.make("serve", {
       bridgeHost: optionalString("bridge-host").pipe(Flag.withDescription("Internal: target parent VM host for reverse loopback RPC bridge.")),
       bridgeUser: optionalString("bridge-user").pipe(Flag.withDescription("Internal: SSH user on parent VM for reverse loopback RPC bridge.")),
@@ -1094,9 +1138,17 @@ const vmCommand = Command.make("vm").pipe(
       delegatePool: Flag.integer("delegate-pool").pipe(Flag.optional, Flag.withDescription("Mint a parent-lease-bound delegated pool capability allowing up to <N> (1-32) child VMs with zero CURSOR_API_KEY.")),
       delegateEnvs: optionalString("delegate-envs").pipe(Flag.withDescription("Comma-separated allowed environments for --delegate-pool (defaults to target --env).")),
       delegateEndpoint: optionalString("delegate-endpoint").pipe(Flag.withDescription("Control-plane SSH endpoint (ssh://user@host) for --delegate-pool (defaults to CURSOR_USE_POOL_ENDPOINT or auto-detected Tailscale host).")),
+      noAutoPin: Flag.boolean("no-auto-pin").pipe(Flag.withDescription("Do not automatically pin the master VM when --delegate-pool is set.")),
+      maxHours: Flag.integer("max-hours").pipe(Flag.optional, Flag.withDescription("Auto-pin keep-alive window in hours when --delegate-pool is set (1-720; default 48).")),
+      rolloverAfter: optionalString("rollover-after").pipe(Flag.withDescription("Auto-pin rollover threshold (e.g. 23h30m or 60s; 60-85800s).")),
+      callerKeyLabel: optionalString("caller-key-label").pipe(Flag.withDescription("Stable label for ephemeral caller-key rotation on the delegated master.")),
+      callerKeyTtl: optionalString("caller-key-ttl").pipe(Flag.withDescription("Ephemeral caller-key lifetime (minimum 60s).")),
+      callerKeyHelper: optionalString("caller-key-helper").pipe(Flag.withDescription("Executable that implements mint and revoke for ephemeral caller keys.")),
     }, (args) => respond(Effect.gen(function* () {
       const ttlSeconds = yield* operations.validate(() => parseDur(args.ttl, "--ttl", 60, 86_400));
       const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
+      const rolloverAfterSeconds = yield* operations.validate(() => parseDur(args.rolloverAfter, "--rollover-after", 60, 85_800));
+      const callerKeyTtlSeconds = yield* operations.validate(() => parseDur(args.callerKeyTtl, "--caller-key-ttl", 60, 86_400 * 30));
       const modelParams = yield* readJson(args.modelParams, Schema.Array(ModelParam));
       const repos = yield* readJson(args.repos, Schema.Array(Schema.Struct({
         url: Schema.String,
@@ -1129,6 +1181,12 @@ const vmCommand = Command.make("vm").pipe(
         delegatePool: optional(args.delegatePool),
         delegateEnvs: optional(args.delegateEnvs),
         delegateEndpoint: optional(args.delegateEndpoint),
+        noAutoPin: args.noAutoPin,
+        maxHours: optional(args.maxHours),
+        rolloverAfterSeconds,
+        callerKeyLabel: optional(args.callerKeyLabel),
+        callerKeyTtlSeconds,
+        callerKeyHelper: optional(args.callerKeyHelper),
       });
     }))).pipe(Command.withDescription("Launch, wake, or 0-token hot-extend a lease-locked Cloud VM against the 15m Firecracker freeze.")),
     Command.make("list", {
@@ -1371,6 +1429,15 @@ const command = rootCommand.pipe(
   Command.withSubcommands([
     skillCommand,
     Command.make("capabilities", {}, () => respond(Effect.succeed(operations.capabilities))),
+    Command.make("trace", {
+      selector: Argument.string("selector").pipe(Argument.withDescription("Match agent, VM name, job, delegation, request, slot, or lease id.")),
+      limit: Flag.integer("limit").pipe(Flag.optional, Flag.withDescription("Maximum events to return (1-5000; default 200).")),
+      eventType: optionalString("event-type").pipe(Flag.withDescription("Filter to one lifecycle event type.")),
+    }, (args) => respond(traceEvents({
+      selector: args.selector,
+      limit: optional(args.limit),
+      eventType: optional(args.eventType),
+    }))).pipe(Command.withDescription("Print the redacted append-only lifecycle flight recorder for one selector.")),
     Command.make("doctor", {}, () => respond(Effect.gen(function* () { return { identity: yield* operations.whoami(), runtime: { bun: Bun.version, version }, capabilities: operations.capabilities }; }))),
     Command.make("models", {}, () => respond(operations.models())),
     Command.make("repos", {}, () => respond(operations.repositories())),

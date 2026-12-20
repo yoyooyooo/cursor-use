@@ -1,13 +1,14 @@
 import { Database } from "bun:sqlite";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type AddressInfo } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { Effect, Schedule } from "effect";
 import { assertInput, Fault, redact } from "./errors.ts";
 import { defaultStateDir } from "./quota.ts";
+import { recordLifecycleEventBestEffort } from "./trace.ts";
 
 export const POOL_RPC_SCHEMA = "cursor-use.pool.rpc.v1" as const;
 export const POOL_RPC_MAX_REQUEST_BYTES = 64 * 1024;
@@ -21,7 +22,7 @@ export const DELEGATION_TOKEN_PREFIX = "cupd_";
 export const DELEGATION_ID_PREFIX = "dlg_";
 export const DELEGATION_OWNER_PREFIX = "delegated:";
 
-export const POOL_RPC_METHODS = ["acquire", "release", "status", "ls", "heartbeat"] as const;
+export const POOL_RPC_METHODS = ["acquire", "release", "status", "ls", "heartbeat", "renew", "complete"] as const;
 export type PoolRpcMethod = (typeof POOL_RPC_METHODS)[number];
 
 export type PoolDelegationRecord = {
@@ -38,6 +39,7 @@ export type PoolDelegationRecord = {
   readonly revokedAtMs?: number | undefined;
   readonly lastRenewedAtMs: number;
   readonly createdAt: string;
+  readonly endpoint?: string | undefined;
 };
 
 export type DelegationPublicInfo = {
@@ -112,10 +114,94 @@ export function mintDelegationId(): string {
   return `${DELEGATION_ID_PREFIX}${randomBytes(8).toString("hex")}`;
 }
 
+const DELEGATION_ENV_FALLBACK_PATHS = [
+  "/dev/shm/cursor-slot/pool-delegation.env",
+  "/tmp/cursor-use-delegation/pool-delegation.env",
+] as const;
+
+function parseDelegationEnvText(text: string): { readonly token?: string | undefined; readonly endpoint?: string | undefined } {
+  let token: string | undefined;
+  let endpoint: string | undefined;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const matched = line.match(/^(?:export\s+)?(CURSOR_USE_POOL_TOKEN|CURSOR_USE_POOL_ENDPOINT)=(.+)$/);
+    if (!matched) continue;
+    let value = matched[2]!.trim();
+    if ((value.startsWith("'") && value.endsWith("'")) || (value.startsWith('"') && value.endsWith('"'))) {
+      value = value.slice(1, -1);
+    }
+    if (matched[1] === "CURSOR_USE_POOL_TOKEN" && value.length > 0) token = value;
+    if (matched[1] === "CURSOR_USE_POOL_ENDPOINT" && value.length > 0) endpoint = value;
+  }
+  return {
+    ...(token ? { token } : {}),
+    ...(endpoint ? { endpoint } : {}),
+  };
+}
+
+function readRegularDelegationEnvFile(path: string): { readonly token?: string | undefined; readonly endpoint?: string | undefined } | undefined {
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink() || !st.isFile()) return undefined;
+    accessSync(path, constants.R_OK);
+    return parseDelegationEnvText(readFileSync(path, "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Prefer the on-disk pool-delegation.env (healed reverse-bridge port) over a stale process.env.
+ * Explicit CURSOR_USE_POOL_ENV_FILE wins, then the well-known ephemeral paths, then process env.
+ */
+export function resolveDelegationEnvCredentials(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): {
+  readonly token?: string | undefined;
+  readonly endpoint?: string | undefined;
+  readonly source: "file" | "env";
+  readonly envFile?: string | undefined;
+} {
+  const candidates: string[] = [];
+  const explicit = env.CURSOR_USE_POOL_ENV_FILE?.trim();
+  if (explicit) candidates.push(explicit);
+  for (const fallback of DELEGATION_ENV_FALLBACK_PATHS) {
+    if (!candidates.includes(fallback)) candidates.push(fallback);
+  }
+  for (const path of candidates) {
+    const parsed = readRegularDelegationEnvFile(path);
+    if (!parsed) continue;
+    const token = parsed.token || env.CURSOR_USE_POOL_TOKEN?.trim() || undefined;
+    const endpoint = parsed.endpoint || env.CURSOR_USE_POOL_ENDPOINT?.trim() || undefined;
+    if (!token && !endpoint) continue;
+    return {
+      ...(token ? { token } : {}),
+      ...(endpoint ? { endpoint } : {}),
+      source: "file",
+      envFile: path,
+    };
+  }
+  const token = env.CURSOR_USE_POOL_TOKEN?.trim() || undefined;
+  const endpoint = env.CURSOR_USE_POOL_ENDPOINT?.trim() || undefined;
+  return {
+    ...(token ? { token } : {}),
+    ...(endpoint ? { endpoint } : {}),
+    source: "env",
+  };
+}
+
 export function isDelegationProxyEnvActive(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
-  const token = env.CURSOR_USE_POOL_TOKEN?.trim();
-  const endpoint = env.CURSOR_USE_POOL_ENDPOINT?.trim();
-  return Boolean(token && endpoint);
+  const creds = resolveDelegationEnvCredentials(env);
+  return Boolean(creds.token && creds.endpoint);
+}
+
+export function readActiveDelegationCredentials(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): { readonly token: string; readonly endpoint: string } | undefined {
+  const creds = resolveDelegationEnvCredentials(env);
+  if (!creds.token || !creds.endpoint) return undefined;
+  return { token: creds.token, endpoint: creds.endpoint };
 }
 
 export function shellQuoteDelegation(value: string): string {
@@ -273,6 +359,21 @@ export function parseSshEndpoint(endpoint: string): {
   return { ...(user ? { user } : {}), host, ...(port !== undefined ? { port } : {}) };
 }
 
+export function assertDelegatedLinuxMaster(input: { readonly windows: boolean; readonly macos: boolean }): void {
+  if (input.windows || input.macos) {
+    throw new Fault({
+      code: "UNSUPPORTED_DELEGATION_PLATFORM",
+      message: "Cross-day --delegate-pool Slot-0 masters are only supported on Linux environments.",
+    });
+  }
+}
+
+export function delegationParamsIncludeNestedPool(value: unknown): boolean {
+  return value === true
+    || (typeof value === "number" && value > 0)
+    || (typeof value === "string" && value.trim().length > 0 && value.trim() !== "0");
+}
+
 export function validateDelegatePoolOptions(input: {
   readonly delegatePool: number;
   readonly delegateEnvs?: string | ReadonlyArray<string> | undefined;
@@ -329,6 +430,7 @@ type DelegationRow = {
   revoked_at_ms: number | null;
   last_renewed_at_ms: number;
   created_at: string;
+  endpoint: string | null;
 };
 
 function rowToDelegation(row: DelegationRow): PoolDelegationRecord {
@@ -355,6 +457,7 @@ function rowToDelegation(row: DelegationRow): PoolDelegationRecord {
     ...(row.revoked_at_ms !== null ? { revokedAtMs: row.revoked_at_ms } : {}),
     lastRenewedAtMs: row.last_renewed_at_ms,
     createdAt: row.created_at,
+    ...(row.endpoint ? { endpoint: row.endpoint } : {}),
   };
 }
 
@@ -417,6 +520,10 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
       CREATE INDEX IF NOT EXISTS idx_pool_delegation_res_dlg
         ON pool_delegation_reservations(delegation_id, expires_at_ms);
     `);
+    const columns = db.query<{ name: string }, []>("PRAGMA table_info(pool_delegations)").all();
+    if (!columns.some((column) => column.name === "endpoint")) {
+      db.exec("ALTER TABLE pool_delegations ADD COLUMN endpoint TEXT");
+    }
   };
 
   const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> => Effect.acquireUseRelease(
@@ -479,8 +586,8 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
         INSERT INTO pool_delegations (
           delegation_id, token_hash, parent_agent_id, parent_lease_id, owner_id,
           max_vms, allowed_envs_json, sliding_ttl_seconds, hard_expires_at_ms,
-          expires_at_ms, revoked_at_ms, last_renewed_at_ms, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+          expires_at_ms, revoked_at_ms, last_renewed_at_ms, created_at, endpoint
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
       `).run(
         delegationId,
         tokenHash,
@@ -494,6 +601,7 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
         expiresAtMs,
         nowMs,
         createdAt,
+        input.endpoint,
       );
 
       const saved = rowToDelegation(
@@ -552,12 +660,17 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
       readonly parentAgentId?: string | undefined;
       readonly parentLeaseId?: string | undefined;
       readonly extendHardCeilingSeconds?: number | undefined;
+      readonly allowExpiredIfNotRevoked?: boolean | undefined;
       readonly nowMs?: number | undefined;
     }): Effect.Effect<ReadonlyArray<PoolDelegationRecord>, Fault> => using((db) => db.transaction(() => {
       if (!input.parentAgentId && !input.parentLeaseId) return [];
       const nowMs = input.nowMs ?? Date.now();
-      const clauses = ["revoked_at_ms IS NULL", "expires_at_ms > ?"];
-      const params: Array<string | number> = [nowMs];
+      const clauses = ["revoked_at_ms IS NULL"];
+      const params: Array<string | number> = [];
+      if (!input.allowExpiredIfNotRevoked) {
+        clauses.push("expires_at_ms > ?");
+        params.push(nowMs);
+      }
       if (input.parentAgentId && input.parentLeaseId) {
         clauses.push("(parent_agent_id = ? OR parent_lease_id = ?)");
         params.push(input.parentAgentId, input.parentLeaseId);
@@ -630,23 +743,31 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
       readonly parentAgentId?: string | undefined;
       readonly parentLeaseId?: string | undefined;
       readonly nowMs?: number | undefined;
-    }): Effect.Effect<ReadonlyArray<PoolDelegationRecord>, Fault> => using((db) => db.transaction(() => {
-      if (!input.parentAgentId && !input.parentLeaseId) return [];
-      const nowMs = input.nowMs ?? Date.now();
+      readonly includeExpired?: boolean | undefined;
+    } | string): Effect.Effect<ReadonlyArray<PoolDelegationRecord>, Fault> => using((db) => db.transaction(() => {
+      const normalized = typeof input === "string" ? { parentAgentId: input } : input;
+      if (!normalized.parentAgentId && !normalized.parentLeaseId) return [];
+      const nowMs = normalized.nowMs ?? Date.now();
       const orClauses: string[] = [];
       const params: Array<string | number> = [];
-      if (input.parentAgentId) {
+      if (normalized.parentAgentId) {
         orClauses.push("parent_agent_id = ?");
-        params.push(input.parentAgentId);
+        params.push(normalized.parentAgentId);
       }
-      if (input.parentLeaseId) {
+      if (normalized.parentLeaseId) {
         orClauses.push("parent_lease_id = ?");
-        params.push(input.parentLeaseId);
+        params.push(normalized.parentLeaseId);
       }
-      params.push(nowMs);
+      const expirySql = normalized.includeExpired ? "" : " AND expires_at_ms > ?";
+      if (!normalized.includeExpired) params.push(nowMs);
       return db.query<DelegationRow, Array<string | number>>(
-        `SELECT * FROM pool_delegations WHERE revoked_at_ms IS NULL AND (${orClauses.join(" OR ")}) AND expires_at_ms > ?`,
+        `SELECT * FROM pool_delegations WHERE revoked_at_ms IS NULL AND (${orClauses.join(" OR ")})${expirySql}`,
       ).all(...params).map(rowToDelegation);
+    }).immediate()),
+
+    updateEndpoint: (delegationId: string, endpoint: string): Effect.Effect<void, Fault> => using((db) => db.transaction(() => {
+      const validated = validatePoolDelegationEndpoint(endpoint);
+      db.query("UPDATE pool_delegations SET endpoint = ? WHERE delegation_id = ?").run(validated, delegationId);
     }).immediate()),
 
     bindParent: (input: {
@@ -722,17 +843,45 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
   };
 }
 
+export function buildDelegationEndpointHealScript(ephemeralRoot: string, endpoint: string): string {
+  const root = shellQuoteDelegation(ephemeralRoot);
+  const quotedEndpoint = shellQuoteDelegation(endpoint);
+  return [
+    "set -eu",
+    "umask 077",
+    `EPHEM=${root}`,
+    'if [ -L "$EPHEM" ]; then echo "refusing symlinked ephemeral root" >&2; exit 2; fi',
+    'mkdir -p -m 0700 "$EPHEM"',
+    'ENV_FILE="$EPHEM/pool-delegation.env"',
+    'if [ -L "$ENV_FILE" ]; then echo "refusing symlinked pool-delegation.env" >&2; exit 2; fi',
+    'TOKEN=""',
+    'if [ -f "$ENV_FILE" ]; then',
+    "  TOKEN=$(sed -n 's/^export CURSOR_USE_POOL_TOKEN=//p; s/^CURSOR_USE_POOL_TOKEN=//p' \"$ENV_FILE\" | tail -n 1 | tr -d \"'\\\"\")",
+    "fi",
+    'TMP="$ENV_FILE.tmp.$$"',
+    "{",
+    "  printf 'unset CURSOR_API_KEY\\n'",
+    '  if [ -n "$TOKEN" ]; then printf \'export CURSOR_USE_POOL_TOKEN=%s\\n\' "$TOKEN"; fi',
+    `  printf 'export CURSOR_USE_POOL_ENDPOINT=%s\\n' ${quotedEndpoint}`,
+    "  printf 'export CURSOR_USE_POOL_ENV_FILE=%s\\n' \"$ENV_FILE\"",
+    '} > "$TMP"',
+    'chmod 0600 "$TMP"',
+    'mv -f "$TMP" "$ENV_FILE"',
+  ].join("\n");
+}
+
 export function buildPoolDelegationInjectScript(options: {
   readonly rawToken: string;
   readonly endpoint: string;
   readonly ephemeralRoot?: string | undefined;
   readonly startHeartbeat?: boolean | undefined;
   readonly heartbeatIntervalSeconds?: number | undefined;
+  readonly watchPid?: number | undefined;
 }): string {
   const ephemExpr = options.ephemeralRoot
     ? shellQuoteDelegation(options.ephemeralRoot)
     : `"\${CURSOR_USE_EPHEM_ROOT:-/dev/shm/cursor-slot}"`;
-  const intervalSec = Math.max(30, Math.min(600, options.heartbeatIntervalSeconds ?? 120));
+  const intervalSec = Math.max(5, Math.min(600, options.heartbeatIntervalSeconds ?? 60));
   const lines = [
     "set -e",
     "umask 077",
@@ -745,8 +894,10 @@ export function buildPoolDelegationInjectScript(options: {
     'ENV_FILE="$EPHEM_DIR/pool-delegation.env"',
     'TMP_FILE="${ENV_FILE}.tmp.$$"',
     "{",
+    "  printf 'unset CURSOR_API_KEY\\n'",
     `  printf 'export CURSOR_USE_POOL_TOKEN=%s\\n' ${shellQuoteDelegation(options.rawToken)}`,
     `  printf 'export CURSOR_USE_POOL_ENDPOINT=%s\\n' ${shellQuoteDelegation(options.endpoint)}`,
+    "  printf 'export CURSOR_USE_POOL_ENV_FILE=%s\\n' \"$ENV_FILE\"",
     '} > "$TMP_FILE"',
     'chmod 0600 "$TMP_FILE"',
     'mv -f "$TMP_FILE" "$ENV_FILE"',
@@ -760,6 +911,12 @@ export function buildPoolDelegationInjectScript(options: {
     '  printf \'\\n%s\\n\' "$SOURCE_LINE" >> "$CFG_ENV"',
     "fi",
   ];
+  if (options.watchPid !== undefined && Number.isInteger(options.watchPid) && options.watchPid > 1) {
+    lines.push(
+      `printf '%s\\n' ${shellQuoteDelegation(String(options.watchPid))} > "$EPHEM_DIR/workload.pid"`,
+      'chmod 0600 "$EPHEM_DIR/workload.pid"',
+    );
+  }
   if (options.startHeartbeat !== false && (options.endpoint.startsWith("ssh://") || options.endpoint.startsWith("tcp://"))) {
     lines.push(
       'HB_PID_FILE="$EPHEM_DIR/pool-heartbeat.pid"',
@@ -774,14 +931,56 @@ export function buildPoolDelegationInjectScript(options: {
       "export PATH",
       `INTERVAL=${intervalSec}`,
       'ENV_FILE="$1"',
+      'EPHEM_DIR=$(dirname "$ENV_FILE")',
       'while [ -f "$ENV_FILE" ]; do',
-      `  sleep "$INTERVAL" || exit 0`,
-      '  [ -f "$ENV_FILE" ] || exit 0',
+      '  if [ -f "$EPHEM_DIR/rollover-in-progress" ]; then',
+      '    sleep "$INTERVAL" || exit 0',
+      "    continue",
+      "  fi",
       '  . "$ENV_FILE"',
       '  if [ -z "${CURSOR_USE_POOL_TOKEN:-}" ] || [ -z "${CURSOR_USE_POOL_ENDPOINT:-}" ]; then exit 0; fi',
-      '  if command -v cursor-use >/dev/null 2>&1; then',
-      '    cursor-use pool status --no-sync --json >/dev/null 2>&1 || true',
+      '  WATCH_PID=""',
+      '  if [ -f "$EPHEM_DIR/workload.pid" ]; then',
+      '    WATCH_PID=$(tr -dc "0-9" < "$EPHEM_DIR/workload.pid" 2>/dev/null || true)',
       "  fi",
+      '  if [ -n "$WATCH_PID" ]; then',
+      '    if ! kill -0 "$WATCH_PID" 2>/dev/null; then',
+      '      cursor-use pool complete --pid "$WATCH_PID" --json >/dev/null 2>&1 || true',
+      '      rm -f "$ENV_FILE" "$EPHEM_DIR/workload.pid"',
+      "      exit 0",
+      "    fi",
+      "  fi",
+      '  cursor-use pool heartbeat --pid "${WATCH_PID:-}" --json >/dev/null 2>&1 || cursor-use pool status --no-sync --json >/dev/null 2>&1 || true',
+      '  if [ -f /tmp/cursor-use-lease.expires ] && [ ! -L /tmp/cursor-use-lease.expires ]; then',
+      '    STARTED_AT=0',
+      '    if [ -f /tmp/cursor-use-lease.json ] && [ ! -L /tmp/cursor-use-lease.json ]; then',
+      '      if command -v python3 >/dev/null 2>&1; then',
+      "        STARTED_AT=$(python3 -c 'import json; print(int(json.load(open(\"/tmp/cursor-use-lease.json\")).get(\"startedAtEpoch\") or 0))' 2>/dev/null || echo 0)",
+      "      else",
+      `        STARTED_AT=$(sed -n 's/.*"startedAtEpoch":\\([0-9][0-9]*\\).*/\\1/p' /tmp/cursor-use-lease.json 2>/dev/null | head -n 1)`,
+      "      fi",
+      "    fi",
+      '    if ! printf "%s" "$STARTED_AT" | grep -Eq "^[0-9]+$"; then STARTED_AT=0; fi',
+      '    NOW=$(date +%s)',
+      '    CAND_EXP=$((NOW + 1800))',
+      '    if [ "$STARTED_AT" -gt 0 ]; then',
+      '      MAX_EXP=$((STARTED_AT + 84300))',
+      '      if [ "$CAND_EXP" -gt "$MAX_EXP" ]; then CAND_EXP=$MAX_EXP; fi',
+      "    fi",
+      '    if [ -f "$EPHEM_DIR/rollover-cap.epoch" ] && [ ! -L "$EPHEM_DIR/rollover-cap.epoch" ]; then',
+      '      CAP=$(tr -dc "0-9" < "$EPHEM_DIR/rollover-cap.epoch" 2>/dev/null || true)',
+      '      if [ -n "$CAP" ] && [ "$CAND_EXP" -gt "$CAP" ]; then CAND_EXP=$CAP; fi',
+      "    fi",
+      '    CUR=$(tr -dc "0-9" < /tmp/cursor-use-lease.expires 2>/dev/null || true)',
+      '    if [ -n "$CUR" ] && [ "$CAND_EXP" -gt "$CUR" ]; then',
+      '      TMP_EXP="/tmp/cursor-use-lease.expires.tmp.$$"',
+      '      umask 077',
+      '      printf \'%s\\n\' "$CAND_EXP" > "$TMP_EXP"',
+      '      chmod 0600 "$TMP_EXP"',
+      '      mv -f "$TMP_EXP" /tmp/cursor-use-lease.expires',
+      "    fi",
+      "  fi",
+      '  sleep "$INTERVAL" || exit 0',
       "done",
       "__CU_HB_EOF__",
       'chmod 0700 "$HB_SCRIPT"',
@@ -1037,6 +1236,21 @@ export type PoolServeDeps<R = never> = {
     readonly host?: string | undefined;
     readonly dnsName?: string | undefined;
   }>, Fault>;
+  readonly renew?: ((params: {
+    readonly slotId?: string | undefined;
+    readonly agentId?: string | undefined;
+    readonly ownerId: string;
+    readonly leaseId?: string | undefined;
+    readonly ttlSeconds?: number | undefined;
+    readonly recommendRolloverAfterSeconds?: number | undefined;
+    readonly enforceDelegatedOwner: true;
+  }) => Effect.Effect<unknown, Fault, R>) | undefined;
+  readonly complete?: ((params: {
+    readonly delegationId: string;
+    readonly ownerId: string;
+    readonly parentAgentId?: string | undefined;
+    readonly pid?: number | undefined;
+  }) => Effect.Effect<unknown, Fault, R>) | undefined;
 };
 
 export function handlePoolRpcRequest<R = never>(
@@ -1104,6 +1318,14 @@ export function handlePoolRpcRequest<R = never>(
     const delegation = authRes.success;
 
     if (method === "heartbeat") {
+      const pid = typeof params.pid === "number" && Number.isInteger(params.pid) ? params.pid : undefined;
+      recordLifecycleEventBestEffort(deps.stateDir, {
+        eventType: "liveness_intent",
+        createdAtMs: nowMs,
+        delegationId: delegation.delegationId,
+        agentId: delegation.parentAgentId,
+        details: { state: "heartbeat", ...(pid !== undefined ? { pid } : {}), renewed: true },
+      });
       return {
         ok: true,
         data: {
@@ -1115,8 +1337,63 @@ export function handlePoolRpcRequest<R = never>(
           expiresAt: new Date(delegation.expiresAtMs).toISOString(),
           hardExpiresAt: new Date(delegation.hardExpiresAtMs).toISOString(),
           renewed: true,
+          ...(pid !== undefined ? { pid } : {}),
         },
       } satisfies PoolRpcResponse;
+    }
+
+    if (method === "renew") {
+      if (!deps.renew) {
+        return { ok: false, error: { code: "INVALID_INPUT", message: "pool.renew is not available on this server." } } satisfies PoolRpcResponse;
+      }
+      const requestedOwner = typeof params.ownerId === "string" ? params.ownerId.trim() : undefined;
+      if (requestedOwner && requestedOwner !== delegation.ownerId) {
+        return {
+          ok: false,
+          error: {
+            code: "POOL_DELEGATION_FORBIDDEN",
+            message: "Delegated pool clients may only renew leases owned by their own delegation.",
+          },
+        } satisfies PoolRpcResponse;
+      }
+      const renewRes = yield* Effect.result(deps.renew({
+        slotId: typeof params.slotId === "string" ? params.slotId : undefined,
+        agentId: typeof params.agentId === "string" ? params.agentId : undefined,
+        leaseId: typeof params.leaseId === "string" ? params.leaseId : undefined,
+        ownerId: delegation.ownerId,
+        ttlSeconds: typeof params.ttlSeconds === "number" ? params.ttlSeconds : undefined,
+        recommendRolloverAfterSeconds: typeof params.recommendRolloverAfterSeconds === "number"
+          ? params.recommendRolloverAfterSeconds
+          : undefined,
+        enforceDelegatedOwner: true,
+      }));
+      if (renewRes._tag === "Failure") {
+        return {
+          ok: false,
+          error: { code: renewRes.failure.code, message: renewRes.failure.message },
+        } satisfies PoolRpcResponse;
+      }
+      return { ok: true, data: renewRes.success } satisfies PoolRpcResponse;
+    }
+
+    if (method === "complete") {
+      if (!deps.complete) {
+        return { ok: false, error: { code: "INVALID_INPUT", message: "pool.complete is not available on this server." } } satisfies PoolRpcResponse;
+      }
+      const pid = typeof params.pid === "number" && Number.isInteger(params.pid) ? params.pid : undefined;
+      const doneRes = yield* Effect.result(deps.complete({
+        delegationId: delegation.delegationId,
+        ownerId: delegation.ownerId,
+        parentAgentId: delegation.parentAgentId,
+        pid,
+      }));
+      if (doneRes._tag === "Failure") {
+        return {
+          ok: false,
+          error: { code: doneRes.failure.code, message: doneRes.failure.message },
+        } satisfies PoolRpcResponse;
+      }
+      return { ok: true, data: doneRes.success } satisfies PoolRpcResponse;
     }
 
     if (method === "status" || method === "ls") {
@@ -1151,6 +1428,15 @@ export function handlePoolRpcRequest<R = never>(
     }
 
     if (method === "acquire") {
+      if (delegationParamsIncludeNestedPool(params.delegatePool)) {
+        return {
+          ok: false,
+          error: {
+            code: "POOL_DELEGATION_FORBIDDEN",
+            message: "Nested --delegate-pool inside a delegated VM is forbidden (depth=1 invariant).",
+          },
+        } satisfies PoolRpcResponse;
+      }
       const envName = typeof params.env === "string" ? params.env.trim() : "";
       if (!envName) {
         return { ok: false, error: { code: "INVALID_INPUT", message: "pool.acquire requires params.env." } } satisfies PoolRpcResponse;
@@ -1378,8 +1664,10 @@ export function buildDelegationEnvSnippetForPrompt(rawToken: string, endpoint: s
     `DELEG_ENV="\${CURSOR_USE_EPHEM_ROOT:-/tmp/cursor-use-delegation}/pool-delegation.env"`,
     'mkdir -p -m 0700 "$(dirname "$DELEG_ENV")"',
     "{",
+    "  printf 'unset CURSOR_API_KEY\\n'",
     `  printf 'export CURSOR_USE_POOL_TOKEN=%s\\n' ${shellQuoteDelegation(rawToken)}`,
     `  printf 'export CURSOR_USE_POOL_ENDPOINT=%s\\n' ${shellQuoteDelegation(endpoint)}`,
+    "  printf 'export CURSOR_USE_POOL_ENV_FILE=%s\\n' \"$DELEG_ENV\"",
     '} > "$DELEG_ENV"',
     'chmod 0600 "$DELEG_ENV"',
     '. "$DELEG_ENV"',
@@ -1403,6 +1691,56 @@ type ReverseBridgeMetadata = {
 };
 
 const activeLocalBridgeShutdowns = new Map<string, () => void>();
+
+export function isPidAlive(pid: number | undefined): boolean {
+  if (pid === undefined || !Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function probeLoopbackTcp(port: number, timeoutMs = 250): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+      resolve(false);
+      return;
+    }
+    const socket = createConnection({ host: "127.0.0.1", port });
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      try { socket.destroy(); } catch { /* ignore */ }
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+  });
+}
+
+export function readReverseBridgeMetadata(stateDir: string, delegationId: string): ReverseBridgeMetadata | undefined {
+  if (!/^dlg_[a-f0-9]{8,64}$/.test(delegationId)) return undefined;
+  const metaPath = join(stateDir, "bridges", `${delegationId}.json`);
+  try {
+    if (!existsSync(metaPath) || lstatSync(metaPath).isSymbolicLink()) return undefined;
+    return JSON.parse(readFileSync(metaPath, "utf8")) as ReverseBridgeMetadata;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A bridge is healthy only when both the daemon and the ssh -R child are alive and the local port accepts. */
+export async function isReverseBridgeHealthy(meta: ReverseBridgeMetadata | undefined): Promise<boolean> {
+  if (!meta?.ok) return false;
+  if (!isPidAlive(meta.bridgePid) || !isPidAlive(meta.sshPid)) return false;
+  if (typeof meta.localPort !== "number") return false;
+  return probeLoopbackTcp(meta.localPort);
+}
 
 function ensureSafeBridgesDir(stateDir: string): string {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -1508,6 +1846,17 @@ export function startReversePoolBridge(input: {
             if (!parsed.ok || !parsed.endpoint) {
               throw new Error(parsed.error || "Reverse loopback pool bridge failed to establish SSH -R forward.");
             }
+            recordLifecycleEventBestEffort(input.stateDir, {
+              eventType: "bridge_spawn",
+              delegationId: input.delegationId,
+              details: {
+                endpoint: parsed.endpoint,
+                bridgePid: parsed.bridgePid ?? child.pid ?? 0,
+                sshPid: parsed.sshPid,
+                localPort: parsed.localPort,
+                remotePort: parsed.remotePort,
+              },
+            });
             return {
               endpoint: parsed.endpoint,
               bridgePid: parsed.bridgePid ?? child.pid ?? 0,

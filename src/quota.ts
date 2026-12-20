@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Context, Effect, Layer, Schedule } from "effect";
 import { tryLoadQuotaConfigSync, type QuotaPoolConfig, type UserConfig } from "./config.ts";
 import { assertInput, Fault } from "./errors.ts";
+import { recordLifecycleEventBestEffort } from "./trace.ts";
 import type { ModelSelectionPlan, ResolvedCandidate } from "./model-roles.ts";
 
 export const QUOTA_BAR_IDS = ["bar1", "bar2"] as const;
@@ -447,8 +448,14 @@ export function makeQuotaStore(directory: string, config: QuotaLimitsConfig = {}
           trip_count = quota_bars.trip_count + 1,
           updated_at = excluded.updated_at
       `).run(input.bar, nowMs, cooldownUntilMs, input.errorCode ?? "quota_exceeded", input.modelId ?? null, nowIso);
-      return buildReport(db, nowMs);
-    }).immediate()),
+      return { report: buildReport(db, nowMs), cooldownSec };
+    }).immediate()).pipe(Effect.map(({ report, cooldownSec }) => {
+      recordLifecycleEventBestEffort(directory, {
+        eventType: "quota_bar_trip",
+        details: { bar: input.bar, cooldownSeconds: cooldownSec, errorCode: input.errorCode, modelId: input.modelId },
+      });
+      return report;
+    })),
     recordSuccess: (bar, modelId, startedAtMs, nowMs = Date.now()) => using((db) => db.transaction(() => {
       const nowIso = new Date(nowMs).toISOString();
       const cutoffMs = startedAtMs ?? nowMs;

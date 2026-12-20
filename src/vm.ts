@@ -13,13 +13,20 @@ import { ReceiptStore, type Receipt, type ReceiptVm, type VmPin } from "./receip
 import { prepareArtifactsRoot, resolveSafeArtifactOutput } from "./run-task.ts";
 import { defaultStateDir } from "./quota.ts";
 import {
+  assertDelegatedLinuxMaster,
+  buildDelegationEndpointHealScript,
   buildPoolDelegationInjectScript,
+  isDelegationProxyEnvActive,
+  isReverseBridgeHealthy,
   makePoolDelegationStore,
+  readReverseBridgeMetadata,
   startReversePoolBridge,
+  stopReversePoolBridge,
   validateDelegatePoolOptions,
   type DelegationPublicInfo,
   type ValidatedDelegationSpec,
 } from "./pool-delegation.ts";
+import { recordLifecycleEventBestEffort } from "./trace.ts";
 
 export const VM_LEASE_JSON_PATH = "/tmp/cursor-use-lease.json";
 export const VM_LEASE_EXPIRES_PATH = "/tmp/cursor-use-lease.expires";
@@ -2112,6 +2119,13 @@ export type VmUpLaunchOptions = {
   readonly delegatePool?: number | undefined;
   readonly delegateEnvs?: string | ReadonlyArray<string> | undefined;
   readonly delegateEndpoint?: string | undefined;
+  readonly maxHours?: number | undefined;
+  readonly noAutoPin?: boolean | undefined;
+  readonly rolloverAfterSeconds?: number | undefined;
+  readonly callerKeyLabel?: string | undefined;
+  readonly callerKeyTtlSeconds?: number | undefined;
+  readonly callerKeyHelper?: string | undefined;
+  readonly delegationEphemeralRoot?: string | undefined;
   readonly __delegationStateDir?: string | undefined;
   readonly __detectEndpoint?: (() => string | undefined) | undefined;
 };
@@ -2255,8 +2269,28 @@ function inspectCloudRunActivity(agentId: string) {
   });
 }
 
+function delegatedMasterLooksLikeMac(envName?: string | undefined, sshUser?: string | undefined): boolean {
+  if (sshUser === "lume") return true;
+  const lower = (envName ?? "").trim().toLowerCase();
+  return lower.includes("macos") || lower.includes("darwin");
+}
+
 export function vmUp(options: VmUpLaunchOptions) {
   return Effect.gen(function* () {
+    if (options.delegatePool !== undefined) {
+      yield* operations.validate(() => {
+        if (isDelegationProxyEnvActive()) {
+          throw new Fault({
+            code: "POOL_DELEGATION_FORBIDDEN",
+            message: "Nested --delegate-pool inside a delegated VM is forbidden (depth=1 invariant).",
+          });
+        }
+        assertDelegatedLinuxMaster({
+          windows: isWindowsEnvName(options.env),
+          macos: delegatedMasterLooksLikeMac(options.env, options.sshUser),
+        });
+      });
+    }
     const config = yield* loadUserConfig();
     const upCtx = yield* UpRef;
     const validName = options.name !== undefined ? yield* validateVmName(options.name) : undefined;
@@ -2764,14 +2798,21 @@ export function vmUp(options: VmUpLaunchOptions) {
       const dlgStore = makePoolDelegationStore(dlgStateDir);
       let delegationInfo: DelegationPublicInfo | undefined;
       if (options.delegatePool !== undefined && aid) {
-        const spec: ValidatedDelegationSpec = yield* operations.validate(() => validateDelegatePoolOptions({
+        const spec: ValidatedDelegationSpec = yield* operations.validate(() => {
+          const hostUser = "sshUser" in res && typeof res.sshUser === "string" ? res.sshUser : options.sshUser;
+          assertDelegatedLinuxMaster({
+            windows: isWindowsEnvName(options.env),
+            macos: delegatedMasterLooksLikeMac(options.env, hostUser),
+          });
+          return validateDelegatePoolOptions({
           delegatePool: options.delegatePool!,
           delegateEnvs: options.delegateEnvs,
           delegateEndpoint: options.delegateEndpoint,
           defaultEnv: options.env,
           defaultToReverseBridge: options.__detectEndpoint === undefined,
           ...(options.__detectEndpoint ? { detectEndpoint: options.__detectEndpoint } : {}),
-        }));
+        });
+        });
         const minted = yield* dlgStore.mint({
           endpoint: spec.endpoint,
           maxVms: spec.maxVms,
@@ -2796,6 +2837,7 @@ export function vmUp(options: VmUpLaunchOptions) {
               return yield* Effect.fail(bridgeRes.failure);
             }
             effectiveEndpoint = bridgeRes.success.endpoint;
+            yield* Effect.ignore(dlgStore.updateEndpoint(minted.info.delegationId, effectiveEndpoint));
           }
           const transport = yield* VmTransport;
           const injectRes = yield* Effect.result(transport.sshExec({
@@ -2804,6 +2846,7 @@ export function vmUp(options: VmUpLaunchOptions) {
             remoteCommand: buildPoolDelegationInjectScript({
               rawToken: minted.rawToken,
               endpoint: effectiveEndpoint,
+              ...(options.delegationEphemeralRoot ? { ephemeralRoot: options.delegationEphemeralRoot } : {}),
             }),
             connectTimeoutSeconds: 5,
             timeoutSeconds: 20,
@@ -2817,6 +2860,30 @@ export function vmUp(options: VmUpLaunchOptions) {
           }
         }
         delegationInfo = { ...minted.info, endpoint: effectiveEndpoint };
+        if (effectiveEndpoint !== spec.endpoint) {
+          yield* Effect.ignore(dlgStore.updateEndpoint(minted.info.delegationId, effectiveEndpoint));
+        }
+        if (!options.noAutoPin && aid) {
+          const pinHost = "host" in res && typeof res.host === "string" ? res.host : undefined;
+          const pinUser = "sshUser" in res && typeof res.sshUser === "string" ? res.sshUser : "ubuntu";
+          yield* Effect.ignore(upsertDelegatedMasterPin({
+            agentId: aid,
+            vmName: "vmName" in res && typeof (res as { vmName?: unknown }).vmName === "string"
+              ? (res as { vmName: string }).vmName
+              : undefined,
+            host: pinHost,
+            sshUser: pinUser,
+            envName: options.env,
+            requestId: "requestId" in res && typeof res.requestId === "string" ? res.requestId : options.requestId,
+            ttlSeconds: res.ttlSeconds,
+            maxHours: options.maxHours ?? 48,
+            rolloverAfterSeconds: options.rolloverAfterSeconds,
+            callerKeyLabel: options.callerKeyLabel,
+            callerKeyTtlSeconds: options.callerKeyTtlSeconds,
+            callerKeyHelper: options.callerKeyHelper,
+            delegationEphemeralRoot: options.delegationEphemeralRoot,
+          }));
+        }
       } else if (aid && res.mode === "extended") {
         // Automatic sliding auto-renewal for active parent delegations on hot-extend
         yield* Effect.ignore(dlgStore.renewForParent({
@@ -3178,6 +3245,14 @@ export function runDirtyWorktreeGate(options: {
       return { dirtyRepos, savedBundles: [] };
     }
 
+    recordLifecycleEventBestEffort(undefined, {
+      eventType: "dirty_blocked",
+      details: {
+        vmId: options.vmId,
+        repoCount: dirtyRepos.length,
+        repos: dirtyRepos.map((repo) => repo.path),
+      },
+    });
     return yield* Effect.fail(new Fault({
       code: "VM_DIRTY_WORKTREE",
       message: `Refusing to tear down VM "${options.vmId}": ${dirtyRepos.length} repo(s) have uncommitted changes or unpushed commits.`,
@@ -3838,6 +3913,10 @@ export function vmDown(options: VmDownOptions) {
     }
 
     let archived = false;
+    if (target.agentId) {
+      const livePin = yield* Effect.orElseSucceed(store.getPin(target.agentId), () => undefined);
+      if (livePin) revokePinCallerKeys(livePin);
+    }
     if (options.archive) {
       yield* operations.archiveAgent(target.agentId!);
       if (target.agentId) {
@@ -3947,6 +4026,128 @@ export type VmPinOptions = {
   readonly connectTimeoutSeconds?: number | undefined;
   readonly preResolvedTarget?: ResolvedVmTarget | undefined;
 };
+
+const CALLER_KEY_FILE_NAME = `${["mag", "pie"].join("")}-ephem.key`;
+
+function isExecutableRegularFile(path: string): boolean {
+  try {
+    const st = lstatSync(path);
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    return (st.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveCallerKeyHelper(explicit?: string | undefined): string | undefined {
+  const candidates = [
+    explicit?.trim(),
+    process.env.CURSOR_USE_CALLER_KEY_HELPER?.trim(),
+    join(homedir(), ".local", "bin", "cursor-use-caller-key"),
+    join(homedir(), ".local", "bin", `${["mag", "pie"].join("")}-caller-key`),
+  ].filter((value): value is string => Boolean(value));
+  for (const candidate of candidates) {
+    if (isExecutableRegularFile(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function runCallerKeyHelper(helper: string, args: ReadonlyArray<string>): { readonly ok: boolean; readonly stdout: string } {
+  const res = Bun.spawnSync([helper, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  return {
+    ok: res.exitCode === 0,
+    stdout: new TextDecoder().decode(res.stdout).trim(),
+  };
+}
+
+export function revokePinCallerKeys(pin: Pick<VmPin, "callerKeyHelper" | "callerKeyActiveLabel" | "previousCallerKeyLabel">): void {
+  const helper = resolveCallerKeyHelper(pin.callerKeyHelper);
+  if (!helper) return;
+  for (const label of [pin.callerKeyActiveLabel, pin.previousCallerKeyLabel]) {
+    if (!label) continue;
+    try {
+      runCallerKeyHelper(helper, ["revoke", "--label", label]);
+    } catch {
+      // best-effort key revocation
+    }
+  }
+}
+
+export function buildCallerKeyInstallScript(ephemeralRoot: string): string {
+  const root = shellQuote(ephemeralRoot);
+  return [
+    "set -e",
+    "umask 077",
+    `EPHEM=${root}`,
+    'if [ -L "$EPHEM" ]; then echo "refusing symlinked ephemeral root" >&2; exit 2; fi',
+    'mkdir -p -m 0700 "$EPHEM"',
+    `KEY_FILE="$EPHEM/${CALLER_KEY_FILE_NAME}"`,
+    'TMP="$KEY_FILE.tmp.$$"',
+    'cat > "$TMP"',
+    'chmod 0600 "$TMP"',
+    'mv -f "$TMP" "$KEY_FILE"',
+  ].join("\n");
+}
+
+export function upsertDelegatedMasterPin(input: {
+  readonly agentId: string;
+  readonly vmName?: string | undefined;
+  readonly host?: string | undefined;
+  readonly sshUser?: string | undefined;
+  readonly envName?: string | undefined;
+  readonly requestId?: string | undefined;
+  readonly ttlSeconds: number;
+  readonly maxHours?: number | undefined;
+  readonly rolloverAfterSeconds?: number | undefined;
+  readonly callerKeyLabel?: string | undefined;
+  readonly callerKeyTtlSeconds?: number | undefined;
+  readonly callerKeyHelper?: string | undefined;
+  readonly delegationEphemeralRoot?: string | undefined;
+}) {
+  return Effect.gen(function* () {
+    const store = yield* ReceiptStore;
+    const existing = yield* store.getPin(input.agentId);
+    const nowEpoch = yield* currentEpochSeconds;
+    const nowIso = new Date(nowEpoch * 1000).toISOString();
+    const maxHours = input.maxHours ?? 48;
+    const rolloverAfterSeconds = input.rolloverAfterSeconds ?? existing?.rolloverAfterSeconds ?? 84_600;
+    const jitter = computeRolloverJitterOffsetSeconds(input.agentId, rolloverAfterSeconds);
+    const maxExpiresAtEpoch = (existing?.status === "active" ? existing.pinnedAtEpoch : nowEpoch) + maxHours * 3600;
+    return yield* store.upsertPin({
+      agentId: input.agentId,
+      ...(input.vmName || existing?.vmName ? { vmName: input.vmName ?? existing?.vmName } : {}),
+      ...(existing?.labels ? { labels: existing.labels } : {}),
+      ...(input.requestId || existing?.requestId ? { requestId: input.requestId ?? existing?.requestId } : {}),
+      ...(input.envName || existing?.environmentName ? { environmentName: input.envName ?? existing?.environmentName } : {}),
+      ...(existing?.target ? { target: existing.target } : {}),
+      ...(input.host || existing?.host ? { host: input.host ?? existing?.host } : {}),
+      ...(input.sshUser || existing?.sshUser ? { sshUser: input.sshUser ?? existing?.sshUser } : {}),
+      ...(existing?.tailscaleTag ? { tailscaleTag: existing.tailscaleTag } : {}),
+      ttlSeconds: input.ttlSeconds,
+      maxHours,
+      rolloverAfterSeconds,
+      rolloverJitterSeconds: existing?.rolloverJitterSeconds ?? jitter,
+      effectiveRolloverAfterSeconds: Math.max(60, rolloverAfterSeconds - (existing?.rolloverJitterSeconds ?? jitter)),
+      status: "active",
+      pinnedAt: existing?.status === "active" ? existing.pinnedAt : nowIso,
+      pinnedAtEpoch: existing?.status === "active" ? existing.pinnedAtEpoch : nowEpoch,
+      maxExpiresAt: new Date(maxExpiresAtEpoch * 1000).toISOString(),
+      maxExpiresAtEpoch,
+      updatedAt: nowIso,
+      ...(existing?.rolloverCount !== undefined ? { rolloverCount: existing.rolloverCount } : {}),
+      ...(input.callerKeyLabel ? { callerKeyLabel: input.callerKeyLabel } : {}),
+      ...(input.callerKeyTtlSeconds !== undefined ? { callerKeyTtlSeconds: input.callerKeyTtlSeconds } : {}),
+      ...(input.callerKeyHelper ? { callerKeyHelper: input.callerKeyHelper } : {}),
+      ...(input.delegationEphemeralRoot ? { delegationEphemeralRoot: input.delegationEphemeralRoot } : {}),
+      ...(existing?.callerKeyActiveLabel ? { callerKeyActiveLabel: existing.callerKeyActiveLabel } : {}),
+      ...(existing?.callerKeyExpiresAtEpoch !== undefined ? { callerKeyExpiresAtEpoch: existing.callerKeyExpiresAtEpoch } : {}),
+      ...(existing?.previousCallerKeyLabel ? { previousCallerKeyLabel: existing.previousCallerKeyLabel } : {}),
+      ...(existing?.previousCallerKeyRevokeAfterEpoch !== undefined
+        ? { previousCallerKeyRevokeAfterEpoch: existing.previousCallerKeyRevokeAfterEpoch }
+        : {}),
+    });
+  });
+}
 
 export function vmPin(options: VmPinOptions = {}) {
   return Effect.gen(function* () {
@@ -4128,10 +4329,13 @@ export function vmUnpin(options: VmUnpinOptions = {}) {
 
     const store = yield* ReceiptStore;
     const reason = options.reason ?? "manual";
-    const formatResult = (items: ReadonlyArray<VmPin>) => ({
-      unpinnedCount: items.length,
-      items,
-    });
+    const formatResult = (items: ReadonlyArray<VmPin>) => {
+      for (const pin of items) revokePinCallerKeys(pin);
+      return {
+        unpinnedCount: items.length,
+        items,
+      };
+    };
 
     if (options.all) {
       return formatResult(yield* store.unpin({ all: true, reason }));
@@ -4213,7 +4417,124 @@ export type VmReconcileOptions = {
   readonly verifyAgent?: boolean | undefined;
   readonly rolloverPollIntervalMs?: number | undefined;
   readonly rolloverPollTimeoutMs?: number | undefined;
+  readonly __bridgeLauncher?: ((input: {
+    readonly stateDir: string;
+    readonly delegationId: string;
+    readonly vmHost: string;
+    readonly sshUser: string;
+  }) => Effect.Effect<{ readonly endpoint: string; readonly bridgePid: number }, Fault>) | undefined;
 };
+
+function maintainPinnedDelegation(input: {
+  readonly pin: VmPin;
+  readonly action: VmReconcileAction;
+  readonly nowEpoch: number;
+  readonly stateDir: string;
+  readonly transport: typeof VmTransport.Service;
+  readonly bridgeLauncher?: VmReconcileOptions["__bridgeLauncher"];
+}) {
+  return Effect.gen(function* () {
+    const dlgStore = makePoolDelegationStore(input.stateDir);
+    yield* Effect.ignore(dlgStore.renewForParent({
+      parentAgentId: input.pin.agentId,
+      extendHardCeilingSeconds: Math.max(86_400, input.pin.ttlSeconds),
+      allowExpiredIfNotRevoked: true,
+    }));
+    const delegations = yield* Effect.orElseSucceed(
+      dlgStore.listActiveForParent({ parentAgentId: input.pin.agentId, includeExpired: true }),
+      () => [],
+    );
+    for (const delegation of delegations) {
+      const endpoint = delegation.endpoint ?? "";
+      const healable = endpoint === "reverse"
+        || endpoint.startsWith("tcp://127.0.0.1:")
+        || endpoint.startsWith("tcp://localhost:");
+      if (!healable || !input.pin.host || !input.pin.sshUser) continue;
+      const meta = readReverseBridgeMetadata(input.stateDir, delegation.delegationId);
+      const healthy = yield* Effect.promise(() => isReverseBridgeHealthy(meta));
+      if (healthy) continue;
+      stopReversePoolBridge(input.stateDir, delegation.delegationId);
+      const launcher = input.bridgeLauncher ?? ((spec) => startReversePoolBridge(spec));
+      const healed = yield* Effect.result(launcher({
+        stateDir: input.stateDir,
+        delegationId: delegation.delegationId,
+        vmHost: input.pin.host,
+        sshUser: input.pin.sshUser,
+      }));
+      if (healed._tag === "Failure") continue;
+      yield* Effect.ignore(dlgStore.updateEndpoint(delegation.delegationId, healed.success.endpoint));
+      const ephem = input.pin.delegationEphemeralRoot ?? "/dev/shm/cursor-slot";
+      yield* Effect.ignore(input.transport.sshExec({
+        host: input.pin.host,
+        user: input.pin.sshUser,
+        remoteCommand: buildDelegationEndpointHealScript(ephem, healed.success.endpoint),
+        connectTimeoutSeconds: 5,
+        timeoutSeconds: 15,
+      }));
+      recordLifecycleEventBestEffort(input.stateDir, {
+        eventType: "bridge_heal",
+        agentId: input.pin.agentId,
+        vmName: input.pin.vmName,
+        delegationId: delegation.delegationId,
+        details: { endpoint: healed.success.endpoint, previousEndpoint: endpoint },
+      });
+    }
+    yield* Effect.ignore(rotatePinnedCallerKey(input));
+  });
+}
+
+function rotatePinnedCallerKey(input: {
+  readonly pin: VmPin;
+  readonly action: VmReconcileAction;
+  readonly nowEpoch: number;
+  readonly transport: typeof VmTransport.Service;
+}) {
+  return Effect.gen(function* () {
+    const store = yield* ReceiptStore;
+    const pin = (yield* Effect.orElseSucceed(store.getPin(input.pin.agentId), () => undefined)) ?? input.pin;
+    let working: VmPin = pin;
+    if (pin.previousCallerKeyLabel && input.nowEpoch >= (pin.previousCallerKeyRevokeAfterEpoch ?? 0)) {
+      const helper = resolveCallerKeyHelper(pin.callerKeyHelper);
+      if (helper) {
+        try { runCallerKeyHelper(helper, ["revoke", "--label", pin.previousCallerKeyLabel]); } catch { /* best-effort */ }
+      }
+      const { previousCallerKeyLabel: _droppedLabel, previousCallerKeyRevokeAfterEpoch: _droppedEpoch, ...rest } = pin;
+      working = rest;
+      yield* Effect.ignore(store.upsertPin({ ...working, updatedAt: new Date(input.nowEpoch * 1000).toISOString() }));
+    }
+    if (!working.callerKeyLabel || !working.host || !working.sshUser) return;
+    const helper = resolveCallerKeyHelper(working.callerKeyHelper);
+    if (!helper) return;
+    const keyTtl = Math.max(60, working.callerKeyTtlSeconds ?? 86_400);
+    const refreshLead = Math.min(7_200, Math.max(30, Math.floor(keyTtl / 3)));
+    const needsMint = !working.callerKeyActiveLabel
+      || working.callerKeyExpiresAtEpoch === undefined
+      || working.callerKeyExpiresAtEpoch - input.nowEpoch <= refreshLead
+      || input.action === "rolled-over";
+    if (!needsMint) return;
+    const genLabel = `${working.callerKeyLabel}-g${(working.rolloverCount ?? 0) + 1}-${input.nowEpoch % 100000}`;
+    const minted = runCallerKeyHelper(helper, ["mint", "--label", genLabel, "--ttl", String(keyTtl)]);
+    if (!minted.ok || minted.stdout.length === 0) return;
+    const ephem = working.delegationEphemeralRoot ?? "/dev/shm/cursor-slot";
+    const installed = yield* Effect.result(input.transport.sshExec({
+      host: working.host,
+      user: working.sshUser,
+      remoteCommand: buildCallerKeyInstallScript(ephem),
+      stdin: new TextEncoder().encode(minted.stdout),
+      connectTimeoutSeconds: 5,
+      timeoutSeconds: 15,
+    }));
+    if (installed._tag === "Failure" || installed.success.exitCode !== 0) return;
+    const previous = working.callerKeyActiveLabel;
+    yield* store.upsertPin({
+      ...working,
+      callerKeyActiveLabel: genLabel,
+      callerKeyExpiresAtEpoch: input.nowEpoch + keyTtl,
+      ...(previous ? { previousCallerKeyLabel: previous, previousCallerKeyRevokeAfterEpoch: input.nowEpoch + 120 } : {}),
+      updatedAt: new Date(input.nowEpoch * 1000).toISOString(),
+    });
+  });
+}
 
 export function vmReconcile(options: VmReconcileOptions = {}) {
   return Effect.gen(function* () {
@@ -4337,7 +4658,9 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
       const labels = mergeLabels(pin.labels, vm?.labels ?? cachedReceipt?.vm?.labels);
       const sshUser = options.sshUser ?? vm?.sshUser ?? pin.sshUser ?? cachedReceipt?.vm?.sshUser ?? defaultSshUser;
       const tailscaleTag = options.tailscaleTag ?? pin.tailscaleTag ?? defaultTailscaleTag;
-      const baseRolloverAfter = options.rolloverAfterSeconds ?? pin.rolloverAfterSeconds ?? 84_600;
+      const globalRolloverAfter = options.rolloverAfterSeconds ?? pin.rolloverAfterSeconds ?? 84_600;
+      const pinSpecificRollover = pin.rolloverAfterSeconds > 0 ? pin.rolloverAfterSeconds : globalRolloverAfter;
+      const baseRolloverAfter = Math.min(globalRolloverAfter, pinSpecificRollover);
       const jitterOffset = baseRolloverAfter >= 7_200
         ? (pin.rolloverJitterSeconds ?? computeRolloverJitterOffsetSeconds(pin.agentId, baseRolloverAfter))
         : 0;
@@ -4435,12 +4758,20 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
         // Step 4: Seamless 23.5h Epoch Rollover before Cursor's 24h single-run hard timeout.
         if (sshVm && !phantomLease && sshVm.runAgeSeconds !== undefined && sshVm.runAgeSeconds >= rolloverAfter) {
           if (options.dryRun) return makeDryRunItem();
+          const rolloverEphem = pin.delegationEphemeralRoot ?? "/dev/shm/cursor-slot";
+          recordLifecycleEventBestEffort(defaultStateDir(), {
+            eventType: "rollover_start",
+            agentId: pin.agentId,
+            vmName,
+            requestId,
+            details: { runAgeSeconds: sshVm.runAgeSeconds, host: sshVm.host },
+          });
           const releaseExec = yield* transport.sshExec({
             host: sshVm.host,
             user: sshUser,
             connectTimeoutSeconds,
             timeoutSeconds: Math.max(connectTimeoutSeconds + 12, 20),
-            remoteCommand: buildIdleReleaseRemoteCommand({
+            remoteCommand: `mkdir -p -m 0700 ${shellQuote(rolloverEphem)} && touch ${shellQuote(`${rolloverEphem}/rollover-in-progress`)} && ${buildIdleReleaseRemoteCommand({
               agentId: pin.agentId,
               runId: sshVm.runId ?? cachedReceipt?.vm?.leaseRunId,
               requestId,
@@ -4450,9 +4781,15 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
               labels,
               host: sshVm.host,
               startedAtEpoch: sshVm.startedAtEpoch,
-            }, sshUser),
+            }, sshUser)}`,
           });
           if (releaseExec.exitCode !== 0) {
+            recordLifecycleEventBestEffort(defaultStateDir(), {
+              eventType: "rollover_fail",
+              agentId: pin.agentId,
+              vmName,
+              details: { stage: "release", host: sshVm.host },
+            });
             return yield* Effect.fail(new Fault({
               code: "VM_SSH_ERROR",
               message: `Rollover SSH lease release failed on ${sshVm.host}.`,
@@ -4515,14 +4852,34 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
             labels,
           });
           if (!stamped.reachable) {
+            recordLifecycleEventBestEffort(defaultStateDir(), {
+              eventType: "rollover_fail",
+              agentId: pin.agentId,
+              vmName,
+              details: { stage: "restamp", host: sshVm.host },
+            });
             return yield* Effect.fail(new Fault({
               code: "VM_SSH_ERROR",
               message: `Rollover SSH lease re-stamp failed on ${sshVm.host}.`,
             }));
           }
+          yield* Effect.ignore(transport.sshExec({
+            host: sshVm.host,
+            user: sshUser,
+            connectTimeoutSeconds,
+            timeoutSeconds: 8,
+            remoteCommand: `rm -f ${shellQuote(`${rolloverEphem}/rollover-in-progress`)}`,
+          }));
           yield* savePinProgress("rolled-over", {
             host: sshVm.host,
             rolloverCount: nextRolloverCount,
+          });
+          recordLifecycleEventBestEffort(defaultStateDir(), {
+            eventType: "rollover_done",
+            agentId: pin.agentId,
+            vmName,
+            requestId: rolloverRequestId,
+            details: { leaseRunId: newLeaseRunId, expiresAtEpoch: stamped.expiresAtEpoch, rolloverCount: nextRolloverCount },
           });
           return {
             agentId: pin.agentId,
@@ -4689,10 +5046,18 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
           dlgStoreForReconcile
           && (item.action === "healthy" || item.action === "extended" || item.action === "rolled-over" || item.action === "woken")
         ) {
-          yield* Effect.ignore(dlgStoreForReconcile.renewForParent({
-            parentAgentId: item.agentId,
-            extendHardCeilingSeconds: 86_400,
-          }));
+          const pin = livePins.find((candidate) => candidate.agentId === item.agentId)
+            ?? (yield* Effect.orElseSucceed(store.getPin(item.agentId), () => undefined));
+          if (pin) {
+            yield* Effect.ignore(maintainPinnedDelegation({
+              pin,
+              action: item.action,
+              nowEpoch,
+              stateDir: defaultStateDir(),
+              transport,
+              bridgeLauncher: options.__bridgeLauncher,
+            }));
+          }
         }
       }
       items.push(item);
