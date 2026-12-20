@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
-import { spawn } from "node:child_process";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdirSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection, createServer, type AddressInfo } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { Effect, Schedule } from "effect";
@@ -194,9 +195,16 @@ export function detectTailscaleSshEndpoint(options?: {
 export function validatePoolDelegationEndpoint(endpoint: string): string {
   const trimmed = endpoint.trim();
   assertInput(trimmed.length > 0, "Pool delegation endpoint cannot be empty.");
+  if (trimmed === "reverse") {
+    return "reverse";
+  }
   if (trimmed.startsWith("local://")) {
     const localPath = trimmed.slice("local://".length);
     assertInput(localPath.length > 0, "local:// delegation endpoint must specify a state directory path.");
+    return trimmed;
+  }
+  if (trimmed.startsWith("tcp://")) {
+    parseLoopbackTcpEndpoint(trimmed);
     return trimmed;
   }
   if (trimmed.startsWith("ssh://")) {
@@ -206,8 +214,35 @@ export function validatePoolDelegationEndpoint(endpoint: string): string {
   }
   throw new Fault({
     code: "INVALID_INPUT",
-    message: `Invalid pool delegation endpoint "${trimmed}". Expected ssh://[user@]host[:port] or local://<stateDir>.`,
+    message: `Invalid pool delegation endpoint "${trimmed}". Expected "reverse", tcp://127.0.0.1:<port>, ssh://[user@]host[:port], or local://<stateDir>.`,
   });
+}
+
+export function parseLoopbackTcpEndpoint(endpoint: string): {
+  readonly host: "127.0.0.1" | "localhost";
+  readonly port: number;
+} {
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    throw new Fault({
+      code: "INVALID_INPUT",
+      message: `Invalid TCP delegation endpoint "${endpoint}". Expected tcp://127.0.0.1:<port>.`,
+    });
+  }
+  assertInput(url.protocol === "tcp:", `Expected tcp:// endpoint protocol, got "${url.protocol}".`);
+  assertInput(!url.username && !url.password, "tcp:// delegation endpoint must not contain userinfo.");
+  const host = url.hostname.trim().toLowerCase();
+  if (host !== "127.0.0.1" && host !== "localhost") {
+    throw new Fault({
+      code: "INVALID_INPUT",
+      message: `Refusing non-loopback tcp:// delegation endpoint host "${url.hostname}"; only 127.0.0.1 or localhost is permitted.`,
+    });
+  }
+  const port = url.port ? Number.parseInt(url.port, 10) : Number.NaN;
+  assertInput(Number.isInteger(port) && port >= 1 && port <= 65535, "tcp:// delegation endpoint requires a valid port (1-65535).");
+  return { host, port };
 }
 
 export function parseSshEndpoint(endpoint: string): {
@@ -246,6 +281,7 @@ export function validateDelegatePoolOptions(input: {
   readonly slidingTtlSeconds?: number | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly detectEndpoint?: (() => string | undefined) | undefined;
+  readonly defaultToReverseBridge?: boolean | undefined;
 }): ValidatedDelegationSpec {
   const maxVms = input.delegatePool;
   assertInput(
@@ -267,6 +303,7 @@ export function validateDelegatePoolOptions(input: {
   const envVars = input.env ?? process.env;
   const candidateEndpoint = input.delegateEndpoint?.trim()
     || envVars.CURSOR_USE_POOL_ENDPOINT?.trim()
+    || (input.defaultToReverseBridge ? "reverse" : undefined)
     || (input.detectEndpoint ?? detectTailscaleSshEndpoint)();
   if (!candidateEndpoint) {
     throw new Fault({
@@ -583,6 +620,7 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
         db.query(
           "UPDATE pool_delegations SET revoked_at_ms = ? WHERE delegation_id = ? AND revoked_at_ms IS NULL",
         ).run(nowMs, row.delegation_id);
+        stopReversePoolBridge(directory, row.delegation_id);
         revoked.push(rowToDelegation({ ...row, revoked_at_ms: nowMs }));
       }
       return revoked;
@@ -722,7 +760,7 @@ export function buildPoolDelegationInjectScript(options: {
     '  printf \'\\n%s\\n\' "$SOURCE_LINE" >> "$CFG_ENV"',
     "fi",
   ];
-  if (options.startHeartbeat !== false && options.endpoint.startsWith("ssh://")) {
+  if (options.startHeartbeat !== false && (options.endpoint.startsWith("ssh://") || options.endpoint.startsWith("tcp://"))) {
     lines.push(
       'HB_PID_FILE="$EPHEM_DIR/pool-heartbeat.pid"',
       'if [ -f "$HB_PID_FILE" ]; then',
@@ -823,9 +861,59 @@ export function callDelegatedPoolRpc<R = never>(input: {
         }));
       }
       return direct.data;
+    } else if (input.endpoint.startsWith("tcp://")) {
+      const { host, port } = parseLoopbackTcpEndpoint(input.endpoint);
+      const timeoutMs = input.timeoutMs ?? 300_000;
+      rawResp = yield* Effect.tryPromise({
+        try: () => new Promise<string>((resolvePromise, rejectPromise) => {
+          const sock = createConnection({ host, port });
+          let buf = "";
+          let settled = false;
+          const finishErr = (err: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            sock.destroy();
+            rejectPromise(err);
+          };
+          const timer = setTimeout(() => {
+            finishErr(new Error(`Delegated pool loopback TCP RPC timed out after ${timeoutMs}ms.`));
+          }, timeoutMs);
+          sock.on("connect", () => {
+            sock.write(`${reqJson}\n`);
+          });
+          sock.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+            const nl = buf.indexOf("\n");
+            if (nl !== -1 && !settled) {
+              settled = true;
+              clearTimeout(timer);
+              const line = buf.slice(0, nl);
+              sock.end();
+              resolvePromise(line);
+            }
+          });
+          sock.on("error", finishErr);
+          sock.on("close", () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            const trimmed = buf.trim();
+            if (trimmed.length > 0) {
+              resolvePromise(trimmed);
+            } else {
+              rejectPromise(new Error(`Delegated pool loopback TCP bridge closed without response on ${host}:${port}.`));
+            }
+          });
+        }),
+        catch: (err) => new Fault({
+          code: "POOL_RPC_ERROR",
+          message: `Delegated pool loopback TCP RPC failed: ${redact(String(err), input.token)}`,
+        }),
+      });
     } else {
       const { args } = buildSshArgsForEndpoint(input.endpoint);
-      const timeoutMs = input.timeoutMs ?? 60_000;
+      const timeoutMs = input.timeoutMs ?? 300_000;
       rawResp = yield* Effect.tryPromise({
         try: () => new Promise<string>((resolvePromise, rejectPromise) => {
           const child = spawn("ssh", [...args], { stdio: ["pipe", "pipe", "pipe"] });
@@ -1296,4 +1384,386 @@ export function buildDelegationEnvSnippetForPrompt(rawToken: string, endpoint: s
 
 export function defaultDelegationHomeEnvPath(): string {
   return join(homedir(), ".config", "cursor-use", "env.sh");
+}
+
+type ReverseBridgeMetadata = {
+  readonly ok: boolean;
+  readonly delegationId: string;
+  readonly bridgePid?: number | undefined;
+  readonly sshPid?: number | undefined;
+  readonly localPort?: number | undefined;
+  readonly remotePort?: number | undefined;
+  readonly endpoint?: string | undefined;
+  readonly error?: string | undefined;
+};
+
+const activeLocalBridgeShutdowns = new Map<string, () => void>();
+
+function ensureSafeBridgesDir(stateDir: string): string {
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const dir = join(stateDir, "bridges");
+  if (existsSync(dir)) {
+    const st = lstatSync(dir);
+    assertInput(!st.isSymbolicLink() && st.isDirectory(), `Refusing unsafe bridges directory at ${dir}`);
+  } else {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  try { chmodSync(dir, 0o700); } catch { /* best-effort */ }
+  return dir;
+}
+
+function resolveBridgeMetaPath(stateDir: string, delegationId: string): string {
+  assertInput(/^dlg_[a-f0-9]{8,64}$/.test(delegationId), `Invalid delegationId "${delegationId}".`);
+  return join(ensureSafeBridgesDir(stateDir), `${delegationId}.json`);
+}
+
+function writeAtomicJson0600(targetPath: string, data: unknown): void {
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+  writeFileSync(tmpPath, `${JSON.stringify(data)}\n`, { encoding: "utf8", mode: 0o600 });
+  try { chmodSync(tmpPath, 0o600); } catch { /* best-effort */ }
+  renameSync(tmpPath, targetPath);
+}
+
+export function stopReversePoolBridge(stateDir: string, delegationId: string): void {
+  if (!/^dlg_[a-f0-9]{8,64}$/.test(delegationId)) return;
+  const inProcShutdown = activeLocalBridgeShutdowns.get(delegationId);
+  if (inProcShutdown) {
+    inProcShutdown();
+  }
+  const metaPath = join(stateDir, "bridges", `${delegationId}.json`);
+  try {
+    if (!existsSync(metaPath) || lstatSync(metaPath).isSymbolicLink()) return;
+    const meta = JSON.parse(readFileSync(metaPath, "utf8")) as ReverseBridgeMetadata;
+    if (typeof meta.sshPid === "number" && meta.sshPid > 1) {
+      try { process.kill(meta.sshPid, "SIGTERM"); } catch { /* already exited */ }
+    }
+    if (typeof meta.bridgePid === "number" && meta.bridgePid > 1 && meta.bridgePid !== process.pid) {
+      try { process.kill(meta.bridgePid, "SIGTERM"); } catch { /* already exited */ }
+    }
+    rmSync(metaPath, { force: true });
+  } catch {
+    try { rmSync(metaPath, { force: true }); } catch { /* ignore */ }
+  }
+}
+
+function resolveSelfCliArgv(): ReadonlyArray<string> {
+  const arg1 = process.argv[1] ?? "";
+  if (!arg1 || arg1.startsWith("/$bunfs/") || arg1 === process.execPath) {
+    return [process.execPath];
+  }
+  return [process.execPath, arg1];
+}
+
+export function startReversePoolBridge(input: {
+  readonly stateDir: string;
+  readonly delegationId: string;
+  readonly vmHost: string;
+  readonly sshUser: string;
+  readonly timeoutMs?: number | undefined;
+  readonly sshBin?: string | undefined;
+}): Effect.Effect<{ readonly endpoint: string; readonly bridgePid: number }, Fault> {
+  return Effect.tryPromise({
+    try: async () => {
+      const bridgesDir = ensureSafeBridgesDir(input.stateDir);
+      const readyFile = join(bridgesDir, `.ready-${input.delegationId}-${process.pid}-${randomBytes(4).toString("hex")}.json`);
+      const selfArgv = resolveSelfCliArgv();
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        ...(input.sshBin ? { CURSOR_USE_SSH_BIN: input.sshBin } : {}),
+      };
+      const daemonArgs = [
+        ...selfArgv.slice(1),
+        "--local",
+        "pool",
+        "serve",
+        "--bridge-host",
+        input.vmHost,
+        "--bridge-user",
+        input.sshUser,
+        "--delegation-id",
+        input.delegationId,
+        "--state-dir",
+        input.stateDir,
+        "--ready-file",
+        readyFile,
+      ];
+      const child = spawn(selfArgv[0]!, daemonArgs, {
+        detached: true,
+        stdio: "ignore",
+        env: childEnv,
+      });
+      child.unref();
+
+      const deadline = Date.now() + (input.timeoutMs ?? 25_000);
+      try {
+        while (Date.now() < deadline) {
+          if (existsSync(readyFile)) {
+            const raw = readFileSync(readyFile, "utf8");
+            const parsed = JSON.parse(raw) as ReverseBridgeMetadata;
+            if (!parsed.ok || !parsed.endpoint) {
+              throw new Error(parsed.error || "Reverse loopback pool bridge failed to establish SSH -R forward.");
+            }
+            return {
+              endpoint: parsed.endpoint,
+              bridgePid: parsed.bridgePid ?? child.pid ?? 0,
+            };
+          }
+          if (child.exitCode !== null) {
+            throw new Error(`Reverse loopback pool bridge daemon exited early with code ${child.exitCode}.`);
+          }
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        try { if (child.pid) process.kill(child.pid, "SIGTERM"); } catch { /* ignore */ }
+        throw new Error("Timed out waiting for reverse loopback pool bridge readiness.");
+      } finally {
+        try { rmSync(readyFile, { force: true }); } catch { /* ignore */ }
+      }
+    },
+    catch: (err) => new Fault({
+      code: "POOL_DELEGATION_BRIDGE_FAILED",
+      message: `Failed to start reverse loopback pool RPC bridge to ${input.sshUser}@${input.vmHost}: ${err instanceof Error ? err.message : String(err)}`,
+    }),
+  });
+}
+
+export function servePoolReverseBridge<R = never>(
+  deps: PoolServeDeps<R>,
+  options: {
+    readonly stateDir: string;
+    readonly delegationId: string;
+    readonly vmHost: string;
+    readonly sshUser: string;
+    readonly readyFile?: string | undefined;
+    readonly sshBin?: string | undefined;
+  },
+): Effect.Effect<void, never, R> {
+  return Effect.gen(function* () {
+    const services = yield* Effect.context<R>();
+    yield* Effect.promise(() => new Promise<void>((resolvePromise) => {
+      const metaPath = resolveBridgeMetaPath(options.stateDir, options.delegationId);
+      const server = createServer((socket) => {
+        socket.setTimeout(300_000, () => { socket.destroy(); });
+        let buffer = "";
+        let oversized = false;
+        let handled = false;
+        socket.on("data", (chunk: Buffer) => {
+          if (handled) return;
+          buffer += chunk.toString("utf8");
+          if (!oversized && Buffer.byteLength(buffer, "utf8") > POOL_RPC_MAX_REQUEST_BYTES && !buffer.includes("\n")) {
+            oversized = true;
+          }
+          const nl = buffer.indexOf("\n");
+          if (nl === -1) return;
+          handled = true;
+          const line = buffer.slice(0, nl).trim();
+          if (oversized) {
+            socket.end(`${JSON.stringify({
+              ok: false,
+              error: { code: "INVALID_INPUT", message: `Pool RPC request exceeds ${POOL_RPC_MAX_REQUEST_BYTES} bytes.` },
+            })}\n`);
+            return;
+          }
+          void Effect.runPromise(Effect.provide(handlePoolRpcRequest(line, deps), services))
+            .then((resp) => {
+              if (!socket.destroyed) socket.end(`${JSON.stringify(resp)}\n`);
+            })
+            .catch((err) => {
+              if (!socket.destroyed) {
+                socket.end(`${JSON.stringify({
+                  ok: false,
+                  error: { code: "POOL_RPC_ERROR", message: String(err) },
+                })}\n`);
+              }
+            });
+        });
+        socket.on("error", () => { socket.destroy(); });
+      });
+
+      let sshChild: ChildProcess | undefined;
+      let watchdog: ReturnType<typeof setInterval> | undefined;
+      let closed = false;
+
+      const shutdown = () => {
+        if (closed) return;
+        closed = true;
+        activeLocalBridgeShutdowns.delete(options.delegationId);
+        if (watchdog) clearInterval(watchdog);
+        process.off("SIGTERM", shutdown);
+        process.off("SIGINT", shutdown);
+        if (sshChild && sshChild.exitCode === null) {
+          try { sshChild.kill("SIGTERM"); } catch { /* ignore */ }
+          const lingering = sshChild;
+          setTimeout(() => {
+            if (lingering.exitCode === null) {
+              try { lingering.kill("SIGKILL"); } catch { /* ignore */ }
+            }
+          }, 200).unref();
+        }
+        try { server.close(); } catch { /* ignore */ }
+        try {
+          if (existsSync(metaPath)) {
+            const cur = JSON.parse(readFileSync(metaPath, "utf8")) as ReverseBridgeMetadata;
+            if (!cur.bridgePid || cur.bridgePid === process.pid) {
+              rmSync(metaPath, { force: true });
+            }
+          }
+        } catch { /* ignore */ }
+        resolvePromise();
+      };
+
+      server.on("error", (err) => {
+        if (options.readyFile) {
+          try {
+            writeAtomicJson0600(options.readyFile, {
+              ok: false,
+              delegationId: options.delegationId,
+              error: `Local loopback listen failed: ${err.message}`,
+            } satisfies ReverseBridgeMetadata);
+          } catch { /* ignore */ }
+        }
+        shutdown();
+      });
+
+      server.listen(0, "127.0.0.1", () => {
+        void (async () => {
+          const addr = server.address() as AddressInfo | null;
+          const localPort = addr?.port ?? 0;
+          const sshBin = options.sshBin ?? process.env.CURSOR_USE_SSH_BIN ?? "ssh";
+          let lastErr = "Unable to bind remote loopback port over SSH.";
+          let boundPort: number | undefined;
+
+          for (let attempt = 0; attempt < 6 && !closed; attempt += 1) {
+            const candidatePort = 24_000 + randomInt(32_000);
+            const sshArgs = [
+              "-T",
+              "-o", "BatchMode=yes",
+              "-o", "ExitOnForwardFailure=yes",
+              "-o", "ConnectTimeout=10",
+              "-o", "ServerAliveInterval=20",
+              "-o", "ServerAliveCountMax=3",
+              "-o", "StrictHostKeyChecking=accept-new",
+              "-R", `127.0.0.1:${candidatePort}:127.0.0.1:${localPort}`,
+              `${options.sshUser}@${options.vmHost}`,
+              'printf "CU_BRIDGE_READY\\n"; while sleep 60; do :; done',
+            ];
+            const attemptRes = await new Promise<{ ok: true; child: ChildProcess } | { ok: false; err: string }>((resAttempt) => {
+              const child = spawn(sshBin, sshArgs, { stdio: ["ignore", "pipe", "pipe"] });
+              let out = "";
+              let errOut = "";
+              let settled = false;
+              const t = setTimeout(() => {
+                if (!settled) {
+                  settled = true;
+                  try { child.kill("SIGTERM"); } catch { /* ignore */ }
+                  resAttempt({ ok: false, err: `SSH -R timed out waiting for CU_BRIDGE_READY (${errOut.trim()})` });
+                }
+              }, 15_000);
+              child.stdout?.on("data", (c: Buffer) => {
+                out += c.toString("utf8");
+                if (!settled && out.includes("CU_BRIDGE_READY")) {
+                  settled = true;
+                  clearTimeout(t);
+                  resAttempt({ ok: true, child });
+                }
+              });
+              child.stderr?.on("data", (c: Buffer) => { errOut += c.toString("utf8"); });
+              child.on("error", (e) => {
+                if (!settled) {
+                  settled = true;
+                  clearTimeout(t);
+                  resAttempt({ ok: false, err: e.message });
+                }
+              });
+              child.on("close", (code) => {
+                if (!settled) {
+                  settled = true;
+                  clearTimeout(t);
+                  resAttempt({ ok: false, err: `SSH exited ${code}: ${errOut.trim()}` });
+                }
+              });
+            });
+
+            if (attemptRes.ok) {
+              sshChild = attemptRes.child;
+              boundPort = candidatePort;
+              break;
+            }
+            lastErr = attemptRes.err;
+          }
+
+          if (!sshChild || boundPort === undefined) {
+            if (options.readyFile) {
+              try {
+                writeAtomicJson0600(options.readyFile, {
+                  ok: false,
+                  delegationId: options.delegationId,
+                  error: lastErr,
+                } satisfies ReverseBridgeMetadata);
+              } catch { /* ignore */ }
+            }
+            shutdown();
+            return;
+          }
+
+          const endpoint = `tcp://127.0.0.1:${boundPort}`;
+          const meta: ReverseBridgeMetadata = {
+            ok: true,
+            delegationId: options.delegationId,
+            bridgePid: process.pid,
+            sshPid: sshChild.pid,
+            localPort,
+            remotePort: boundPort,
+            endpoint,
+          };
+          try {
+            writeAtomicJson0600(metaPath, meta);
+            if (options.readyFile) {
+              writeAtomicJson0600(options.readyFile, meta);
+            }
+          } catch (e) {
+            if (options.readyFile) {
+              try {
+                writeAtomicJson0600(options.readyFile, {
+                  ok: false,
+                  delegationId: options.delegationId,
+                  error: String(e),
+                } satisfies ReverseBridgeMetadata);
+              } catch { /* ignore */ }
+            }
+            shutdown();
+            return;
+          }
+
+          activeLocalBridgeShutdowns.set(options.delegationId, shutdown);
+          process.once("SIGTERM", shutdown);
+          process.once("SIGINT", shutdown);
+          sshChild.on("close", shutdown);
+
+          const dbPath = join(options.stateDir, "state.sqlite");
+          watchdog = setInterval(() => {
+            try {
+              if (!existsSync(dbPath)) {
+                shutdown();
+                return;
+              }
+              const db = new Database(dbPath, { readonly: true });
+              try {
+                const row = db.query<{ revoked_at_ms: number | null; expires_at_ms: number; hard_expires_at_ms: number }, [string]>(
+                  "SELECT revoked_at_ms, expires_at_ms, hard_expires_at_ms FROM pool_delegations WHERE delegation_id = ?",
+                ).get(options.delegationId);
+                const now = Date.now();
+                if (!row || row.revoked_at_ms !== null || now >= Math.min(row.expires_at_ms, row.hard_expires_at_ms)) {
+                  shutdown();
+                }
+              } finally {
+                db.close();
+              }
+            } catch {
+              // Transient SQLite busy during concurrent write; check again next tick.
+            }
+          }, 2_000);
+        })();
+      });
+    }));
+  });
 }

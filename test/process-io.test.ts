@@ -63,7 +63,7 @@ test("independent processes can initialize and update the same SQLite receipt st
   }
   const child = Bun.spawn([process.execPath, "dist/main.js", "receipts", "list", "--json"], {
     cwd: root,
-    env: { CURSOR_USE_STATE_DIR: directory },
+    env: { HOME: directory, CURSOR_USE_STATE_DIR: directory },
     stdout: "pipe",
     stderr: "pipe",
     timeout: 4000,

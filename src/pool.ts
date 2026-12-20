@@ -37,7 +37,9 @@ import {
   handlePoolRpcRequest,
   isDelegationProxyEnvActive,
   makePoolDelegationStore,
+  servePoolReverseBridge,
   servePoolStdio,
+  startReversePoolBridge,
   validateDelegatePoolOptions,
   type DelegationPublicInfo,
   type PoolDelegationRpcTransport,
@@ -1495,6 +1497,7 @@ export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcqu
           delegateEndpoint: options.delegateEndpoint,
           defaultEnv: options.env,
           env: proxyEnv,
+          defaultToReverseBridge: options.__detectEndpoint === undefined,
           ...(options.__detectEndpoint ? { detectEndpoint: options.__detectEndpoint } : {}),
         }))
       : undefined;
@@ -1847,7 +1850,8 @@ export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcqu
       const parentDesc = verifiedDescriptors.find((d) => !d.selfCompute) ?? verifiedDescriptors[0]!;
       const activeLeases = yield* poolStore.listActiveLeases(validated.ownerId);
       const parentLease = activeLeases.find((l) => l.agentId === parentDesc.agentId && l.slotId === parentDesc.slotId);
-      const dlgStore = makePoolDelegationStore(poolStore.stateDir ?? defaultStateDir());
+      const effectiveStateDir = poolStore.stateDir ?? defaultStateDir();
+      const dlgStore = makePoolDelegationStore(effectiveStateDir);
       const minted = yield* dlgStore.mint({
         endpoint: delegationSpec.endpoint,
         maxVms: delegationSpec.maxVms,
@@ -1857,14 +1861,28 @@ export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcqu
         slidingTtlSeconds: delegationSpec.slidingTtlSeconds,
         parentTtlSeconds: validated.ttlSeconds,
       });
+      let effectiveEndpoint = delegationSpec.endpoint;
       if (parentDesc.host && !parentDesc.selfCompute) {
+        if (effectiveEndpoint === "reverse") {
+          const bridgeRes = yield* Effect.result(startReversePoolBridge({
+            stateDir: effectiveStateDir,
+            delegationId: minted.info.delegationId,
+            vmHost: parentDesc.host,
+            sshUser: parentDesc.sshUser,
+          }));
+          if (bridgeRes._tag === "Failure") {
+            yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
+            return yield* Effect.fail(bridgeRes.failure);
+          }
+          effectiveEndpoint = bridgeRes.success.endpoint;
+        }
         const transport = yield* VmTransport;
         const injectRes = yield* Effect.result(transport.sshExec({
           host: parentDesc.host,
           user: parentDesc.sshUser,
           remoteCommand: buildPoolDelegationInjectScript({
             rawToken: minted.rawToken,
-            endpoint: delegationSpec.endpoint,
+            endpoint: effectiveEndpoint,
             ephemeralRoot: parentDesc.ephemeralRoot,
           }),
           connectTimeoutSeconds: 5,
@@ -1878,7 +1896,7 @@ export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcqu
           }));
         }
       }
-      delegationInfo = minted.info;
+      delegationInfo = { ...minted.info, endpoint: effectiveEndpoint };
     }
 
     return {
@@ -2360,6 +2378,11 @@ export function poolServe(options?: {
   readonly stateDir?: string | undefined;
   readonly stdin?: NodeJS.ReadableStream | undefined;
   readonly writeLine?: ((line: string) => void) | undefined;
+  readonly bridgeHost?: string | undefined;
+  readonly bridgeUser?: string | undefined;
+  readonly delegationId?: string | undefined;
+  readonly readyFile?: string | undefined;
+  readonly sshBin?: string | undefined;
 }): Effect.Effect<void, never, PoolRuntimeEnv> {
   return Effect.gen(function* () {
     const poolStoreOpt = yield* Effect.serviceOption(PoolStore);
@@ -2367,6 +2390,17 @@ export function poolServe(options?: {
       ?? (poolStoreOpt._tag === "Some" ? poolStoreOpt.value.stateDir : undefined)
       ?? defaultStateDir();
     const deps = buildPoolServeDeps(effectiveStateDir);
+    if (options?.bridgeHost && options?.delegationId) {
+      yield* servePoolReverseBridge(deps, {
+        stateDir: effectiveStateDir,
+        delegationId: options.delegationId,
+        vmHost: options.bridgeHost,
+        sshUser: options.bridgeUser ?? "ubuntu",
+        ...(options.readyFile ? { readyFile: options.readyFile } : {}),
+        ...(options.sshBin ? { sshBin: options.sshBin } : {}),
+      });
+      return;
+    }
     yield* servePoolStdio(deps, {
       ...(options?.stdin ? { stdin: options.stdin } : {}),
       ...(options?.writeLine ? { writeLine: options.writeLine } : {}),

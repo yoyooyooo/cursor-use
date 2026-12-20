@@ -54,6 +54,7 @@ export type JobState = (typeof JOB_STATES)[number];
 export type JobPlatform = "linux" | "macos" | "windows" | "unknown";
 
 export const DEFAULT_JOB_DRAIN_AFTER_SECONDS = 40 * 60; // 40m safe single-turn window
+export const DEFAULT_WINDOWS_ARTIFACTS_DIR = "C:/opt/cursor/artifacts";
 export const MAX_INLINE_PUSH_TAR_GZ_BYTES = 192 * 1024; // 192 KiB inline threshold
 export const SINGLE_TURN_FOREGROUND_TIMEOUT_MS = 84_600_000;
 
@@ -855,6 +856,346 @@ export function buildSingleTurnJobPrompt(entrypointScript: string): string {
   ].join("\n");
 }
 
+function psSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+function psHereStringExpr(text: string): string {
+  const normalized = text.replace(/\r\n/g, "\n");
+  const parts = normalized.split(/^'@$/m);
+  return parts.map((p) => `@'\r\n${p.replace(/\n/g, "\r\n")}\r\n'@`).join(" + \"`r`n'@`r`n\" + ");
+}
+
+function buildWindowsDelegationEnvSnippetForPrompt(rawToken: string, endpoint: string): string {
+  return [
+    `$env:CURSOR_USE_POOL_TOKEN = ${psSingleQuote(rawToken)}`,
+    `$env:CURSOR_USE_POOL_ENDPOINT = ${psSingleQuote(endpoint)}`,
+    "Remove-Item Env:\\CURSOR_API_KEY -ErrorAction SilentlyContinue",
+  ].join("\n");
+}
+
+/**
+ * Generates a Windows PowerShell 5.1 native single-turn Exit-0 entrypoint script.
+ * - Avoids MSYS2 `bash.exe` (`msys-2.0.dll`), which faults with `0xC0000005` inside Windows Server 2022 Cloud Agent containers.
+ * - Defaults artifacts output to `C:/opt/cursor/artifacts` so Cursor's Windows S3 harvester persists `job_result.json`, `run.log`, and bundles.
+ * - Enforces Zero-Key sandbox (`Remove-Item Env:\CURSOR_API_KEY`), hydrates `~/.config/cursor-use/hooks/on-wake.ps1` and `~/.config/cursor-use/env.sh` path pointers, stages bundles on persistent disk, verifies all parts before removing staged sources, and exits 0.
+ */
+export function buildWindowsSingleTurnEntrypointScript(input: EntrypointBuildInput): string {
+  validateJobId(input.jobId);
+  validateBundleName(input.bundleName);
+  assertInput(EPOCH_FENCE_RE.test(input.epochFence), `Invalid epoch fence "${input.epochFence}".`);
+  assertInput(input.command.trim().length > 0, "--cmd must be a non-empty command string.");
+  assertInput(
+    Number.isInteger(input.chunkMb) && input.chunkMb >= 1 && input.chunkMb <= 512,
+    "--chunk-mb must be an integer between 1 and 512.",
+  );
+  assertInput(
+    Number.isInteger(input.drainAfterSeconds) && input.drainAfterSeconds >= 1 && input.drainAfterSeconds <= 84_600,
+    "--drain-after must be between 1 and 84600 seconds.",
+  );
+
+  const normalizedCommand = input.command.replace(/\r\n/g, "\n");
+  const workloadPs1 = [
+    '$ErrorActionPreference = "Stop"',
+    '$ProgressPreference = "SilentlyContinue"',
+    'Remove-Item Env:\\CURSOR_API_KEY -ErrorAction SilentlyContinue',
+    '$HOME = if ($env:USERPROFILE) { $env:USERPROFILE } else { [Environment]::GetFolderPath("UserProfile") }',
+    '$CURSOR_JOB_ID = $env:CURSOR_JOB_ID',
+    '$CURSOR_JOB_EPOCH = $env:CURSOR_JOB_EPOCH',
+    '$CURSOR_JOB_MAX_EPOCHS = $env:CURSOR_JOB_MAX_EPOCHS',
+    '$CURSOR_JOB_EPOCH_FENCE = $env:CURSOR_JOB_EPOCH_FENCE',
+    '$CURSOR_JOB_ARTIFACTS_DIR = $env:CURSOR_JOB_ARTIFACTS_DIR',
+    '$CURSOR_JOB_STAGE_DIR = $env:CURSOR_JOB_STAGE_DIR',
+    '$CURSOR_JOB_CHECKPOINT_FILE = $env:CURSOR_JOB_CHECKPOINT_FILE',
+    '$CURSOR_JOB_DRAIN_AFTER_SEC = $env:CURSOR_JOB_DRAIN_AFTER_SEC',
+    '$CURSOR_JOB_DRAIN_DEADLINE_EPOCH = $env:CURSOR_JOB_DRAIN_DEADLINE_EPOCH',
+    normalizedCommand,
+    "",
+  ].join("\r\n");
+  const relClean = input.remoteWorkdir.replace(/^\$\{[^}]+\}[\\/]?/, "").replace(/^[\\/]+/, "").replace(/\//g, "\\");
+  const artifactsWin = input.artifactsDir.replace(/\//g, "\\");
+
+  const pyBundleScript = [
+    "import hashlib, json, os, secrets, sys, tarfile, time",
+    "src, dest, name, chunk = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])",
+    'gen = "g" + hex(int(time.time()*1000))[2:] + secrets.token_hex(3)',
+    "class StreamingPartWriter:",
+    "    def __init__(self):",
+    "        self.total = 0; self.parts = []; self.idx = 0; self.cur_bytes = 0",
+    "        self.cur_hash = None; self.cur_fp = None; self.cur_tmp = None; self.cur_pfn = None",
+    "    def _open_next(self):",
+    '        self.cur_pfn = f"{name}.{gen}.tar.part{self.idx:02d}"',
+    '        self.cur_tmp = os.path.join(dest, f".{self.cur_pfn}.tmp")',
+    '        self.cur_fp = open(self.cur_tmp, "wb")',
+    "        self.cur_hash = hashlib.sha256(); self.cur_bytes = 0",
+    "    def _close_cur(self):",
+    "        if self.cur_fp is None: return",
+    "        self.cur_fp.flush(); os.fsync(self.cur_fp.fileno()); self.cur_fp.close()",
+    "        os.replace(self.cur_tmp, os.path.join(dest, self.cur_pfn))",
+    '        self.parts.append({"index": self.idx, "filename": self.cur_pfn, "artifactPath": f"artifacts/{self.cur_pfn}", "bytes": self.cur_bytes, "sha256": self.cur_hash.hexdigest()})',
+    "        self.idx += 1; self.cur_fp = None",
+    "    def write(self, data):",
+    "        mv = memoryview(data); off = 0",
+    "        while off < len(mv):",
+    "            if self.cur_fp is None: self._open_next()",
+    "            room = chunk - self.cur_bytes",
+    "            piece = mv[off:off+room]",
+    "            self.cur_fp.write(piece); self.cur_hash.update(piece); tar_hash.update(piece)",
+    "            n = len(piece); self.cur_bytes += n; self.total += n; off += n",
+    "            if self.cur_bytes >= chunk: self._close_cur()",
+    "        return len(mv)",
+    "    def finish(self):",
+    "        if self.cur_fp is None and not self.parts: self._open_next()",
+    "        self._close_cur()",
+    "tar_hash = hashlib.sha256(); sink = StreamingPartWriter()",
+    "entries = 0; payload = 0",
+    'with tarfile.open(fileobj=sink, mode="w|", format=tarfile.USTAR_FORMAT) as tf:',
+    "    for root, dirs, files in os.walk(src):",
+    "        dirs.sort(); files.sort()",
+    "        for fn in files:",
+    '            if fn == ".DS_Store" or fn.startswith("._"): continue',
+    "            fp = os.path.join(root, fn)",
+    "            if os.path.islink(fp): continue",
+    '            rel = os.path.relpath(fp, src).replace(os.sep, "/")',
+    "            st = os.stat(fp); payload += st.st_size; entries += 1",
+    "            tf.add(fp, arcname=rel, recursive=False)",
+    "sink.finish()",
+    'man = {"schema":"v1","name":name,"format":"ustar","compression":"none","sourceKind":"directory","chunkBytes":chunk,"totalBytes":sink.total,"payloadBytes":payload,"tarSha256":tar_hash.hexdigest(),"entryCount":entries,"partCount":len(sink.parts),"createdAt":time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()),"parts":sink.parts}',
+    'mtmp = os.path.join(dest, f".{name}.bundle.json.tmp")',
+    'with open(mtmp, "w", encoding="utf-8") as f: json.dump(man, f); f.flush(); os.fsync(f.fileno())',
+    'os.replace(mtmp, os.path.join(dest, f"{name}.bundle.json"))',
+  ].join("\n");
+  return [
+    "& {",
+    '$ErrorActionPreference = "Stop"',
+    '$ProgressPreference = "SilentlyContinue"',
+    "Remove-Item Env:\\CURSOR_API_KEY -ErrorAction SilentlyContinue",
+    '$UserHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { [Environment]::GetFolderPath("UserProfile") }',
+    '$UserName = if ($env:USERNAME) { $env:USERNAME } else { "Docker" }',
+    'foreach ($d in @((Join-Path $UserHome ".local\\bin"), (Join-Path $UserHome ".local"), (Join-Path $UserHome ".cargo\\bin"), (Join-Path $UserHome ".bun\\bin"))) {',
+    '  if ($env:PATH -notlike "*$d*") { $env:PATH = "$d;$env:PATH" }',
+    "}",
+    '$WakePs1 = if ($env:CURSOR_USE_WAKE_HOOK_PS1) { $env:CURSOR_USE_WAKE_HOOK_PS1 } else { Join-Path $UserHome ".config\\cursor-use\\hooks\\on-wake.ps1" }',
+    "if (Test-Path -LiteralPath $WakePs1 -PathType Leaf) {",
+    '  $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"',
+    "  & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $WakePs1 *> $null",
+    "  $ErrorActionPreference = $prevEap",
+    "}",
+    '$EnvSh = if ($env:CURSOR_USE_ENV_FILE) { $env:CURSOR_USE_ENV_FILE } else { Join-Path $UserHome ".config\\cursor-use\\env.sh" }',
+    "if (Test-Path -LiteralPath $EnvSh -PathType Leaf) {",
+    "  foreach ($ln in (Get-Content -LiteralPath $EnvSh -ErrorAction SilentlyContinue)) {",
+    "    if ($ln -match \"^\\s*export\\s+([A-Za-z_][A-Za-z0-9_]*)='([^']*)'\\s*$\") {",
+    '      if ($Matches[1] -ne "CURSOR_API_KEY") { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }',
+    "    }",
+    "  }",
+    "}",
+    "Remove-Item Env:\\CURSOR_API_KEY -ErrorAction SilentlyContinue",
+    `$JobId = ${psSingleQuote(input.jobId)}`,
+    `$BundleName = ${psSingleQuote(input.bundleName)}`,
+    `$ChunkMb = ${String(input.chunkMb)}`,
+    `$ArtifactsDir = ${psSingleQuote(artifactsWin)}`,
+    `$EpochCur = ${String(input.epochCurrent)}`,
+    `$EpochMax = ${String(input.epochMax)}`,
+    `$EpochFence = ${psSingleQuote(input.epochFence)}`,
+    `$DrainAfter = ${String(input.drainAfterSeconds)}`,
+    `$JobWorkdir = Join-Path $UserHome ${psSingleQuote(relClean)}`,
+    '$EphemBase = if ($env:CURSOR_USE_EPHEMERAL_ROOT) { $env:CURSOR_USE_EPHEMERAL_ROOT } else { Join-Path ([IO.Path]::GetTempPath()) ("cursor-use-" + $UserName) }',
+    "$epItem = Get-Item -LiteralPath $EphemBase -Force -ErrorAction SilentlyContinue",
+    'if ($epItem -and ($epItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { [Console]::Error.WriteLine("Refusing reparse-point ephemeral root"); exit 0 }',
+    "New-Item -ItemType Directory -Path $EphemBase -Force | Out-Null",
+    '& icacls.exe $EphemBase /inheritance:r /grant:r "${UserName}:(OI)(CI)F" *> $null',
+    "$JobScratch = Join-Path $EphemBase $JobId",
+    '$JobPersistRoot = Join-Path $UserHome (".cursor-use-jobs\\" + $JobId)',
+    '$JobStageDir = Join-Path $JobPersistRoot "stage"',
+    "New-Item -ItemType Directory -Path $JobScratch -Force | Out-Null",
+    "New-Item -ItemType Directory -Path $JobStageDir -Force | Out-Null",
+    "New-Item -ItemType Directory -Path $JobWorkdir -Force | Out-Null",
+    "$artWritable = $false",
+    "try {",
+    "  New-Item -ItemType Directory -Path $ArtifactsDir -Force -ErrorAction Stop | Out-Null",
+    '  $probeTmp = Join-Path $ArtifactsDir (".cu-write-probe-" + [Guid]::NewGuid().ToString("N"))',
+    '  [IO.File]::WriteAllText($probeTmp, "ok")',
+    "  Remove-Item -LiteralPath $probeTmp -Force -ErrorAction SilentlyContinue",
+    "  $artWritable = $true",
+    "} catch { $artWritable = $false }",
+    "if (-not $artWritable) {",
+    '  $ArtifactsDir = Join-Path $JobPersistRoot "artifacts"',
+    "  New-Item -ItemType Directory -Path $ArtifactsDir -Force | Out-Null",
+    "}",
+    "try {",
+    "  $StartMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()",
+    "  $StartSec = [int][Math]::Floor($StartMs / 1000)",
+    "  $env:CURSOR_JOB_ID = $JobId",
+    "  $env:CURSOR_JOB_EPOCH = [string]$EpochCur",
+    "  $env:CURSOR_JOB_MAX_EPOCHS = [string]$EpochMax",
+    "  $env:CURSOR_JOB_EPOCH_FENCE = $EpochFence",
+    "  $env:CURSOR_JOB_ARTIFACTS_DIR = $ArtifactsDir",
+    "  $env:CURSOR_JOB_STAGE_DIR = $JobStageDir",
+    '  $env:CURSOR_JOB_CHECKPOINT_FILE = Join-Path $ArtifactsDir "resume_epoch.json"',
+    "  $env:CURSOR_JOB_DRAIN_AFTER_SEC = [string]$DrainAfter",
+    "  $env:CURSOR_JOB_DRAIN_DEADLINE_EPOCH = [string]($StartSec + $DrainAfter)",
+    '  $RunLog = Join-Path $ArtifactsDir "run.log"',
+    '  $WorkScript = Join-Path $JobScratch "workload.ps1"',
+    "  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)",
+    `  $WorkBody = ${psHereStringExpr(workloadPs1)}`,
+    "  [IO.File]::WriteAllText($WorkScript, $WorkBody, $utf8NoBom)",
+    "  $psi = New-Object System.Diagnostics.ProcessStartInfo",
+    '  $psi.FileName = "cmd.exe"',
+    '  $psi.Arguments = "/d /s /c ""powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File """"$WorkScript"""" > """"$RunLog"""" 2>&1"""',
+    "  $psi.WorkingDirectory = $JobWorkdir",
+    "  $psi.UseShellExecute = $false",
+    "  $psi.CreateNoWindow = $true",
+    "  $proc = [System.Diagnostics.Process]::Start($psi)",
+    "  $DrainTimedOut = $false",
+    "  $RealExit = 0",
+    "  if (-not $proc.WaitForExit($DrainAfter * 1000)) {",
+    "    $DrainTimedOut = $true",
+    "    & taskkill.exe /T /F /PID $proc.Id *> $null",
+    "    $proc.WaitForExit(5000) | Out-Null",
+    "    $RealExit = 124",
+    "  } else {",
+    "    $RealExit = $proc.ExitCode",
+    "  }",
+    "  $DurMs = [int][Math]::Max(0, ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $StartMs))",
+    '  $ResumeFile = Join-Path $ArtifactsDir "resume_epoch.json"',
+    "  $PausedEpoch = $false",
+    "  if ($DrainTimedOut -or ($RealExit -eq 75) -or (Test-Path -LiteralPath $ResumeFile)) {",
+    "    if (($RealExit -eq 0) -or ($RealExit -eq 75) -or $DrainTimedOut) { $PausedEpoch = $true }",
+    "  }",
+    "  $HasBundle = $false",
+    '  $BundleError = ""',
+    "  $StagedSources = New-Object System.Collections.Generic.List[string]",
+    "  $ChunkBytes = [int64]$ChunkMb * 1048576",
+    '  $ManifestPath = Join-Path $ArtifactsDir ($BundleName + ".bundle.json")',
+    "  $stageItems = @(Get-ChildItem -LiteralPath $JobStageDir -Force -ErrorAction SilentlyContinue)",
+    "  if (($stageItems.Count -eq 0) -and (-not (Test-Path -LiteralPath $ManifestPath))) {",
+    '    $skipNames = @("run.log", "resume_epoch.json", "cursor-use-lease.json", "assets")',
+    "    $directBytes = [int64]0",
+    "    $candItems = New-Object System.Collections.Generic.List[System.IO.FileSystemInfo]",
+    "    foreach ($it in @(Get-ChildItem -LiteralPath $ArtifactsDir -Force -ErrorAction SilentlyContinue)) {",
+    '      if ($skipNames -contains $it.Name -or $it.Name.EndsWith("job_result.json") -or $it.Name.EndsWith(".bundle.json") -or $it.Name.Contains(".tar.part")) { continue }',
+    "      if ($it.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }",
+    "      $candItems.Add($it)",
+    "      if ($it.PSIsContainer) {",
+    "        foreach ($sub in @(Get-ChildItem -LiteralPath $it.FullName -Recurse -File -Force -ErrorAction SilentlyContinue)) {",
+    "          if (-not ($sub.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $directBytes += $sub.Length }",
+    "        }",
+    "      } else {",
+    "        $directBytes += ([System.IO.FileInfo]$it).Length",
+    "      }",
+    "    }",
+    "    if ($directBytes -gt $ChunkBytes) {",
+    "      foreach ($it in $candItems) {",
+    "        $dst = Join-Path $JobStageDir $it.Name",
+    "        try {",
+    "          Copy-Item -LiteralPath $it.FullName -Destination $dst -Recurse -Force -ErrorAction Stop",
+    "          $StagedSources.Add($it.FullName)",
+    "        } catch {",
+    '          $BundleError = "Failed to stage " + $it.Name + ": " + $_.Exception.Message',
+    "          break",
+    "        }",
+    "      }",
+    "      $stageItems = @(Get-ChildItem -LiteralPath $JobStageDir -Force -ErrorAction SilentlyContinue)",
+    "    }",
+    "  }",
+    "  if ($BundleError) {",
+    "    Remove-Item -Path (Join-Path $JobStageDir '*') -Recurse -Force -ErrorAction SilentlyContinue",
+    '    Add-Content -LiteralPath $RunLog -Value ("BUNDLE_ERROR: " + $BundleError) -Encoding UTF8',
+    "  } elseif (Test-Path -LiteralPath $ManifestPath) {",
+    "    $HasBundle = $true",
+    "  } elseif ($stageItems.Count -gt 0) {",
+    "    $bundledOk = $false",
+    "    $cuCmd = Get-Command cursor-use.exe -ErrorAction SilentlyContinue",
+    "    if (-not $cuCmd) { $cuCmd = Get-Command cursor-use -ErrorAction SilentlyContinue }",
+    "    if ($cuCmd) {",
+    '      $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"',
+    "      & $cuCmd.Source artifacts bundle push --src $JobStageDir --dest $ArtifactsDir --name $BundleName --chunk-mb $ChunkMb --json >> $RunLog 2>&1",
+    "      if ($LASTEXITCODE -eq 0) { $bundledOk = $true }",
+    "      $ErrorActionPreference = $prevEap",
+    "    }",
+    "    if (-not $bundledOk) {",
+    "      $pyCmd = Get-Command python.exe -ErrorAction SilentlyContinue",
+    "      if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }",
+    "      if ($pyCmd) {",
+    '        $pyFile = Join-Path $JobScratch "bundle_push.py"',
+    `        $PyBundleBody = ${psHereStringExpr(pyBundleScript)}`,
+    "        [IO.File]::WriteAllText($pyFile, $PyBundleBody, $utf8NoBom)",
+    '        $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"',
+    "        & $pyCmd.Source $pyFile $JobStageDir $ArtifactsDir $BundleName ([string]$ChunkBytes) >> $RunLog 2>&1",
+    "        if ($LASTEXITCODE -eq 0) { $bundledOk = $true }",
+    "        $ErrorActionPreference = $prevEap",
+    "      }",
+    "    }",
+    "    if ($bundledOk -and (Test-Path -LiteralPath $ManifestPath)) {",
+    "      $manObj = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json",
+    "      $partsOk = ($manObj.parts -and $manObj.parts.Count -gt 0)",
+    "      if ($partsOk) {",
+    "        foreach ($pt in $manObj.parts) {",
+    "          $pp = Join-Path $ArtifactsDir ([string]$pt.filename)",
+    "          if (-not (Test-Path -LiteralPath $pp) -or ((Get-Item -LiteralPath $pp).Length -le 0)) { $partsOk = $false; break }",
+    "        }",
+    "      }",
+    "      if ($partsOk) {",
+    "        $HasBundle = $true",
+    "        foreach ($sp in $StagedSources) { Remove-Item -LiteralPath $sp -Recurse -Force -ErrorAction SilentlyContinue }",
+    "        Remove-Item -Path (Join-Path $JobStageDir '*') -Recurse -Force -ErrorAction SilentlyContinue",
+    "      } else {",
+    '        $BundleError = "Bundle verification failed; source artifacts retained intact"',
+    "        Remove-Item -LiteralPath $ManifestPath -Force -ErrorAction SilentlyContinue",
+    "        Remove-Item -Path (Join-Path $JobStageDir '*') -Recurse -Force -ErrorAction SilentlyContinue",
+    "      }",
+    "    } else {",
+    '      $BundleError = "Bundling failed or bundle manifest missing; source artifacts retained intact"',
+    "      Remove-Item -Path (Join-Path $JobStageDir '*') -Recurse -Force -ErrorAction SilentlyContinue",
+    '      Add-Content -LiteralPath $RunLog -Value ("BUNDLE_ERROR: " + $BundleError) -Encoding UTF8',
+    "    }",
+    "  }",
+    '  $CompletedAt = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")',
+    "  $resMap = [ordered]@{",
+    '    schema = "v1"',
+    "    jobId = $JobId",
+    "    epoch = [int]$EpochCur",
+    "    epochFence = $EpochFence",
+    "    exitCode = [int]$RealExit",
+    "    pausedEpoch = [bool]$PausedEpoch",
+    "    drainTimedOut = [bool]$DrainTimedOut",
+    '    platform = "windows"',
+    "    durationMs = [int]$DurMs",
+    "    bundleName = $BundleName",
+    "    hasBundle = [bool]$HasBundle",
+    "  }",
+    '  if ($BundleError) { $resMap["bundleError"] = $BundleError }',
+    '  $resMap["completedAt"] = $CompletedAt',
+    "  $resJson = ($resMap | ConvertTo-Json -Compress -Depth 5)",
+    '  $tmpRes = Join-Path $ArtifactsDir (".job_result.json.tmp-" + $PID)',
+    '  $tmpScoped = Join-Path $ArtifactsDir ("." + $JobId + ".job_result.json.tmp-" + $PID)',
+    "  [IO.File]::WriteAllText($tmpRes, $resJson, $utf8NoBom)",
+    '  Move-Item -LiteralPath $tmpRes -Destination (Join-Path $ArtifactsDir "job_result.json") -Force',
+    "  [IO.File]::WriteAllText($tmpScoped, $resJson, $utf8NoBom)",
+    '  Move-Item -LiteralPath $tmpScoped -Destination (Join-Path $ArtifactsDir ($JobId + ".job_result.json")) -Force',
+    '  [Console]::Out.WriteLine("DONE")',
+    "} finally {",
+    "  Remove-Item -LiteralPath $JobScratch -Recurse -Force -ErrorAction SilentlyContinue",
+    "}",
+    "}",
+    "exit 0",
+    "",
+  ].join("\r\n");
+}
+
+export function buildWindowsSingleTurnJobPrompt(entrypointPs1: string): string {
+  const cleanPs1 = entrypointPs1.replace(/\r\n/g, "\n").trim();
+  return [
+    "You are a deterministic single-turn Windows batch runner. STRICT RULES:",
+    "1. Execute the SINGLE foreground PowerShell command below ONCE via `run_terminal_cmd` (`is_background: false`, `timeout: 84600000`). NEVER set `is_background: true` and NEVER invoke `bash.exe`.",
+    "2. Do NOT inspect repositories, read logs, debug exit codes, modify scripts, retry commands, or write prose summaries.",
+    "3. Regardless of command output, reply with the exact single word `DONE` immediately after the command exits.",
+    "```powershell",
+    cleanPs1,
+    "```",
+  ].join("\n");
+}
+
 export type JobSubmitOptions = {
   readonly command: string;
   readonly env?: string | undefined;
@@ -890,6 +1231,18 @@ export function jobSubmit(options: JobSubmitOptions) {
     const config = yield* loadUserConfig();
     const jobStore = yield* JobStore;
 
+    const userCfg = tryLoadUserConfigSync();
+    let resolvedEnvPlatform: string | undefined;
+    let resolvedInboundSsh: boolean | undefined;
+    if (options.env) {
+      const cfgCaps = resolveEnvironmentCapabilities(options.env, userCfg);
+      if (cfgCaps.platform !== "unknown" || userCfg?.environments?.[options.env]?.inboundSsh !== undefined) {
+        resolvedEnvPlatform = cfgCaps.platform;
+        resolvedInboundSsh = cfgCaps.inboundSsh;
+      }
+    }
+    const effectiveJobPlatform = classifyJobPlatform(options.env, resolvedEnvPlatform);
+
     const validated = yield* operations.validate(() => {
       assertInput(options.command.trim().length > 0, "--cmd requires a non-empty deterministic command.");
       const hasTarget = Boolean(
@@ -906,23 +1259,17 @@ export function jobSubmit(options: JobSubmitOptions) {
       const maxEpochs = options.maxEpochs ?? 1;
       assertInput(Number.isInteger(maxEpochs) && maxEpochs >= 1 && maxEpochs <= 64, "--max-epochs must be 1..64.");
       const tier = options.tier ?? (options.model === undefined ? "cheap" : undefined);
-      const artifactsDir = (options.artifactsDir ?? DEFAULT_ARTIFACTS_DIR).trim();
-      assertInput(artifactsDir.startsWith("/") && !artifactsDir.includes(".."), "--artifacts must be an absolute normalized remote path.");
+      const defaultArtDir = effectiveJobPlatform === "windows" ? DEFAULT_WINDOWS_ARTIFACTS_DIR : DEFAULT_ARTIFACTS_DIR;
+      const artifactsDir = (options.artifactsDir ?? defaultArtDir).trim();
+      const isValidRemoteArt = (
+        artifactsDir.startsWith("/")
+        || (effectiveJobPlatform === "windows" && /^[A-Za-z]:[\\/]/.test(artifactsDir))
+      ) && !artifactsDir.includes("..");
+      assertInput(isValidRemoteArt, "--artifacts must be an absolute normalized remote path.");
       const pushPack = options.pushDir !== undefined ? packInlinePushDirectory(options.pushDir) : undefined;
       return { drainAfterSeconds, chunkMb, maxEpochs, tier, artifactsDir, pushPack };
     });
 
-    const userCfg = tryLoadUserConfigSync();
-    let resolvedEnvPlatform: string | undefined;
-    let resolvedInboundSsh: boolean | undefined;
-    if (options.env) {
-      const cfgCaps = resolveEnvironmentCapabilities(options.env, userCfg);
-      if (cfgCaps.platform !== "unknown" || userCfg?.environments?.[options.env]?.inboundSsh !== undefined) {
-        resolvedEnvPlatform = cfgCaps.platform;
-        resolvedInboundSsh = cfgCaps.inboundSsh;
-      }
-    }
-    const effectiveJobPlatform = classifyJobPlatform(options.env, resolvedEnvPlatform);
     if (options.pushDir !== undefined && (effectiveJobPlatform === "windows" || resolvedInboundSsh === false)) {
       const envArg = options.env ? ` --env ${options.env}` : "";
       const repoArg = options.repo ? ` --repo ${options.repo}` : " --repo <url>";
@@ -983,7 +1330,9 @@ export function jobSubmit(options: JobSubmitOptions) {
     const epochFence = preExistingSubmitted?.epochFence ?? mintEpochFence(1);
     const requestId = options.requestId ?? `req_${jobId}`;
     const relWorkdir = `.cursor-use-jobs/${jobId}/workspace`;
-    const remoteWorkdir = `\${HOME:-/tmp}/${relWorkdir}`;
+    const remoteWorkdir = effectiveJobPlatform === "windows"
+      ? `\${USERPROFILE}/${relWorkdir}`
+      : `\${HOME:-/tmp}/${relWorkdir}`;
     const stagedMode: "none" | "inline" | "vm-push" = options.pushDir === undefined
       ? "none"
       : (validated.pushPack !== null && validated.pushPack !== undefined ? "inline" : "vm-push");
@@ -997,6 +1346,12 @@ export function jobSubmit(options: JobSubmitOptions) {
         delegateEndpoint: options.delegateEndpoint,
         defaultEnv: options.env,
       }));
+      if (dlgSpec.endpoint === "reverse") {
+        return yield* Effect.fail(new Fault({
+          code: "INVALID_INPUT",
+          message: "Detached `job submit --delegate-pool` requires a direct `--delegate-endpoint ssh://user@host` (reverse SSH loopback bridges apply to `vm up` and `pool acquire`).",
+        }));
+      }
       const dlgStore = makePoolDelegationStore(defaultStateDir());
       const minted = yield* dlgStore.mint({
         endpoint: dlgSpec.endpoint,
@@ -1007,17 +1362,26 @@ export function jobSubmit(options: JobSubmitOptions) {
         parentTtlSeconds: validated.drainAfterSeconds,
       });
       delegationInfo = minted.info;
-      effectiveCommand = `${buildDelegationEnvSnippetForPrompt(minted.rawToken, dlgSpec.endpoint)}\n${options.command}`;
+      const envSnippet = effectiveJobPlatform === "windows"
+        ? buildWindowsDelegationEnvSnippetForPrompt(minted.rawToken, dlgSpec.endpoint)
+        : buildDelegationEnvSnippetForPrompt(minted.rawToken, dlgSpec.endpoint);
+      effectiveCommand = `${envSnippet}\n${options.command}`;
     } else if (options.delegatePool !== undefined && options.dryRun) {
-      yield* operations.validate(() => validateDelegatePoolOptions({
+      const drySpec = yield* operations.validate(() => validateDelegatePoolOptions({
         delegatePool: options.delegatePool!,
         delegateEnvs: options.delegateEnvs,
         delegateEndpoint: options.delegateEndpoint,
         defaultEnv: options.env,
       }));
+      if (drySpec.endpoint === "reverse") {
+        return yield* Effect.fail(new Fault({
+          code: "INVALID_INPUT",
+          message: "Detached `job submit --delegate-pool` requires a direct `--delegate-endpoint ssh://user@host` (reverse SSH loopback bridges apply to `vm up` and `pool acquire`).",
+        }));
+      }
     }
 
-    const entrypoint = buildSingleTurnEntrypointScript({
+    const entryInput: EntrypointBuildInput = {
       jobId,
       command: effectiveCommand,
       artifactsDir: validated.artifactsDir,
@@ -1029,8 +1393,13 @@ export function jobSubmit(options: JobSubmitOptions) {
       epochFence,
       remoteWorkdir: relWorkdir,
       inlinePushBase64TarGz: validated.pushPack?.base64TarGz,
-    });
-    const prompt = buildSingleTurnJobPrompt(entrypoint);
+    };
+    const entrypoint = effectiveJobPlatform === "windows"
+      ? buildWindowsSingleTurnEntrypointScript(entryInput)
+      : buildSingleTurnEntrypointScript(entryInput);
+    const prompt = effectiveJobPlatform === "windows"
+      ? buildWindowsSingleTurnJobPrompt(entrypoint)
+      : buildSingleTurnJobPrompt(entrypoint);
 
     if (options.dryRun) {
       const launchPreview = yield* operations.validate(() => operations.previewLaunch({
@@ -1426,9 +1795,11 @@ export function jobResume(options: {
       : job.drainAfterSeconds;
     const nextFence = mintEpochFence(nextEpoch);
     const resumeReqId = options.requestId ?? `req_${job.jobId}_ep${nextEpoch}_${nextFence.slice(-4)}`;
-    const recoveryMode = job.platform === "macos" ? "rehydrate-followup" as const : "thaw-in-place" as const;
+    const recoveryMode = (job.platform === "macos" || job.platform === "windows")
+      ? "rehydrate-followup" as const
+      : "thaw-in-place" as const;
 
-    const entrypoint = buildSingleTurnEntrypointScript({
+    const resumeEntryInput: EntrypointBuildInput = {
       jobId: job.jobId,
       command: job.command,
       artifactsDir: job.artifactsDir,
@@ -1439,8 +1810,13 @@ export function jobResume(options: {
       epochMax: effectiveMaxEpochs,
       epochFence: nextFence,
       remoteWorkdir: `.cursor-use-jobs/${job.jobId}/workspace`,
-    });
-    const prompt = buildSingleTurnJobPrompt(entrypoint);
+    };
+    const entrypoint = job.platform === "windows"
+      ? buildWindowsSingleTurnEntrypointScript(resumeEntryInput)
+      : buildSingleTurnEntrypointScript(resumeEntryInput);
+    const prompt = job.platform === "windows"
+      ? buildWindowsSingleTurnJobPrompt(entrypoint)
+      : buildSingleTurnJobPrompt(entrypoint);
 
     if (options.dryRun) {
       return {

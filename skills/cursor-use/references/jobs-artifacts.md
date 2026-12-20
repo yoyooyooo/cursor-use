@@ -5,6 +5,7 @@ Use this reference for single-turn detached cloud batch jobs and multi-part arti
 ## Detached Batch Jobs
 
 - `cursor-use job submit --env <env> --cmd '<command>' --push $HOME/work/<project> --drain-after 40m --max-epochs 1` submits a deterministic Exit-0 batch job without autonomous self-chaining.
+- On Windows environments (`platform: "windows"`), `job submit` and `job resume` automatically emit a PowerShell 5.1 native entrypoint and default `--artifacts` to `C:/opt/cursor/artifacts`.
 - `cursor-use job status <job-id>` refreshes remote status and restores the true deterministic `exitCode` from `job_result.json`.
 - `cursor-use job resume <job-id> --max-epochs 2 --drain-after 40m` continues a `paused_epoch` job on the same `agentId`.
 - `cursor-use job pull <job-id> --out ./out --archive` downloads `job_result.json`, `run.log`, and verified `.tar.partNN` bundles before optionally archiving the Cloud Agent.
