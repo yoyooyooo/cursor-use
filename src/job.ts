@@ -20,6 +20,7 @@ import {
   validateDelegatePoolOptions,
   type DelegationPublicInfo,
 } from "./pool-delegation.ts";
+import { cascadeRevokeDelegationsForParent } from "./pool.ts";
 import {
   bundlePull,
   DEFAULT_ARTIFACTS_DIR,
@@ -1618,8 +1619,7 @@ export function jobSubmit(options: JobSubmitOptions) {
       const refreshed = yield* jobStatus({ jobId, refresh: true });
       record = refreshed.job;
       if (delegationInfo) {
-        const poolMod = yield* Effect.promise(() => import("./pool.ts"));
-        yield* poolMod.cascadeRevokeDelegationsForParent({
+        yield* cascadeRevokeDelegationsForParent({
           parentAgentId: agentId,
           parentLeaseId: jobId,
           stateDir: defaultStateDir(),
@@ -2046,8 +2046,7 @@ export function jobPull(options: {
         () => [] as const,
       );
       if (activeForJob.length > 0) {
-        const poolMod = yield* Effect.promise(() => import("./pool.ts"));
-        yield* poolMod.cascadeRevokeDelegationsForParent({
+        yield* cascadeRevokeDelegationsForParent({
           parentAgentId: job.agentId,
           parentLeaseId: job.jobId,
           stateDir: defaultStateDir(),
@@ -2114,8 +2113,7 @@ export function jobCancel(options: {
         () => [] as const,
       );
       if (activeForJob.length > 0) {
-        const poolMod = yield* Effect.promise(() => import("./pool.ts"));
-        yield* poolMod.cascadeRevokeDelegationsForParent({
+        yield* cascadeRevokeDelegationsForParent({
           parentAgentId: job.agentId,
           parentLeaseId: job.jobId,
           stateDir: defaultStateDir(),

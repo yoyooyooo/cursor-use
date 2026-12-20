@@ -6,7 +6,8 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
-- Statically import `poolComplete` into delegated cascade reap so a `bun build --compile` binary unpins the parent, releases child leases, and records `cascade_reap` instead of failing `import("./pool.ts")` inside `/$bunfs`.
+- Statically import `poolComplete` into delegated cascade reap so a `bun build --compile` binary unpins the parent, releases child leases, and records `cascade_reap` instead of failing to load `pool.ts` from `/$bunfs`.
+- Statically import `cascadeRevokeDelegationsForParent` on `vm down`, `job` finish/cancel, and `run --delegate-pool` so a compiled binary revokes parent delegations without a runtime relative import of `pool.ts` or `vm.ts`.
 - Clear `$HOME/.cursor-use/lock` on released warm child VMs during `pool complete` and delegation-revoke fallback, so the next `pool acquire` is not rejected by a still-valid fenced lock.
 - Raise the live E2E-B bridge-heal budget to 75s and match E2E-E disk hits to real credential values, skipping read-only skill documentation.
 
