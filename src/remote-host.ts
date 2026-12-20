@@ -625,7 +625,11 @@ export function forwardToRemoteHost(
     // Always source XDG env.sh if present (e.g. RAM-backed API key) and inject --local to prevent forwarding recursion.
     const remoteCmdParts = [remoteBin, "--local", ...forwardedArgs];
     const envHook = 'if [ -r "$HOME/.config/cursor-use/env.sh" ] && [ ! -L "$HOME/.config/cursor-use/env.sh" ]; then . "$HOME/.config/cursor-use/env.sh"; fi';
-    const remoteShellCmd = `${envHook}; ${remoteCmdParts.map(shellQuote).join(" ")}`;
+    const outputParentDirs = [...new Set(outputMappings.map((mapping) => dirname(mapping.remotePath)))];
+    const mkdirHook = outputParentDirs.length > 0
+      ? `mkdir -p -m 0700 ${outputParentDirs.map(shellQuote).join(" ")} && `
+      : "";
+    const remoteShellCmd = `${envHook}; ${mkdirHook}${remoteCmdParts.map(shellQuote).join(" ")}`;
     const res = runSshCommand(sshBin, host, remoteShellCmd, {
       input: stdinBytes,
       env,
