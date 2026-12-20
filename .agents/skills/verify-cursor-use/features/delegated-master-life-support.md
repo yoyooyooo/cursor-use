@@ -7,7 +7,7 @@ A Linux master VM holds a pool delegation with no `CURSOR_API_KEY`, a 4-line `po
 - Inject `unset CURSOR_API_KEY` plus token, endpoint, and env-file path (four lines, mode `0600`).
 - Heartbeat stamps `/tmp/cursor-use-lease.expires` only when `rollover-in-progress` is absent at the `mv`.
 - Compressed rollover (`--rollover-after 90s`, `--delegate-hard-ttl 90s`) keeps detached `PID_0` and its in-memory token alive across `run_1` to `run_2`.
-- `kill -9` of the reverse bridge is healed by the hub reconcile timer within 50 seconds. The client does not call `vm reconcile`.
+- `kill -9` of the reverse bridge is healed by the hub reconcile timer within 75s. The client does not call `vm reconcile`.
 - `SIGTERM` of `PID_0`, watched via `workload.pid`, lets the hub timer cascade-reap the pin, the bridge, and child leases.
 
 ## How to get to it (user POV)

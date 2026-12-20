@@ -6,7 +6,7 @@ Use this reference for lease-locked warm Cloud VMs, multi-platform warm pools, T
 
 - `cursor-use vm up --env <env> --name <vm-name> --ttl 30m` launches, wakes, or 0-token hot-extends a warm Cloud VM.
 - `cursor-use vm list` discovers online Tailscale-tagged peers and remaining TTLs.
-- `cursor-use vm exec --name <vm-name> --cmd '<command>'` executes via `bash -lc` at 0 LLM tokens with sliding-lease renewal.
+- `cursor-use vm exec --name <vm-name> --cmd '<command>'` executes via `bash -lc` at 0 LLM tokens with sliding-lease renewal. If SSH is already up and `vm reconcile` has removed the lease file for rollover, a concurrent `409 agent_busy` does not fail the exec and does not send a second wake follow-up.
 - `cursor-use vm exec --name <vm-name> --cmd '<command>' --detach --log-file /tmp/run.log` starts a detached background session and closes SSH FDs immediately.
 - `cursor-use vm push <local> <remote>` and `cursor-use vm pull <remote> <local>` sync via `rsync` with `scp` fallback (and S3 artifact fallback on pull).
 - `cursor-use vm down --name <vm-name> --out <dir> --archive` waits for clean terminal run status, pulls `/opt/cursor/artifacts/*`, and optionally archives.

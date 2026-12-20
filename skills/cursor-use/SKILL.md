@@ -74,7 +74,7 @@ Grant a Linux master VM bounded authority to lease up to `K` workers with zero `
 - `pool-delegation.env` is mode `0600`, starts with `unset CURSOR_API_KEY`, and is re-read on every `pool` command so a healed bridge port applies with no restart.
 - `cursor-use pool renew` extends a child lease at 0 LLM tokens and sets `rolloverRecommended` once run age reaches 22h.
 - `cursor-use pool heartbeat` / `pool complete --pid <n>` bind liveness to a workload PID. Completion cascade-reaps child leases and unpins the master.
-- `cursor-use vm reconcile` rolls the master near 23.5h, renews delegations, restarts a dead reverse bridge, and rotates caller keys with a 120s grace.
+- `cursor-use vm reconcile` rolls the master near 23.5h, renews delegations, restarts a dead reverse bridge, and rotates caller keys with a 120s grace. While that rollover has SSH up but the lease file removed, `vm exec` rides the existing session instead of colliding with the rollover follow-up.
 - `cursor-use trace <selector>` prints the redacted `lifecycle_events` timeline (`--host ssh://...` forwards like other control-plane commands).
 
 ## Deep-Dive References
