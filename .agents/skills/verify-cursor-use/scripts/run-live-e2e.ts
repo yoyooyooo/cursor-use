@@ -564,7 +564,7 @@ async function caseA(session: Session): Promise<LiveE2eCase> {
     session.memToken = memToken;
     assertions.memTokenBytes = memToken.length;
 
-    const acquired = vmExec(session, `cursor-use --local pool acquire --env ${session.envName} --min 1 --priority eco --ttl 180s --json`, 300_000);
+    const acquired = vmExec(session, `cursor-use --local pool acquire --env ${session.envName} --min 1 --priority eco --ttl 600s --json`, 300_000);
     if (acquired.exitCode !== 0) throw new Error(acquired.errorMessage ?? (acquired.stdout || "child pool acquire failed"));
     const slotId = findString(parseJsonLines(acquired.stdout), "slotId");
     if (!slotId) throw new Error("child acquire did not return a slot id");
