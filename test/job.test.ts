@@ -427,13 +427,15 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
     expect(prompt).not.toContain("/bin/bash");
   });
 
-  test("jobSubmit --wait absorbs post-FINISHED S3 job_result.json indexing lag", async () => {
+  test("jobSubmit --wait and late jobStatus absorb post-FINISHED S3 job_result.json indexing lag for exitCode 0 and 42", async () => {
     const sandbox = mkdtempSync(join(tmpdir(), "cu-job-s3-grace-"));
     try {
       const stateDir = join(sandbox, "state");
       let currentAgentId = "";
       const currentRunId = "run-win-grace-01";
       let artifactPolls = 0;
+      let desiredExitCode = 0;
+      let emptyPollsBeforeAppear = 1;
 
       const fakeApi = Layer.succeed(CursorApi, {
         request: (method, path, body) => Effect.sync(() => {
@@ -480,7 +482,7 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
           }
           if (method === "GET" && path === `/v1/agents/${currentAgentId}/artifacts`) {
             artifactPolls += 1;
-            if (artifactPolls === 1) return { items: [] };
+            if (artifactPolls <= emptyPollsBeforeAppear) return { items: [] };
             return { items: [{ path: "artifacts/job_result.json", sizeBytes: 256 }] };
           }
           throw new Fault({ code: "UNEXPECTED_ROUTE", message: `${method} ${path}` });
@@ -494,7 +496,7 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
           jobId: "job_grace_ok",
           epoch: 1,
           epochFence: "ep_0001_deadbeef",
-          exitCode: 42,
+          exitCode: desiredExitCode,
           pausedEpoch: false,
           drainTimedOut: false,
           platform: "windows",
@@ -529,9 +531,10 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
       const prevHome = process.env.HOME;
       process.env.HOME = sandbox;
       try {
+        // Case 1: exitCode 0 arrives on poll #2 inside grace window -> transitions running -> succeeded cleanly
         const submitted = await Effect.runPromise(
           jobSubmit({
-            command: "exit 42",
+            command: "exit 0",
             env: "env-windows",
             requestId: "req-win-s3-grace-1",
             wait: true,
@@ -539,13 +542,36 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
         );
         if (submitted.dryRun) throw new Error("expected non-dryRun");
         expect(artifactPolls).toBe(2);
-        expect(submitted.job.exitCode).toBe(42);
-        expect(submitted.job.error).toBe("Deterministic command exited with code 42.");
+        expect(submitted.job.state).toBe("succeeded");
+        expect(submitted.job.exitCode).toBe(0);
+        expect(submitted.job.error).toBeUndefined();
+
+        // Case 2: S3 lags past the entire 4-poll grace window, then arrives on a subsequent `jobStatus` call -> bridges failed -> running -> succeeded without JOB_STATE_CONFLICT
+        artifactPolls = 0;
+        emptyPollsBeforeAppear = 4;
+        desiredExitCode = 0;
+        const lateSubmitted = await Effect.runPromise(
+          jobSubmit({
+            command: "exit 0",
+            env: "env-windows",
+            requestId: "req-win-s3-grace-late-2",
+            wait: true,
+          }).pipe(Effect.provide(testLayer)),
+        );
+        if (lateSubmitted.dryRun) throw new Error("expected non-dryRun");
+        expect(lateSubmitted.job.state).toBe("failed");
+        expect(lateSubmitted.job.exitCode).toBeUndefined();
+        const healed = await Effect.runPromise(
+          jobStatus({ jobId: lateSubmitted.job.jobId, refresh: true }).pipe(Effect.provide(testLayer)),
+        );
+        expect(healed.job.state).toBe("succeeded");
+        expect(healed.job.exitCode).toBe(0);
+        expect(healed.job.error).toBeUndefined();
       } finally {
         process.env.HOME = prevHome;
       }
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 });

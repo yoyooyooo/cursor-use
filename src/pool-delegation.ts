@@ -1681,6 +1681,11 @@ export function servePoolReverseBridge<R = never>(
                   settled = true;
                   try { child.stdin?.end(); } catch { /* ignore */ }
                   try { child.kill("SIGTERM"); } catch { /* ignore */ }
+                  setTimeout(() => {
+                    if (child.exitCode === null) {
+                      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+                    }
+                  }, 200).unref();
                   if (sshChild === child) sshChild = undefined;
                   resAttempt({ ok: false, err: `SSH -R timed out waiting for CU_BRIDGE_READY (${errOut.trim()})` });
                 }
