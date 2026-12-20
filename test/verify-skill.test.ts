@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runWireTwins, type WireTwinReport } from "../.agents/skills/verify-cursor-use/scripts/run-wire-twins.ts";
-import { diskScanSkipMask, parseLiveE2eArgs, resolveConfiguredHubHost } from "../.agents/skills/verify-cursor-use/scripts/run-live-e2e.ts";
+import { diskScanSkipMask, probeCallerKeyAfterReap, parseLiveE2eArgs, resolveConfiguredHubHost } from "../.agents/skills/verify-cursor-use/scripts/run-live-e2e.ts";
 
 test("verify-cursor-use Wire-Twin suite passes all 11 end-to-end scenarios", async () => {
   const evidenceDir = mkdtempSync(join(tmpdir(), "cu-verify-skill-"));
@@ -86,4 +86,24 @@ test("E2E disk scan skips hermetic test fixtures and still scans runtime secret 
     const [path, expected] = cases[index]!;
     expect({ path, skipped: mask[index] }).toEqual({ path, skipped: expected });
   }
+});
+
+test("post-reap caller-key probe budgets for unpinned VM re-lease and retries transient empty stdout", async () => {
+  const timeouts: number[] = [];
+  const pauses: number[] = [];
+  const outputs = ["", "MODE=600\nHTTP:000\n", "MODE=600\nSHA=0123456789abcdef0123456789abcdef01234567\nHTTP:401\n"];
+  const res = await probeCallerKeyAfterReap(
+    (timeoutMs) => {
+      const idx = timeouts.length;
+      timeouts.push(timeoutMs);
+      return { exitCode: idx === 0 ? 1 : 0, stdout: outputs[idx] ?? "", stderr: "" };
+    },
+    async (ms) => {
+      pauses.push(ms);
+    },
+  );
+  expect(res.http).toBe(401);
+  expect(res.attempts).toBe(3);
+  expect(timeouts).toEqual([240_000, 180_000, 180_000]);
+  expect(pauses).toEqual([4_000, 4_000]);
 });
