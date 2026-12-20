@@ -361,4 +361,73 @@ if [ "\${CURSOR_API_KEY:-}" = "hydrated_from_xdg_env_sh" ]; then echo '{"ok":tru
       rmSync(simRoot, { recursive: true, force: true });
     }
   });
+  test("pre-creates relay parent directories on remote hub for vm pull and single-file artifacts download", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "cursor-use-rh-vmpull-"));
+    try {
+      const fakeSsh = join(tmp, "fake-ssh.sh");
+      writeFileSync(
+        fakeSsh,
+        '#!/usr/bin/env bash\nset -eu\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c "$1"\n',
+        { mode: 0o755 },
+      );
+      const fakeRemoteBin = join(tmp, "fake-cursor-use.sh");
+      writeFileSync(
+        fakeRemoteBin,
+        [
+          "#!/usr/bin/env bash",
+          "set -eu",
+          'if [ "$2" = "vm" ] && [ "$3" = "pull" ]; then',
+          '  dst="${@: -2:1}"',
+          '  parent="$(dirname "$dst")"',
+          '  if [ ! -d "$parent" ]; then',
+          '    echo "missing parent: $parent" >&2',
+          "    exit 3",
+          "  fi",
+          '  printf "M4B-BYTES" > "$dst"',
+          '  printf \'{"ok":true,"data":{"dst":"%s"}}\\n\' "$dst"',
+          "  exit 0",
+          "fi",
+          'if [ "$2" = "artifacts" ] && [ "$3" = "download" ]; then',
+          '  dst=""',
+          '  prev=""',
+          '  for arg in "$@"; do',
+          '    if [ "$prev" = "--output" ]; then dst="$arg"; fi',
+          '    prev="$arg"',
+          "  done",
+          '  parent="$(dirname "$dst")"',
+          '  if [ ! -d "$parent" ]; then',
+          '    echo "missing artifact parent: $parent" >&2',
+          "    exit 3",
+          "  fi",
+          '  printf "ART-BYTES" > "$dst"',
+          '  printf \'{"ok":true,"data":{"output":"%s"}}\\n\' "$dst"',
+          "  exit 0",
+          "fi",
+          "exit 1",
+        ].join("\n") + "\n",
+        { mode: 0o755 },
+      );
+      const host = parseSshHostUrl("ssh://hub@remote.example", "--host");
+      const localM4b = join(tmp, "pulled", "book.m4b");
+      const pullRes = forwardToRemoteHost(
+        host,
+        ["vm", "pull", "--name", "demo-vm", "/home/ubuntu/out/book.m4b", localM4b, "--json"],
+        { sshBin: fakeSsh, remoteBin: fakeRemoteBin, env: { ...process.env, HOME: tmp, CURSOR_USE_RELAY_BASE: join(tmp, "relay") } },
+      );
+      expect(pullRes.exitCode).toBe(0);
+      expect(readFileSync(localM4b, "utf8")).toBe("M4B-BYTES");
+
+      const localArtifact = join(tmp, "pulled", "single.bin");
+      const dlRes = forwardToRemoteHost(
+        host,
+        ["artifacts", "download", "--agent-id", "bc-demo", "--path", "out.bin", "--output", localArtifact, "--json"],
+        { sshBin: fakeSsh, remoteBin: fakeRemoteBin, env: { ...process.env, HOME: tmp, CURSOR_USE_RELAY_BASE: join(tmp, "relay") } },
+      );
+      expect(dlRes.exitCode).toBe(0);
+      expect(readFileSync(localArtifact, "utf8")).toBe("ART-BYTES");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
 });
