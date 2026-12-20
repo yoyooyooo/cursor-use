@@ -796,13 +796,13 @@ export function buildSingleTurnEntrypointScript(input: EntrypointBuildInput): st
     '    else',
     '      BUNDLE_ERROR="Bundle verification failed; source artifacts retained intact"',
     '      rm -f "$ARTIFACTS_DIR"/."${BUNDLE_NAME}"*.tmp "$ARTIFACTS_DIR"/"${BUNDLE_NAME}".bundle.json 2>/dev/null || true',
-    '      rm -rf "$JOB_STAGE_DIR"/* 2>/dev/null || true',
+    '      if [ -s "$STAGED_SOURCES_FILE" ]; then rm -rf "$JOB_STAGE_DIR"/* 2>/dev/null || true; fi',
     '    fi',
     '  else',
     '    _raw_err=$(tail -n 5 "$BUNDLE_ERR_FILE" 2>/dev/null | cut -c1-400)',
     '    BUNDLE_ERROR="${_raw_err:-Bundling failed or bundle manifest missing; source artifacts retained intact}"',
     '    rm -f "$ARTIFACTS_DIR"/."${BUNDLE_NAME}"*.tmp 2>/dev/null || true',
-    '    rm -rf "$JOB_STAGE_DIR"/* 2>/dev/null || true',
+    '    if [ -s "$STAGED_SOURCES_FILE" ]; then rm -rf "$JOB_STAGE_DIR"/* 2>/dev/null || true; fi',
     '    printf "BUNDLE_ERROR: %s\n" "$BUNDLE_ERROR" >>"$RUN_LOG"',
     '  fi',
     'fi',
@@ -862,8 +862,25 @@ function psSingleQuote(value: string): string {
 
 function psHereStringExpr(text: string): string {
   const normalized = text.replace(/\r\n/g, "\n");
-  const parts = normalized.split(/^'@$/m);
-  return parts.map((p) => `@'\r\n${p.replace(/\n/g, "\r\n")}\r\n'@`).join(" + \"`r`n'@`r`n\" + ");
+  const lines = normalized.split("\n");
+  const segments: string[] = [];
+  let safeBuf: string[] = [];
+  const flushSafe = () => {
+    if (safeBuf.length > 0) {
+      segments.push(`@'\r\n${safeBuf.join("\r\n")}\r\n'@`);
+      safeBuf = [];
+    }
+  };
+  for (const ln of lines) {
+    if (ln.startsWith("'@")) {
+      flushSafe();
+      segments.push(psSingleQuote(ln));
+    } else {
+      safeBuf.push(ln);
+    }
+  }
+  flushSafe();
+  return segments.length > 0 ? segments.join(' + "`r`n" + ') : "''";
 }
 
 function buildWindowsDelegationEnvSnippetForPrompt(rawToken: string, endpoint: string): string {
@@ -1041,7 +1058,7 @@ export function buildWindowsSingleTurnEntrypointScript(input: EntrypointBuildInp
     "  [IO.File]::WriteAllText($WorkScript, $WorkBody, $utf8NoBom)",
     "  $psi = New-Object System.Diagnostics.ProcessStartInfo",
     '  $psi.FileName = "cmd.exe"',
-    '  $psi.Arguments = "/d /s /c ""powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File """"$WorkScript"""" > """"$RunLog"""" 2>&1"""',
+    '  $psi.Arguments = "/d /s /c ""powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$WorkScript"" > ""$RunLog"" 2>&1"""',
     "  $psi.WorkingDirectory = $JobWorkdir",
     "  $psi.UseShellExecute = $false",
     "  $psi.CreateNoWindow = $true",
@@ -1099,7 +1116,7 @@ export function buildWindowsSingleTurnEntrypointScript(input: EntrypointBuildInp
     "    }",
     "  }",
     "  if ($BundleError) {",
-    "    Remove-Item -Path (Join-Path $JobStageDir '*') -Recurse -Force -ErrorAction SilentlyContinue",
+    "    if ($StagedSources.Count -gt 0) { Remove-Item -Path (Join-Path $JobStageDir '*') -Recurse -Force -ErrorAction SilentlyContinue }",
     '    Add-Content -LiteralPath $RunLog -Value ("BUNDLE_ERROR: " + $BundleError) -Encoding UTF8',
     "  } elseif (Test-Path -LiteralPath $ManifestPath) {",
     "    $HasBundle = $true",
@@ -1142,11 +1159,11 @@ export function buildWindowsSingleTurnEntrypointScript(input: EntrypointBuildInp
     "      } else {",
     '        $BundleError = "Bundle verification failed; source artifacts retained intact"',
     "        Remove-Item -LiteralPath $ManifestPath -Force -ErrorAction SilentlyContinue",
-    "        Remove-Item -Path (Join-Path $JobStageDir '*') -Recurse -Force -ErrorAction SilentlyContinue",
+    "        if ($StagedSources.Count -gt 0) { Remove-Item -Path (Join-Path $JobStageDir '*') -Recurse -Force -ErrorAction SilentlyContinue }",
     "      }",
     "    } else {",
     '      $BundleError = "Bundling failed or bundle manifest missing; source artifacts retained intact"',
-    "      Remove-Item -Path (Join-Path $JobStageDir '*') -Recurse -Force -ErrorAction SilentlyContinue",
+    "      if ($StagedSources.Count -gt 0) { Remove-Item -Path (Join-Path $JobStageDir '*') -Recurse -Force -ErrorAction SilentlyContinue }",
     '      Add-Content -LiteralPath $RunLog -Value ("BUNDLE_ERROR: " + $BundleError) -Encoding UTF8',
     "    }",
     "  }",

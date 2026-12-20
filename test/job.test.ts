@@ -399,7 +399,7 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
     expect(DEFAULT_WINDOWS_ARTIFACTS_DIR).toBe("C:/opt/cursor/artifacts");
     const ps1 = buildWindowsSingleTurnEntrypointScript({
       jobId: "job_winplain001",
-      command: '$out = Join-Path $CURSOR_JOB_ARTIFACTS_DIR "win_probe.json"; [IO.File]::WriteAllText($out, "{\\"ok\\":true}"); exit 42',
+      command: '$out = Join-Path $CURSOR_JOB_ARTIFACTS_DIR "win_probe.json"\n\'@ ; Write-Output "escaped-here-end"\n[IO.File]::WriteAllText($out, "{\\"ok\\":true}")\nexit 42',
       artifactsDir: DEFAULT_WINDOWS_ARTIFACTS_DIR,
       bundleName: "win-bundle",
       chunkMb: 90,
@@ -414,6 +414,9 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
     expect(ps1).toContain("C:\\opt\\cursor\\artifacts");
     expect(ps1).toContain("on-wake.ps1");
     expect(ps1).toContain("Remove-Item Env:\\CURSOR_API_KEY");
+    expect(ps1).toContain("'''@ ; Write-Output \"escaped-here-end\"'");
+    expect(ps1).toContain('if ($StagedSources.Count -gt 0)');
+    expect(ps1).not.toContain('""""$WorkScript""""');
 
     const prompt = buildWindowsSingleTurnJobPrompt(ps1);
     expect(prompt).toContain("```powershell");
