@@ -6,6 +6,12 @@
 
 ## Unreleased
 
+## 0.9.3 - 2026-12-20
+
+- 在云端 VM 启动委托池心跳守护进程时显式通过 `/bin/sh` 解释执行脚本并补齐用户级 CLI `PATH`，兼容 Linux Firecracker 容器以 `noexec` 挂载 `/dev/shm` 内存盘的场景。
+- SSH `-R` 反向桥接隧道保持 `stdin` 管道并在吊销时立即关闭（远端 `cat >/dev/null` 即刻感知 `EOF` 退出），消除远端 `sleep` 残留进程。
+- 为 `job submit --wait` 与 `job resume --wait` 增加有界 `FINISHED` 后 S3 产物索引宽限轮询（`1.5s`、`2.5s`、`4s`），吸收跨平台容器退出后数秒内的对象存储入库延迟。
+
 ## 0.9.2 - 2026-12-20
 
 - 云端 VM 内委托池心跳守护进程改用 `close_fds=True, start_new_session=True`（及 `3>&-..9>&-` POSIX 兜底）完全关闭继承描述符并在 SSH `-R` 反向桥中显式禁用 `ControlMaster`，避免 Tailscale SSH 会话因后台进程持有额外描述符而等待超时。

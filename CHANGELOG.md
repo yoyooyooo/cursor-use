@@ -6,6 +6,12 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.9.3 - 2026-12-20
+
+- Invoke `/bin/sh` explicitly when spawning the in-VM delegated pool heartbeat daemon (`["/bin/sh", "$HB_SCRIPT", "$ENV_FILE"]`) and export user CLI binary paths inside `pool-heartbeat.sh` so delegation injection succeeds on `noexec`-mounted `/dev/shm` tmpfs inside Linux Firecracker containers.
+- Keep stdin piped on reverse SSH `-R` bridge tunnels (`cat >/dev/null`) and close stdin on bridge teardown so remote Tailscale SSH bridge sessions exit immediately upon revocation instead of lingering in a sleep loop.
+- Add a bounded post-`FINISHED` S3 artifact-indexing grace retry (`1.5s`, `2.5s`, `4s`) in `job submit --wait` and `job resume --wait` before declaring missing `job_result.json`.
+
 ## 0.9.2 - 2026-12-20
 
 - Detach the in-VM delegated pool heartbeat daemon with `close_fds=True, start_new_session=True` (and `3>&-..9>&-` POSIX fallback) plus `ControlMaster=no` on SSH `-R` bridge tunnels so Tailscale SSH sessions return immediately without holding inherited session descriptors open.

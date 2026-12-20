@@ -770,6 +770,8 @@ export function buildPoolDelegationInjectScript(options: {
       'HB_SCRIPT="$EPHEM_DIR/pool-heartbeat.sh"',
       'cat > "$HB_SCRIPT" << \'__CU_HB_EOF__\'',
       "#!/bin/sh",
+      'PATH="${PATH:-/usr/bin:/bin}:/opt/homebrew/bin:/usr/local/bin:${HOME:-/tmp}/.local/bin:${HOME:-/tmp}/.bun/bin"',
+      "export PATH",
       `INTERVAL=${intervalSec}`,
       'ENV_FILE="$1"',
       'while [ -f "$ENV_FILE" ]; do',
@@ -784,9 +786,9 @@ export function buildPoolDelegationInjectScript(options: {
       "__CU_HB_EOF__",
       'chmod 0700 "$HB_SCRIPT"',
       'if command -v python3 >/dev/null 2>&1; then',
-      '  python3 -c \'import subprocess, sys; p = subprocess.Popen([sys.argv[1], sys.argv[2]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True); print(p.pid)\' "$HB_SCRIPT" "$ENV_FILE" > "$HB_PID_FILE"',
+      '  python3 -c \'import subprocess, sys; p = subprocess.Popen(["/bin/sh", sys.argv[1], sys.argv[2]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True); print(p.pid)\' "$HB_SCRIPT" "$ENV_FILE" > "$HB_PID_FILE"',
       "else",
-      '  (nohup "$HB_SCRIPT" "$ENV_FILE" </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- & printf \'%s\\n\' "$!" > "$HB_PID_FILE")',
+      '  (nohup /bin/sh "$HB_SCRIPT" "$ENV_FILE" </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- & printf \'%s\\n\' "$!" > "$HB_PID_FILE")',
       "fi",
       'chmod 0600 "$HB_PID_FILE"',
     );
@@ -1605,6 +1607,7 @@ export function servePoolReverseBridge<R = never>(
         process.off("SIGTERM", shutdown);
         process.off("SIGINT", shutdown);
         if (sshChild && sshChild.exitCode === null) {
+          try { sshChild.stdin?.end(); } catch { /* ignore */ }
           try { sshChild.kill("SIGTERM"); } catch { /* ignore */ }
           const lingering = sshChild;
           setTimeout(() => {
@@ -1664,10 +1667,11 @@ export function servePoolReverseBridge<R = never>(
               "-o", "StrictHostKeyChecking=accept-new",
               "-R", `127.0.0.1:${candidatePort}:127.0.0.1:${localPort}`,
               `${options.sshUser}@${options.vmHost}`,
-              'printf "CU_BRIDGE_READY\\n"; while sleep 60; do :; done',
+              'printf "CU_BRIDGE_READY\\n"; cat >/dev/null',
             ];
             const attemptRes = await new Promise<{ ok: true; child: ChildProcess } | { ok: false; err: string }>((resAttempt) => {
-              const child = spawn(sshBin, sshArgs, { stdio: ["ignore", "pipe", "pipe"] });
+              const child = spawn(sshBin, sshArgs, { stdio: ["pipe", "pipe", "pipe"] });
+              child.stdin?.on("error", () => { /* ignore EPIPE on teardown */ });
               sshChild = child;
               let out = "";
               let errOut = "";
@@ -1675,6 +1679,7 @@ export function servePoolReverseBridge<R = never>(
               const t = setTimeout(() => {
                 if (!settled) {
                   settled = true;
+                  try { child.stdin?.end(); } catch { /* ignore */ }
                   try { child.kill("SIGTERM"); } catch { /* ignore */ }
                   if (sshChild === child) sshChild = undefined;
                   resAttempt({ ok: false, err: `SSH -R timed out waiting for CU_BRIDGE_READY (${errOut.trim()})` });
