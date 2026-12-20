@@ -655,13 +655,16 @@ async function caseA(session: Session): Promise<LiveE2eCase> {
     if (traced.exitCode !== 0) throw new Error(traced.errorMessage ?? "trace failed");
     const events = traceEvents(traced.data);
     const order = ["bridge_spawn", "lease_acquire", "rollover_start", "rollover_done", "lease_renew"];
-    let previous = -1;
+    // Trace is oldest-first by (created_at_ms, event_id). A cold-boot pool acquire
+    // records lease_acquire at completion using the request start time, so that row
+    // can have a higher event_id than an earlier rollover. Walk the returned list.
+    let previousIdx = -1;
     for (const eventType of order) {
-      const match = events.find((event) => event.eventType === eventType);
-      if (!match || match.eventId <= previous) {
+      const idx = events.findIndex((event, i) => i > previousIdx && event.eventType === eventType);
+      if (idx === -1) {
         throw new Error(`trace order broken at ${eventType}: ${events.map((event) => event.eventType).join(",")}`);
       }
-      previous = match.eventId;
+      previousIdx = idx;
     }
     assertions.traceOrder = order.join("<");
     const rawTrace = JSON.stringify(traced.data ?? {});
