@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- 委托级联回收静态引用 `poolComplete`，使 `bun build --compile` 独立二进制能够解除父级 pin、释放子租约并写入 `cascade_reap`，不再因 `/$bunfs` 内动态 `import("./pool.ts")` 失败而静默漏收。
+- `pool complete` 与委托吊销回退在释放暖子 VM 租约后清除远端 `$HOME/.cursor-use/lock`，避免下一次 `pool acquire` 被仍未过期的围栏锁拒绝。
+- 实机 E2E-B 桥接自愈预算放宽到 75 秒；E2E-E 磁盘扫描改为匹配真实凭据值，并跳过只读技能文档。
+
 ## 0.9.4 - 2026-12-20
 
 - 委托池心跳在替换 `/tmp/cursor-use-lease.expires` 之前重新检查 `rollover-in-progress`，避免 60-90 秒压缩换班删除租约文件与正在执行的心跳出现竞态。

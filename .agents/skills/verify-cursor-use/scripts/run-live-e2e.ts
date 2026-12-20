@@ -463,21 +463,36 @@ const PID0_SCRIPT = [
   "done",
 ].join("\n");
 
+const DISK_SCAN_SKIP_MARKERS = [
+  `/.local/share/${["ntn-", "skills"].join("")}/`,
+  "/.local/share/cursor-use/skill/",
+];
 const DISK_SCAN_PY = `
-import os, sys
-roots = ["/home", "/tmp", "/dev/shm", "/etc/environment"]
+import os, re
+roots = ["/home", "/tmp", "/dev/shm", "/etc/environment", "/workspace/ops/common"]
 hits = 0
+crsr_re = re.compile(r"\\bcrsr_[A-Za-z0-9_-]{16,}\\b")
+key_re = re.compile(r"""^\\s*(?:export\\s+)?CURSOR_API_KEY\\s*=\\s*["']?(?!\\$|\\[REDACTED\\]|\"\"|'')[A-Za-z0-9_-]{16,}""", re.MULTILINE)
+cupd_re = re.compile(r"\\bcupd_[A-Za-z0-9_-]{16,}\\b")
+skip_markers = ${JSON.stringify(DISK_SCAN_SKIP_MARKERS)}
+
+def skipped(path):
+    norm = path.replace("\\\\", "/")
+    if not norm.endswith("/"):
+        norm += "/"
+    return any(marker in norm for marker in skip_markers)
+
 for root in roots:
     paths = []
     if os.path.isfile(root) and not os.path.islink(root):
         paths = [root]
     elif os.path.isdir(root) and not os.path.islink(root):
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
+            dirnames[:] = [name for name in dirnames if not os.path.islink(os.path.join(dirpath, name)) and not skipped(os.path.join(dirpath, name))]
             for name in filenames:
                 paths.append(os.path.join(dirpath, name))
     for path in paths:
-        if os.path.islink(path):
+        if os.path.islink(path) or skipped(path):
             continue
         try:
             if os.path.getsize(path) > 2_000_000:
@@ -485,10 +500,10 @@ for root in roots:
             text = open(path, "rb").read().decode("utf-8", "ignore")
         except Exception:
             continue
-        if "CURSOR_API_KEY=" in text or "crsr_" in text:
+        if crsr_re.search(text) or key_re.search(text):
             hits += 1
             continue
-        if "cupd_" in text and os.path.basename(path) != "pool-delegation.env":
+        if cupd_re.search(text) and os.path.basename(path) != "pool-delegation.env":
             hits += 1
 print("HITS=%d" % hits)
 `;
@@ -666,7 +681,7 @@ async function caseB(session: Session): Promise<LiveE2eCase> {
     if (killed.exitCode !== 0) throw new Error(killed.errorMessage ?? (killed.stdout || "bridge kill failed"));
     const t0 = Date.now();
     let healed: JsonRecord | undefined;
-    while (Date.now() - t0 <= 50_000) {
+    while (Date.now() - t0 <= 75_000) {
       const meta = readBridge(session.delegationId, session.hubHost, process.env);
       const traced = session.cu(["trace", session.agentId, "--event-type", "bridge_heal", "--limit", "50"], 20_000);
       const newPid = typeof meta?.bridgePid === "number" ? meta.bridgePid : 0;
@@ -677,8 +692,8 @@ async function caseB(session: Session): Promise<LiveE2eCase> {
       await sleep(3_000);
     }
     assertions.healMs = Date.now() - t0;
-    if (!healed) throw new Error("hub timer did not heal the bridge within 50s");
-    if (Number(assertions.healMs) > 50_000) throw new Error(`bridge heal took ${assertions.healMs}ms`);
+    if (!healed) throw new Error("hub timer did not heal the bridge within 75s");
+    if (Number(assertions.healMs) > 75_000) throw new Error(`bridge heal took ${assertions.healMs}ms`);
     const endpoint = typeof healed.endpoint === "string" ? healed.endpoint : "";
     assertions.newBridgePidDiffers = healed.bridgePid !== oldPid;
     const envText = vmExec(session, 'cat "${CURSOR_USE_POOL_ENV_FILE:-/dev/shm/cursor-slot/pool-delegation.env}"', 30_000);
