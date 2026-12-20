@@ -553,12 +553,13 @@ describe("pool-delegation (AH-1693 Slice B)", () => {
   test("loopback TCP endpoint validation, reverse bridge daemon lifecycle, and revokeForParent bridge teardown", async () => {
     const { callDelegatedPoolRpc, servePoolReverseBridge, validatePoolDelegationEndpoint } = await import("../src/pool-delegation.ts");
     const { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
+    const { createConnection } = await import("node:net");
     const { join } = await import("node:path");
 
     expect(validatePoolDelegationEndpoint("reverse")).toBe("reverse");
     expect(validatePoolDelegationEndpoint("tcp://127.0.0.1:24567")).toBe("tcp://127.0.0.1:24567");
     expect(validatePoolDelegationEndpoint("tcp://localhost:31234")).toBe("tcp://localhost:31234");
-    expect(() => validatePoolDelegationEndpoint("tcp://100.111.202.38:24567")).toThrow(/non-loopback/);
+    expect(() => validatePoolDelegationEndpoint("tcp://100.64.0.10:24567")).toThrow(/non-loopback/);
     expect(() => validatePoolDelegationEndpoint("tcp://0.0.0.0:24567")).toThrow(/non-loopback/);
     expect(validateDelegatePoolOptions({
       delegatePool: 2,
@@ -598,7 +599,7 @@ sleep 30
       servePoolReverseBridge(deps, {
         stateDir,
         delegationId: minted.info.delegationId,
-        vmHost: "100.111.28.38",
+        vmHost: "100.64.0.20",
         sshUser: "ubuntu",
         readyFile,
         sshBin: fakeSsh,
@@ -624,6 +625,18 @@ sleep 30
     ) as { delegationId?: string; maxVms?: number };
     expect(statusResp.delegationId).toBe(minted.info.delegationId);
     expect(statusResp.maxVms).toBe(2);
+
+    // Oversized single-chunk newline request (> 64 KiB + "\n") must be rejected with INVALID_INPUT
+    const oversizedResp = await new Promise<string>((res, rej) => {
+      const s = createConnection({ host: "127.0.0.1", port: readyMeta.localPort }, () => {
+        s.write(`${"x".repeat(70_000)}\n`);
+      });
+      let acc = "";
+      s.on("data", (c: Buffer) => { acc += c.toString("utf8"); });
+      s.on("close", () => res(acc.trim()));
+      s.on("error", rej);
+    });
+    expect(JSON.parse(oversizedResp)).toMatchObject({ ok: false, error: { code: "INVALID_INPUT" } });
 
     await Effect.runPromise(dlgStore.revokeForParent({ parentAgentId: "bc-rev-bridge-parent" }));
     await bridgePromise;

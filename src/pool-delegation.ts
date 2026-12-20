@@ -1544,34 +1544,45 @@ export function servePoolReverseBridge<R = never>(
       const server = createServer((socket) => {
         socket.setTimeout(300_000, () => { socket.destroy(); });
         let buffer = "";
-        let oversized = false;
+        let bufferBytes = 0;
         let handled = false;
         socket.on("data", (chunk: Buffer) => {
           if (handled) return;
-          buffer += chunk.toString("utf8");
-          if (!oversized && Buffer.byteLength(buffer, "utf8") > POOL_RPC_MAX_REQUEST_BYTES && !buffer.includes("\n")) {
-            oversized = true;
-          }
-          const nl = buffer.indexOf("\n");
-          if (nl === -1) return;
-          handled = true;
-          const line = buffer.slice(0, nl).trim();
-          if (oversized) {
+          bufferBytes += chunk.byteLength;
+          const nlInChunk = chunk.indexOf(0x0a);
+          if (nlInChunk === -1 && bufferBytes > POOL_RPC_MAX_REQUEST_BYTES) {
+            handled = true;
+            buffer = "";
             socket.end(`${JSON.stringify({
               ok: false,
               error: { code: "INVALID_INPUT", message: `Pool RPC request exceeds ${POOL_RPC_MAX_REQUEST_BYTES} bytes.` },
             })}\n`);
             return;
           }
+          buffer += chunk.toString("utf8");
+          const nl = buffer.indexOf("\n");
+          if (nl === -1) return;
+          handled = true;
+          const rawLine = buffer.slice(0, nl);
+          buffer = "";
+          if (Buffer.byteLength(rawLine, "utf8") > POOL_RPC_MAX_REQUEST_BYTES) {
+            socket.end(`${JSON.stringify({
+              ok: false,
+              error: { code: "INVALID_INPUT", message: `Pool RPC request exceeds ${POOL_RPC_MAX_REQUEST_BYTES} bytes.` },
+            })}\n`);
+            return;
+          }
+          const line = rawLine.trim();
           void Effect.runPromise(Effect.provide(handlePoolRpcRequest(line, deps), services))
             .then((resp) => {
               if (!socket.destroyed) socket.end(`${JSON.stringify(resp)}\n`);
             })
             .catch((err) => {
               if (!socket.destroyed) {
+                const safeMsg = String(err).replace(/cupd_[A-Za-z0-9_-]+/g, "cupd_[REDACTED]");
                 socket.end(`${JSON.stringify({
                   ok: false,
-                  error: { code: "POOL_RPC_ERROR", message: String(err) },
+                  error: { code: "POOL_RPC_ERROR", message: safeMsg },
                 })}\n`);
               }
             });
@@ -1611,6 +1622,10 @@ export function servePoolReverseBridge<R = never>(
         resolvePromise();
       };
 
+      activeLocalBridgeShutdowns.set(options.delegationId, shutdown);
+      process.once("SIGTERM", shutdown);
+      process.once("SIGINT", shutdown);
+
       server.on("error", (err) => {
         if (options.readyFile) {
           try {
@@ -1648,6 +1663,7 @@ export function servePoolReverseBridge<R = never>(
             ];
             const attemptRes = await new Promise<{ ok: true; child: ChildProcess } | { ok: false; err: string }>((resAttempt) => {
               const child = spawn(sshBin, sshArgs, { stdio: ["ignore", "pipe", "pipe"] });
+              sshChild = child;
               let out = "";
               let errOut = "";
               let settled = false;
@@ -1655,6 +1671,7 @@ export function servePoolReverseBridge<R = never>(
                 if (!settled) {
                   settled = true;
                   try { child.kill("SIGTERM"); } catch { /* ignore */ }
+                  if (sshChild === child) sshChild = undefined;
                   resAttempt({ ok: false, err: `SSH -R timed out waiting for CU_BRIDGE_READY (${errOut.trim()})` });
                 }
               }, 15_000);
@@ -1671,6 +1688,7 @@ export function servePoolReverseBridge<R = never>(
                 if (!settled) {
                   settled = true;
                   clearTimeout(t);
+                  if (sshChild === child) sshChild = undefined;
                   resAttempt({ ok: false, err: e.message });
                 }
               });
@@ -1678,6 +1696,7 @@ export function servePoolReverseBridge<R = never>(
                 if (!settled) {
                   settled = true;
                   clearTimeout(t);
+                  if (sshChild === child) sshChild = undefined;
                   resAttempt({ ok: false, err: `SSH exited ${code}: ${errOut.trim()}` });
                 }
               });
@@ -1691,7 +1710,7 @@ export function servePoolReverseBridge<R = never>(
             lastErr = attemptRes.err;
           }
 
-          if (!sshChild || boundPort === undefined) {
+          if (closed || !sshChild || boundPort === undefined) {
             if (options.readyFile) {
               try {
                 writeAtomicJson0600(options.readyFile, {
@@ -1734,9 +1753,6 @@ export function servePoolReverseBridge<R = never>(
             return;
           }
 
-          activeLocalBridgeShutdowns.set(options.delegationId, shutdown);
-          process.once("SIGTERM", shutdown);
-          process.once("SIGINT", shutdown);
           sshChild.on("close", shutdown);
 
           const dbPath = join(options.stateDir, "state.sqlite");
