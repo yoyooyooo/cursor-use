@@ -662,6 +662,14 @@ sleep 30
     const noexecScript = script.replace('chmod 0700 "$HB_SCRIPT"', 'chmod 0600 "$HB_SCRIPT"');
     expect(noexecScript).toContain('["/bin/sh", sys.argv[1], sys.argv[2]]');
     expect(noexecScript).toContain('nohup /bin/sh "$HB_SCRIPT"');
+    const heartbeatStart = script.indexOf("#!/bin/sh");
+    const heartbeat = script.slice(heartbeatStart, script.indexOf("\n__CU_HB_EOF__", heartbeatStart));
+    const guardAt = heartbeat.lastIndexOf('if [ ! -f "$EPHEM_DIR/rollover-in-progress" ]; then');
+    const mvAt = heartbeat.indexOf('mv -f "$TMP_EXP" /tmp/cursor-use-lease.expires');
+    expect(guardAt).toBeGreaterThan(-1);
+    expect(mvAt).toBeGreaterThan(guardAt);
+    const afterGuard = heartbeat.slice(guardAt).split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+    expect(afterGuard[1]).toBe('mv -f "$TMP_EXP" /tmp/cursor-use-lease.expires');
     const run = spawnSync("/bin/sh", ["-c", noexecScript], {
       env: { ...process.env, HOME: fakeHome },
       encoding: "utf8",

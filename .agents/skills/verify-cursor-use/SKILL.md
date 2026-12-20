@@ -1,40 +1,99 @@
 ---
 name: verify-cursor-use
-description: Repo-local Pstack Wire-Twin verification harness for cursor-use. Executes 8 offline end-to-end falsifiable scenarios against local HTTP, S3 presigned URL, SQLite, git, and fake-SSH twins with zero paid API calls and writes machine-verifiable JSON evidence.
+description: Drive cursor-use 0.9.4 the way an operator does. Offline, run 11 Wire-Twins against local HTTP, git, SQLite, and fake SSH. Live, run five physical E2Es against a configured hub with no hardcoded hostname.
 ---
 
 # verify-cursor-use
 
-Run the offline Wire-Twin verification suite to prove zero-data-loss, open-source purity, 3-OS Windows fast-fail, SSH control/data-plane forwarding, delegated pool isolation, and quota circuit-breakers before releasing `cursor-use`.
+Prove cursor-use life-support, pool renew, trace redaction, zero-data-loss, and 3-OS job behavior. The offline suite makes zero paid Cloud API calls. The live suite does not, and it is not part of `bun run package:check`.
 
-## Run
+## Launch
+
+From the repository root, with a clean checkout:
+
+```sh
+bun install --frozen-lockfile
+bun run build
+bun dist/main.js --version
+```
+
+Ready means stdout is exactly `0.9.4` and the exit code is 0. This CLI has no server to keep up. Build once, then start each drive in its own process. A missing `node_modules` is a failed launch, not a skipped one.
+
+## Doctor
+
+Offline, before trusting a drive:
+
+```sh
+bun dist/main.js --version
+test -f .agents/skills/verify-cursor-use/scripts/run-wire-twins.ts
+test -f .agents/skills/verify-cursor-use/scripts/run-live-e2e.ts
+```
+
+Worth driving offline when the version is `0.9.4` and both helpers exist. `doctor` below is not required for the Wire-Twins.
+
+Live, when `CURSOR_API_KEY` is set on this machine or a hub is configured (`--hub-host`, `CURSOR_USE_HOST`, or `~/.cursor-use/config.json` `host`):
+
+```sh
+bun dist/main.js doctor
+bun dist/main.js --host "$CURSOR_USE_HOST" doctor
+```
+
+`doctor` is read-only (`whoami` plus the built version). It does not launch a VM. If it fails, do not start `run-live-e2e.ts`.
+
+## Drive
+
+Offline, all 11 twins, in order:
 
 ```sh
 bun .agents/skills/verify-cursor-use/scripts/run-wire-twins.ts --evidence-dir <dir>
 ```
 
-Or through the Bun test suite:
+The same suite is what `bun test test/verify-skill.test.ts` runs. Exit non-zero if any twin fails. Wall clock must stay under 20 seconds.
+
+Live, five physical cases against the operator hub. The script refuses to invent a hostname. `--env` defaults to `env-tts`. `--caller-key-helper` is optional. A probe URL, when you want the caller-key HTTP check, is `CURSOR_USE_CALLER_KEY_PROBE_URL` and is never baked into the script.
 
 ```sh
-bun test test/verify-skill.test.ts
+bun .agents/skills/verify-cursor-use/scripts/run-live-e2e.ts --evidence-dir <dir> \
+  --hub-host ssh://user@hub.example --env env-tts --caller-key-helper /path/to/helper
 ```
 
-## Falsifiable Verification Contract
+Drive one mapped feature from the [feature map](features/README.md) rather than an unlisted internal setter. The map is the source of which command proves which behavior. Feature files name the twin and the live case that cover them.
 
-- Runs strictly offline (`0` real paid Cursor Cloud API calls) in isolated temporary `$HOME` and `$CURSOR_USE_STATE_DIR` directories.
-- Uses a real local `Bun.serve({ port: 0 })` HTTP Wire-Twin server (mocking Cursor Cloud API `v0`/`v1` and S3 presigned URL endpoints), real `git`, real SQLite (`bun:sqlite`), and a real executable fake-SSH wrapper.
-- Completes all 8 twins in under `15s` wall time and exits non-zero if any assertion fails.
-- Writes machine-verifiable JSON evidence to `<evidence-dir>/wire-twin-report.json` plus per-twin receipts under `<evidence-dir>/twins/<id>.json`.
+Stable handles are CLI flags and JSON fields, not prompt coordinates: `--name`, `--delegate-pool`, `--rollover-after`, `pool renew`, `pool complete --pid`, `trace <selector>`, `vm exec --detach`, and error code `POOL_DELEGATION_FORBIDDEN`.
 
-## Wire-Twin Matrix
+## Evidence
 
-| Twin ID | Falsifiable Proof |
+Write proof outside the sandbox the drive deletes.
+
+| Drive | Files |
 | --- | --- |
-| `twin-01-open-source-purity-and-skill-budget` | Scans `src/`, `skills/`, `README*`, `docs/`, `.agents/` for forbidden private-infra leaks, asserts `skills/cursor-use/SKILL.md <= 8000` bytes, and verifies `cursor-use skill --section vm-pool` and `--section all`. |
-| `twin-02-job-persistent-staging-zero-data-loss` | Runs generated single-turn `job.ts` entrypoint with a `>1 MiB` artifact under simulated bundler fault (quotes/backslashes/tabs in stderr), proving `JOB_STAGE_DIR` uses `$HOME/.cursor-use-jobs/$JOB_ID/stage`, SHA-256 of source artifact survives intact, and `job_result.json` parses cleanly with `hasBundle: false` and `bundleError`. |
-| `twin-03-dirty-worktree-gate-and-save-bundle` | Tests dirty worktree and remote-less `git init` repo with 1 unpushed commit; proves `runDirtyWorktreeGate` blocks with `VM_DIRTY_WORKTREE`, exports a clonable `.bundle` with `--save-bundle`, and verifies `git clone` commit SHA and uncommitted tar contents match 100%. |
-| `twin-04-pool-pin-cluster-slot0-interlock` | Registers an active `vm pin` in `HOT_IDLE` window plus a `[cursor-use-cluster:...]` VM; proves `poolAcquire` never steals either VM and `vmClusterDown` with `excludeSelfAgentId` skips archiving Slot-0 (`skippedSelfAgentId`). |
-| `twin-05-three-os-windows-and-get-retry` | Verifies Windows (`inboundSsh: false`) fast-fails `poolAcquire`, `vmSsh`, `vmExec`, `vmSync` (`push`), and `jobSubmit --push` with `UNSUPPORTED` + `nextCommand`, and verifies `makeCursorApi` retries transient `GET` `NETWORK_ERROR` twice while doing `0` retries on `POST`. |
-| `twin-06-remote-host-ssh-control-and-data-plane` | Runs `cursor-use --host ssh://hub@remote ...` via an executable fake-SSH wrapper invoking `--local` in a separate `REMOTE_HOME`; proves `--local` override, `--prompt-file` stdin streaming, `job submit --push`, `job pull --out`, and `0` residual relay directories. |
-| `twin-07-delegated-pool-sliding-renewal-and-cascade-reap` | Mints parent-bound `--delegate-pool 2`, verifies SQLite `pool_delegations` stores zero raw `cupd_` tokens, acquires 2 child VMs via `pool serve`, proves 3rd VM fails with `POOL_DELEGATION_QUOTA_EXCEEDED`, cross-tenant release fails with `POOL_DELEGATION_FORBIDDEN`, sliding renewal extends `expiresAtMs`, and parent release cascade-revokes token and returns both child VMs to warm pool. |
-| `twin-08-quota-circuit-breaker-and-custom-pools` | Verifies `config.json` `quota.pools` classification and `QuotaStore` circuit-breaker blocking `followUp`, `steer`, and `jobResume` with `QUOTA_EXHAUSTED` when bars are tripped. |
+| Wire-Twins | `<dir>/wire-twin-report.json` and `<dir>/twins/<id>.json` |
+| Live E2E | `<dir>/live-e2e-report.json` |
+
+Each twin receipt has `id`, `ok`, `durationMs`, and `assertions`. The live report has the same shape for `E2E-A` through `E2E-E`. A passing receipt shows the action and the resulting state (lease epoch advanced, rollover flag blocked the `mv`, trace row redacted, `activeLeaseCount` recorded as `leasedCount`), not only a final exit code.
+
+Offline twins are the stand-in. They do not spend 5% of a 30-hour canary (90 minutes of wall clock). They use a virtual `nowMs`, a local HTTP twin, and a fake SSH transport. Live E2E compresses master rollover to 90 seconds. Neither substitutes for a real 30-hour canary. See each feature's `Gotchas` for what the stand-in set up that a real target will not.
+
+## Cleanup
+
+Wire-Twin scratch (`$HOME`, SQLite state, fake `PATH`) is removed inside each twin. `--evidence-dir` is not.
+
+Live cleanup runs only for the VM name, detached PID, and bridge PIDs this process created:
+
+- `vm unpin --name <name>`
+- `vm down --name <name> --allow-dirty`
+- `SIGKILL` of the detached sleep PID it started
+- `SIGKILL` of `bridgePid` and `sshPid` read from that delegation's bridge metadata file
+
+It does not kill by process name, and it does not delete `--evidence-dir`. After a failed live attempt, run the same script only after `doctor` is healthy again; do not leave the named VM pinned.
+
+## Helpers
+
+Both helpers are executable and safe to import. They run only under `import.meta.main`.
+
+```sh
+bun .agents/skills/verify-cursor-use/scripts/run-wire-twins.ts --evidence-dir <dir>
+bun .agents/skills/verify-cursor-use/scripts/run-live-e2e.ts --evidence-dir <dir> [--hub-host ssh://user@host] [--env env-tts] [--caller-key-helper <path>]
+```
+
+`run-wire-twins.ts` prints the JSON report and exits non-zero when `ok` is false. `run-live-e2e.ts` always writes `live-e2e-report.json` before teardown, including when a case fails. Keep the map honest with `/maintain-verification-skill` as the product changes.

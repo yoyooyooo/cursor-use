@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+## 0.9.4 - 2026-12-20
+
+- 委托池心跳在替换 `/tmp/cursor-use-lease.expires` 之前重新检查 `rollover-in-progress`，避免 60-90 秒压缩换班删除租约文件与正在执行的心跳出现竞态。
+- 将仓库内 `verify-cursor-use` 验证套件扩展为 Pstack 六段技能、五份用户视角功能地图、11 个离线 Wire-Twin，以及不写死控制面主机名的可选实机 E2E 驱动。
+
 ## 0.9.3 - 2026-12-20
 
 - 在云端 VM 启动委托池心跳守护进程时显式通过 `/bin/sh` 解释执行脚本并补齐用户级 CLI `PATH`，兼容 Linux Firecracker 容器以 `noexec` 挂载 `/dev/shm` 内存盘的场景。

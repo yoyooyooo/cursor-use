@@ -6,6 +6,11 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.9.4 - 2026-12-20
+
+- Re-check `rollover-in-progress` immediately before the delegated pool heartbeat replaces `/tmp/cursor-use-lease.expires`, so a 60-90s compressed rollover cannot race an in-flight heartbeat tick.
+- Expand the repo-local `verify-cursor-use` harness to the six-section Pstack skill, five user-facing feature maps, 11 offline Wire-Twins, and an opt-in live E2E driver with no hardcoded hub hostname.
+
 ## 0.9.3 - 2026-12-20
 
 - Invoke `/bin/sh` explicitly when spawning the in-VM delegated pool heartbeat daemon (`["/bin/sh", "$HB_SCRIPT", "$ENV_FILE"]`) and export user CLI binary paths inside `pool-heartbeat.sh` so delegation injection succeeds on `noexec`-mounted `/dev/shm` tmpfs inside Linux Firecracker containers.
