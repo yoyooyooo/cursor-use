@@ -2259,6 +2259,7 @@ export function poolStatus(options: {
 export function cascadeRevokeDelegationsForParent(input: {
   readonly parentAgentId?: string | undefined;
   readonly parentLeaseId?: string | undefined;
+  readonly delegationId?: string | undefined;
   readonly stateDir?: string | undefined;
   readonly keepWarm?: string | number | undefined;
   readonly nowMs?: number | undefined;
@@ -2267,7 +2268,7 @@ export function cascadeRevokeDelegationsForParent(input: {
   readonly releasedChildCount: number;
 }, never, PoolRuntimeEnv> {
   return Effect.gen(function* () {
-    if (!input.parentAgentId && !input.parentLeaseId) {
+    if (!input.parentAgentId && !input.parentLeaseId && !input.delegationId) {
       return { revokedDelegationIds: [], releasedChildCount: 0 };
     }
     const poolStoreOpt = yield* Effect.serviceOption(PoolStore);
@@ -2278,6 +2279,7 @@ export function cascadeRevokeDelegationsForParent(input: {
     const revokedRes = yield* Effect.result(dlgStore.revokeForParent({
       parentAgentId: input.parentAgentId,
       parentLeaseId: input.parentLeaseId,
+      delegationId: input.delegationId,
       nowMs: input.nowMs,
     }));
     if (revokedRes._tag === "Failure" || revokedRes.success.length === 0) {

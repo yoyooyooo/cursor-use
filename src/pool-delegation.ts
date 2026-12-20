@@ -371,6 +371,14 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
         ON pool_delegations(parent_agent_id) WHERE revoked_at_ms IS NULL;
       CREATE INDEX IF NOT EXISTS idx_pool_delegations_parent_lease
         ON pool_delegations(parent_lease_id) WHERE revoked_at_ms IS NULL;
+      CREATE TABLE IF NOT EXISTS pool_delegation_reservations (
+        reservation_id TEXT PRIMARY KEY,
+        delegation_id TEXT NOT NULL,
+        reserved_count INTEGER NOT NULL CHECK (reserved_count >= 1),
+        expires_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pool_delegation_res_dlg
+        ON pool_delegation_reservations(delegation_id, expires_at_ms);
     `);
   };
 
@@ -602,6 +610,77 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
         `SELECT * FROM pool_delegations WHERE revoked_at_ms IS NULL AND (${orClauses.join(" OR ")}) AND expires_at_ms > ?`,
       ).all(...params).map(rowToDelegation);
     }).immediate()),
+
+    bindParent: (input: {
+      readonly delegationId: string;
+      readonly parentAgentId?: string | undefined;
+      readonly parentLeaseId?: string | undefined;
+    }): Effect.Effect<void, Fault> => using((db) => db.transaction(() => {
+      db.query(
+        `UPDATE pool_delegations
+         SET parent_agent_id = COALESCE(?, parent_agent_id),
+             parent_lease_id = COALESCE(?, parent_lease_id)
+         WHERE delegation_id = ?`,
+      ).run(input.parentAgentId ?? null, input.parentLeaseId ?? null, input.delegationId);
+    }).immediate()),
+
+    reserveQuota: (input: {
+      readonly delegationId: string;
+      readonly ownerId: string;
+      readonly maxVms: number;
+      readonly requestedMin: number;
+      readonly requestedMax: number;
+      readonly observedActiveCount: number;
+      readonly nowMs?: number | undefined;
+      readonly reservationTtlMs?: number | undefined;
+    }): Effect.Effect<{ readonly reservationId: string; readonly effectiveMax: number }, Fault> =>
+      using((db) => db.transaction(() => {
+        const nowMs = input.nowMs ?? Date.now();
+        const ttlMs = input.reservationTtlMs ?? 120_000;
+        db.query("DELETE FROM pool_delegation_reservations WHERE expires_at_ms <= ?").run(nowMs);
+
+        let sqlActive = 0;
+        const hasLeasesTbl = db.query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pool_leases'",
+        ).get();
+        if (hasLeasesTbl) {
+          const row = db.query<{ cnt: number }, [string, number]>(
+            "SELECT COUNT(*) AS cnt FROM pool_leases WHERE owner_id = ? AND state = 'ACTIVE' AND expires_at_ms > ?",
+          ).get(input.ownerId, nowMs);
+          sqlActive = row?.cnt ?? 0;
+        }
+        const activeCount = Math.max(sqlActive, input.observedActiveCount);
+        const resRow = db.query<{ total: number | null }, [string, number]>(
+          "SELECT SUM(reserved_count) AS total FROM pool_delegation_reservations WHERE delegation_id = ? AND expires_at_ms > ?",
+        ).get(input.delegationId, nowMs);
+        const reservedCount = resRow?.total ?? 0;
+        const usedTotal = activeCount + reservedCount;
+        const remaining = Math.max(0, input.maxVms - usedTotal);
+        if (usedTotal + input.requestedMin > input.maxVms) {
+          throw new Fault({
+            code: "POOL_DELEGATION_QUOTA_EXCEEDED",
+            message: `Delegation "${input.delegationId}" quota exceeded: active=${activeCount}, reserved=${reservedCount}, requestedMin=${input.requestedMin}, maxVms=${input.maxVms}.`,
+            details: {
+              activeLeases: activeCount,
+              reservedVms: reservedCount,
+              remainingVms: remaining,
+              maxVms: input.maxVms,
+              requestedMin: input.requestedMin,
+            },
+          });
+        }
+        const effectiveMax = Math.min(input.requestedMax, remaining);
+        const reservationId = `rsv_${randomBytes(12).toString("hex")}`;
+        db.query(
+          "INSERT INTO pool_delegation_reservations (reservation_id, delegation_id, reserved_count, expires_at_ms) VALUES (?, ?, ?, ?)",
+        ).run(reservationId, input.delegationId, effectiveMax, nowMs + ttlMs);
+        return { reservationId, effectiveMax };
+      }).immediate()),
+
+    releaseQuotaReservation: (reservationId: string): Effect.Effect<void, Fault> =>
+      using((db) => db.transaction(() => {
+        db.query("DELETE FROM pool_delegation_reservations WHERE reservation_id = ?").run(reservationId);
+      }).immediate()),
   };
 }
 
@@ -637,7 +716,8 @@ export function buildPoolDelegationInjectScript(options: {
     'CFG_ENV="$HOME/.config/cursor-use/env.sh"',
     'touch "$CFG_ENV"',
     'chmod 0600 "$CFG_ENV"',
-    `SOURCE_LINE='[ -f "'$ENV_FILE'" ] && . "'$ENV_FILE'"'`,
+    'ESCAPED_ENV=$(printf "\x27%s\x27" "$(printf \"%s\" \"$ENV_FILE\" | sed \"s/\x27/\x27\\\\\x27\x27/g\")")',
+    'SOURCE_LINE="[ -f $ESCAPED_ENV ] && . $ESCAPED_ENV"',
     'if ! grep -Fq "pool-delegation.env" "$CFG_ENV" 2>/dev/null; then',
     '  printf \'\\n%s\\n\' "$SOURCE_LINE" >> "$CFG_ENV"',
     "fi",
@@ -992,44 +1072,61 @@ export function handlePoolRpcRequest<R = never>(
           },
         } satisfies PoolRpcResponse;
       }
-      const requestedMin = typeof params.min === "number" && Number.isInteger(params.min) ? params.min : 1;
-      const requestedMax = typeof params.max === "number" && Number.isInteger(params.max) ? params.max : requestedMin;
-      if (requestedMin < 1 || requestedMax < requestedMin) {
+      if (params.min !== undefined && (typeof params.min !== "number" || !Number.isInteger(params.min) || params.min < 1)) {
         return {
           ok: false,
-          error: { code: "INVALID_INPUT", message: "pool.acquire requires integer min >= 1 and max >= min." },
+          error: { code: "INVALID_INPUT", message: "pool.acquire requires integer min >= 1." },
         } satisfies PoolRpcResponse;
       }
+      const requestedMin = typeof params.min === "number" ? params.min : 1;
+      if (params.max !== undefined && (typeof params.max !== "number" || !Number.isInteger(params.max) || params.max < requestedMin)) {
+        return {
+          ok: false,
+          error: { code: "INVALID_INPUT", message: "pool.acquire requires integer max >= min." },
+        } satisfies PoolRpcResponse;
+      }
+      const requestedMax = typeof params.max === "number" ? params.max : requestedMin;
 
       const activeRes = yield* Effect.result(deps.listActiveLeases(delegation.ownerId, nowMs));
       if (activeRes._tag === "Failure") {
         return { ok: false, error: { code: activeRes.failure.code, message: activeRes.failure.message } } satisfies PoolRpcResponse;
       }
-      const activeCount = activeRes.success.length;
-      const remaining = Math.max(0, delegation.maxVms - activeCount);
-      if (activeCount + requestedMin > delegation.maxVms) {
+      const rsvRes = yield* Effect.result(store.reserveQuota({
+        delegationId: delegation.delegationId,
+        ownerId: delegation.ownerId,
+        maxVms: delegation.maxVms,
+        requestedMin,
+        requestedMax,
+        observedActiveCount: activeRes.success.length,
+        nowMs,
+      }));
+      if (rsvRes._tag === "Failure") {
         return {
           ok: false,
           error: {
-            code: "POOL_DELEGATION_QUOTA_EXCEEDED",
-            message: `Delegation "${delegation.delegationId}" quota exceeded: active=${activeCount}, requestedMin=${requestedMin}, maxVms=${delegation.maxVms}.`,
-            details: { activeLeases: activeCount, remainingVms: remaining, maxVms: delegation.maxVms, requestedMin },
+            code: rsvRes.failure.code,
+            message: rsvRes.failure.message,
+            ...(rsvRes.failure.details !== undefined ? { details: rsvRes.failure.details } : {}),
           },
         } satisfies PoolRpcResponse;
       }
-      const effectiveMax = Math.min(requestedMax, remaining);
-      const acqRes = yield* Effect.result(deps.acquire({
-        env: envName,
-        min: requestedMin,
-        max: effectiveMax,
-        ownerId: delegation.ownerId,
-        keepWarm: typeof params.keepWarm === "string" || typeof params.keepWarm === "number" ? params.keepWarm : undefined,
-        ttlSeconds: typeof params.ttlSeconds === "number" ? params.ttlSeconds : undefined,
-        tier: typeof params.tier === "string" ? params.tier : undefined,
-        priority: params.priority === "high" || params.priority === "normal" || params.priority === "eco" ? params.priority : undefined,
-        keepSimulator: params.keepSimulator === true,
-        requestId: typeof params.requestId === "string" ? params.requestId : undefined,
-      }));
+      const { reservationId, effectiveMax } = rsvRes.success;
+      const acqRes = yield* Effect.result(
+        deps.acquire({
+          env: envName,
+          min: requestedMin,
+          max: effectiveMax,
+          ownerId: delegation.ownerId,
+          keepWarm: typeof params.keepWarm === "string" || typeof params.keepWarm === "number" ? params.keepWarm : undefined,
+          ttlSeconds: typeof params.ttlSeconds === "number" ? params.ttlSeconds : undefined,
+          tier: typeof params.tier === "string" ? params.tier : undefined,
+          priority: params.priority === "high" || params.priority === "normal" || params.priority === "eco" ? params.priority : undefined,
+          keepSimulator: params.keepSimulator === true,
+          requestId: typeof params.requestId === "string" ? params.requestId : undefined,
+        }).pipe(
+          Effect.ensuring(Effect.ignore(store.releaseQuotaReservation(reservationId))),
+        ),
+      );
       if (acqRes._tag === "Failure") {
         return {
           ok: false,

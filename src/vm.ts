@@ -3206,8 +3206,10 @@ export function vmExec(options: VmExecOptions) {
       }
       const validatedLog = isDetach ? (options.logFile !== undefined ? validateRemoteSyncPath(options.logFile) : "/dev/null") : undefined;
       const baseExpr = hasCmd ? options.command! : options.argv!.map(shellQuote).join(" ");
+      const envHydrate = '_cu_env="${CURSOR_USE_ENV_FILE:-$HOME/.config/cursor-use/env.sh}"; if [ -f "$_cu_env" ] && [ -r "$_cu_env" ]; then set -a; . "$_cu_env" >/dev/null 2>&1 || true; set +a; fi; ';
+      const innerExpr = options.cwd ? `cd -- ${shellQuote(options.cwd)} && ${baseExpr}` : baseExpr;
       return {
-        shellExpr: options.cwd ? `cd -- ${shellQuote(options.cwd)} && ${baseExpr}` : baseExpr,
+        shellExpr: `${envHydrate}${innerExpr}`,
         detach: isDetach,
         logTarget: validatedLog,
       };

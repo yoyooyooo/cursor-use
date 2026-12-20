@@ -456,4 +456,88 @@ describe("pool-delegation (AH-1693 Slice B)", () => {
       expect(resp.error.code).toBe("INVALID_INPUT");
     }
   });
+
+  test("prevents concurrent pool.acquire TOCTOU quota race, rejects float min/max, and binds delayed parentAgentId", async () => {
+    const stateDir = makeTmpStateDir();
+    const { layers } = makeTestLayers(stateDir);
+    const dlgStore = makePoolDelegationStore(stateDir);
+
+    // 1. Delayed bindParent (e.g. runTask without upfront requestId)
+    const unbound = await Effect.runPromise(
+      dlgStore.mint({
+        endpoint: `local://${stateDir}`,
+        maxVms: 2,
+        allowedEnvs: ["my-linux-env"],
+      }),
+    );
+    await Effect.runPromise(
+      dlgStore.bindParent({
+        delegationId: unbound.info.delegationId,
+        parentAgentId: "bc-delayed-parent-01",
+      }),
+    );
+    const revokedBound = await Effect.runPromise(
+      dlgStore.revokeForParent({ parentAgentId: "bc-delayed-parent-01" }),
+    );
+    expect(revokedBound).toHaveLength(1);
+    expect(revokedBound[0]!.delegationId).toBe(unbound.info.delegationId);
+
+    // 2. Concurrent pool.acquire TOCTOU race with maxVms = 2
+    const minted = await Effect.runPromise(
+      dlgStore.mint({
+        endpoint: `local://${stateDir}`,
+        maxVms: 2,
+        allowedEnvs: ["my-linux-env"],
+        parentAgentId: "bc-race-parent",
+      }),
+    );
+    const deps = buildPoolServeDeps(stateDir);
+    let slowAcquireCount = 0;
+    const racingDeps: typeof deps = {
+      ...deps,
+      acquire: (opts) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 40)));
+          slowAcquireCount += opts.max ?? opts.min;
+          return yield* deps.acquire(opts);
+        }),
+    };
+    const req1 = JSON.stringify({
+      schema: "cursor-use.pool.rpc.v1",
+      token: minted.rawToken,
+      method: "acquire",
+      params: { env: "my-linux-env", min: 2, max: 2, requestId: "race-1" },
+    });
+    const req2 = JSON.stringify({
+      schema: "cursor-use.pool.rpc.v1",
+      token: minted.rawToken,
+      method: "acquire",
+      params: { env: "my-linux-env", min: 2, max: 2, requestId: "race-2" },
+    });
+    const [r1, r2] = await Promise.all([
+      Effect.runPromise(handlePoolRpcRequest(req1, racingDeps).pipe(Effect.provide(layers))),
+      Effect.runPromise(handlePoolRpcRequest(req2, racingDeps).pipe(Effect.provide(layers))),
+    ]);
+    const okCount = [r1, r2].filter((r) => r.ok).length;
+    const errResps = [r1, r2].filter((r) => !r.ok);
+    expect(okCount).toBe(1);
+    expect(errResps).toHaveLength(1);
+    if (!errResps[0]!.ok) {
+      expect(errResps[0]!.error.code).toBe("POOL_DELEGATION_QUOTA_EXCEEDED");
+    }
+    expect(slowAcquireCount).toBe(2);
+
+    // 3. Reject non-integer float min/max
+    const floatReq = JSON.stringify({
+      schema: "cursor-use.pool.rpc.v1",
+      token: minted.rawToken,
+      method: "acquire",
+      params: { env: "my-linux-env", min: 1.5, max: 2 },
+    });
+    const floatResp = await Effect.runPromise(handlePoolRpcRequest(floatReq, deps).pipe(Effect.provide(layers)));
+    expect(floatResp.ok).toBe(false);
+    if (!floatResp.ok) {
+      expect(floatResp.error.code).toBe("INVALID_INPUT");
+    }
+  });
 });

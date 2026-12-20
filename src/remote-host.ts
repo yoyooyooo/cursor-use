@@ -287,10 +287,19 @@ function stageLocalDirToRemote(
   env?: NodeJS.ProcessEnv,
 ): void {
   const resolvedLocal = isAbsolute(localDir) ? localDir : resolve(process.cwd(), localDir);
-  if (!existsSync(resolvedLocal) || !statSync(resolvedLocal).isDirectory()) {
+  let info: ReturnType<typeof lstatSync>;
+  try {
+    info = lstatSync(resolvedLocal);
+  } catch {
     throw new Fault({
       code: "INVALID_INPUT",
-      message: `Local --push directory does not exist or is not a directory: ${localDir}`,
+      message: `Local --push directory does not exist: ${localDir}`,
+    });
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Fault({
+      code: "INVALID_INPUT",
+      message: `Local --push directory must be a non-symlinked directory: ${localDir}`,
     });
   }
   const tarPack = spawnSync("tar", ["-cf", "-", "-C", resolvedLocal, "."], {
