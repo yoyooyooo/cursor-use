@@ -23,7 +23,7 @@ cursor-use pool status --owner-id <owner> --no-sync
 From the hub, when a higher-priority caller needs capacity:
 
 ```sh
-cursor-use pool acquire --env <env> --min 1 --priority high --max-active-vms <current-active>
+cursor-use pool acquire --env <env> --min 1 --max 2 --priority high --max-active-vms <current-active-plus-1>
 ```
 
 ## Driving it with cursor-use
@@ -36,6 +36,6 @@ Live: `E2E-A` renews one child after the hub timer rolls the master and checks `
 
 Twin-09's clock is `nowMs`. A real target will not get a pre-seeded warm slot or a fake SSH stamp. If the live pool has no warm VM, `pool acquire` cold-launches and spends quota. That cost is not simulated offline.
 
-`E2E-C` reads global `activeLeaseCount` and stops before any acquire when an eco lease belongs to another owner. `--max-active-vms` is that global count minus this run's eco leases plus one, so the high acquire marks this run's eco leases and no other tenant. `finally` calls `pool release` for every eco slot and high slot this case leased, then checks both owners have `activeLeaseCount` 0.
+`E2E-C` reads global `activeLeaseCount` and stops before any acquire when an eco lease belongs to another owner. `E2E-C` runs after `E2E-D` reclaims the delegated session, sets `--max-active-vms` to `activeLeaseCount + 1` with `--min 1 --max <ownedEco + 1>`, so `active + needed > maxActiveVms` marks this run's eco lease(s) `preempted` while `active < maxActiveVms` grants 1 warm slot immediately without exhausting capacity. `finally` calls `pool release` for every eco slot and high slot this case leased, then checks both owners have `activeLeaseCount` 0.
 
 The 22 hour hint is not exercised by the 90 second live rollover. Proving it on a real VM would take more than 22 hours, which is far more than 5% of a 30-hour canary. Twin-09 is the proof of the hint. The live case only proves a 90 second TTL survives a renew across 130 seconds of wall clock.
