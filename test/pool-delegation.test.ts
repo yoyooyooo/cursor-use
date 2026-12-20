@@ -643,4 +643,36 @@ sleep 30
     await bridgePromise;
     expect(existsSync(join(stateDir, "bridges", `${minted.info.delegationId}.json`))).toBe(false);
   });
+
+  test("buildPoolDelegationInjectScript spawns heartbeat via /bin/sh so noexec tmpfs succeeds cleanly", async () => {
+    const { existsSync, mkdirSync, readFileSync, rmSync } = await import("node:fs");
+    const { spawnSync } = await import("node:child_process");
+    const { join } = await import("node:path");
+    const ephemDir = makeTmpStateDir();
+    const fakeHome = makeTmpStateDir();
+    mkdirSync(ephemDir, { recursive: true, mode: 0o700 });
+    const script = buildPoolDelegationInjectScript({
+      rawToken: "cupd_noexec_test_token_123456",
+      endpoint: "tcp://127.0.0.1:45678",
+      ephemeralRoot: ephemDir,
+      heartbeatIntervalSeconds: 60,
+    });
+    // Simulate noexec mount behavior by keeping $HB_SCRIPT non-executable (0600)
+    const noexecScript = script.replace('chmod 0700 "$HB_SCRIPT"', 'chmod 0600 "$HB_SCRIPT"');
+    expect(noexecScript).toContain('["/bin/sh", sys.argv[1], sys.argv[2]]');
+    expect(noexecScript).toContain('nohup /bin/sh "$HB_SCRIPT"');
+    const run = spawnSync("/bin/sh", ["-c", noexecScript], {
+      env: { ...process.env, HOME: fakeHome },
+      encoding: "utf8",
+    });
+    expect(run.status).toBe(0);
+    expect(run.stdout).toContain("POOL_DELEGATION_INJECTED");
+    const pidFile = join(ephemDir, "pool-heartbeat.pid");
+    expect(existsSync(pidFile)).toBe(true);
+    const hbPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+    expect(hbPid).toBeGreaterThan(1);
+    try { process.kill(hbPid, "SIGTERM"); } catch { /* ignore */ }
+    rmSync(ephemDir, { recursive: true, force: true });
+    rmSync(fakeHome, { recursive: true, force: true });
+  });
 });

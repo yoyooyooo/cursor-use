@@ -1615,7 +1615,7 @@ export function jobSubmit(options: JobSubmitOptions) {
         options.timeoutSeconds ?? config.wait?.timeoutSeconds ?? 900,
         options.intervalSeconds ?? config.wait?.intervalSeconds ?? 5,
       ));
-      const refreshed = yield* jobStatus({ jobId, refresh: true });
+      const refreshed = yield* refreshJobStatusWithArtifactGrace(jobId);
       record = refreshed.job;
       if (delegationInfo) {
         const poolMod = yield* Effect.promise(() => import("./pool.ts"));
@@ -1637,6 +1637,22 @@ export function jobSubmit(options: JobSubmitOptions) {
       pollAfterSec: 15,
       nextCommand: `cursor-use job status ${jobId} --json`,
     };
+  });
+}
+
+const POST_FINISH_ARTIFACT_GRACE_DELAYS_MS = [1_500, 2_500, 4_000] as const;
+
+function refreshJobStatusWithArtifactGrace(jobId: string) {
+  return Effect.gen(function* () {
+    let refreshed = yield* jobStatus({ jobId, refresh: true });
+    for (const delayMs of POST_FINISH_ARTIFACT_GRACE_DELAYS_MS) {
+      if (refreshed.remoteRunStatus !== "FINISHED" || refreshed.jobResult !== null) {
+        break;
+      }
+      yield* Effect.sleep(`${delayMs} millis`);
+      refreshed = yield* jobStatus({ jobId, refresh: true });
+    }
+    return refreshed;
   });
 }
 
@@ -1903,7 +1919,7 @@ export function jobResume(options: {
         options.timeoutSeconds ?? config.wait?.timeoutSeconds ?? 900,
         options.intervalSeconds ?? config.wait?.intervalSeconds ?? 5,
       ));
-      updated = (yield* jobStatus({ jobId: job.jobId, refresh: true })).job;
+      updated = (yield* refreshJobStatusWithArtifactGrace(job.jobId)).job;
     }
 
     return {

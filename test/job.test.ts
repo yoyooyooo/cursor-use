@@ -426,4 +426,126 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
     expect(prompt).not.toContain("FromBase64String");
     expect(prompt).not.toContain("/bin/bash");
   });
+
+  test("jobSubmit --wait absorbs post-FINISHED S3 job_result.json indexing lag", async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "cu-job-s3-grace-"));
+    try {
+      const stateDir = join(sandbox, "state");
+      let currentAgentId = "";
+      const currentRunId = "run-win-grace-01";
+      let artifactPolls = 0;
+
+      const fakeApi = Layer.succeed(CursorApi, {
+        request: (method, path, body) => Effect.sync(() => {
+          if (method === "GET" && path.includes("/artifacts/download?")) {
+            const q = new URL(`https://api.example.com${path}`).searchParams.get("path") ?? "";
+            return { url: `https://agent-stores.s3.us-east-1.amazonaws.com/${encodeURIComponent(q)}`, expiresAt: new Date(Date.now() + 60_000).toISOString() };
+          }
+          if (method === "GET" && path === "/v1/me") return { userId: "user-1", email: "dev@example.com" };
+          if (method === "GET" && path.startsWith("/v1/environments")) {
+            return {
+              items: [{
+                id: "env-win-1",
+                name: "env-windows",
+                repos: [{ url: "https://github.com/example/demo" }],
+                parsedConfiguration: { platform: "windows", inboundSsh: false },
+              }],
+            };
+          }
+          if (method === "GET" && path === "/v1/models") {
+            return {
+              items: [{
+                id: "composer-2.5",
+                name: "Composer 2.5",
+                variants: [{ id: "slow", params: [{ id: "fast", value: "false" }] }],
+              }],
+            };
+          }
+          if (method === "POST" && path === "/v1/agents") {
+            const b = body as { agentId: string };
+            currentAgentId = b.agentId;
+            return {
+              agent: { id: currentAgentId, status: "RUNNING", latestRunId: currentRunId, repos: [], env: { type: "cloud", id: "env-win-1", name: "env-windows" } },
+              run: { id: currentRunId, agentId: currentAgentId, status: "RUNNING" },
+            };
+          }
+          if (method === "GET" && path === `/v1/agents/${currentAgentId}`) {
+            return { id: currentAgentId, status: "IDLE", latestRunId: currentRunId, repos: [], env: { type: "cloud", id: "env-win-1", name: "env-windows" } };
+          }
+          if (method === "GET" && path === `/v1/agents/${currentAgentId}/runs/${currentRunId}`) {
+            return { id: currentRunId, agentId: currentAgentId, status: "FINISHED", result: "DONE" };
+          }
+          if (method === "GET" && path.includes("/usage")) {
+            return { totalUsage: { inputTokens: 100, outputTokens: 10, totalTokens: 110 }, cost: { rawCostCents: 1.0, chargedCents: 0 }, runs: [] };
+          }
+          if (method === "GET" && path === `/v1/agents/${currentAgentId}/artifacts`) {
+            artifactPolls += 1;
+            if (artifactPolls === 1) return { items: [] };
+            return { items: [{ path: "artifacts/job_result.json", sizeBytes: 256 }] };
+          }
+          throw new Fault({ code: "UNEXPECTED_ROUTE", message: `${method} ${path}` });
+        }),
+        events: () => Stream.empty,
+      });
+
+      const fakeS3 = Layer.succeed(ArtifactDownloader, makeArtifactDownloader(async () => {
+        const payload = JSON.stringify({
+          schema: "v1",
+          jobId: "job_grace_ok",
+          epoch: 1,
+          epochFence: "ep_0001_deadbeef",
+          exitCode: 42,
+          pausedEpoch: false,
+          drainTimedOut: false,
+          platform: "windows",
+          durationMs: 180,
+          bundleName: "job_grace_ok-bundle",
+          hasBundle: false,
+          completedAt: "2026-12-20T08:30:00Z",
+        });
+        return new Response(payload, { status: 200, headers: { "content-length": String(Buffer.byteLength(payload)) } });
+      }));
+
+      const fakeVm = Layer.succeed(VmTransport, {
+        tailscalePeers: () => Effect.succeed([]),
+        hasLocalBinary: () => Effect.succeed(true),
+        sshExec: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+        rsyncTransfer: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+        scpTransfer: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+        sshInteractive: () => Effect.succeed(0),
+        isInteractiveTty: () => false,
+      });
+
+      const testLayer = Layer.mergeAll(
+        BunServices.layer,
+        fakeApi,
+        fakeS3,
+        fakeVm,
+        Layer.succeed(ReceiptStore, makeReceiptStore(stateDir)),
+        Layer.succeed(QuotaStore, makeQuotaStore(stateDir)),
+        Layer.succeed(JobStore, makeJobStore(stateDir)),
+      );
+
+      const prevHome = process.env.HOME;
+      process.env.HOME = sandbox;
+      try {
+        const submitted = await Effect.runPromise(
+          jobSubmit({
+            command: "exit 42",
+            env: "env-windows",
+            requestId: "req-win-s3-grace-1",
+            wait: true,
+          }).pipe(Effect.provide(testLayer)),
+        );
+        if (submitted.dryRun) throw new Error("expected non-dryRun");
+        expect(artifactPolls).toBe(2);
+        expect(submitted.job.exitCode).toBe(42);
+        expect(submitted.job.error).toBe("Deterministic command exited with code 42.");
+      } finally {
+        process.env.HOME = prevHome;
+      }
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
 });
