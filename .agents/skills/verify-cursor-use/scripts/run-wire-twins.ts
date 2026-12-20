@@ -30,16 +30,22 @@ import {
 } from "../../../../src/job.ts";
 import * as operations from "../../../../src/operations.ts";
 import {
+  buildDelegationEndpointHealScript,
+  buildPoolDelegationInjectScript,
+  isReverseBridgeHealthy,
   makePoolDelegationStore,
   servePoolStdio,
   sha256Hex,
 } from "../../../../src/pool-delegation.ts";
 import {
+  assertZeroKeyDescriptor,
   buildPoolServeDeps,
   cascadeRevokeDelegationsForParent,
+  DEFAULT_RECOMMEND_ROLLOVER_AFTER_SECONDS,
   makePoolStore,
   poolAcquire,
   poolRelease,
+  poolRenew,
   poolStatus,
   PoolStore,
   type PoolSlotRecord,
@@ -49,7 +55,8 @@ import {
   makeQuotaStore,
   QuotaStore,
 } from "../../../../src/quota.ts";
-import { makeReceiptStore, ReceiptStore } from "../../../../src/receipts.ts";
+import { makeReceiptStore, ReceiptStore, type Receipt } from "../../../../src/receipts.ts";
+import { queryLifecycleEvents, recordLifecycleEventBestEffort } from "../../../../src/trace.ts";
 import {
   forwardToRemoteHost,
   resolveForwardDecision,
@@ -1232,6 +1239,400 @@ async function runTwin08QuotaCircuitBreaker(
   }
 }
 
+function shellQuoteTwin(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+function extractHeartbeatScript(injectScript: string): string {
+  const start = injectScript.indexOf("#!/bin/sh\n");
+  const end = injectScript.indexOf("\n__CU_HB_EOF__");
+  assertCondition(start >= 0 && end > start, "pool-heartbeat.sh heredoc missing from inject script");
+  return injectScript.slice(start, end);
+}
+
+async function runTwin09PoolRenewAndRolloverHint(): Promise<Record<string, boolean | number | string>> {
+  const stateDir = mkdtempSync(join(tmpdir(), "cu-twin09-"));
+  try {
+    const poolStore = makePoolStore(stateDir);
+    const receiptStore = makeReceiptStore(stateDir);
+    const stampedEpochs: number[] = [];
+    const layers = Layer.mergeAll(
+      Layer.succeed(PoolStore, poolStore),
+      Layer.succeed(ReceiptStore, receiptStore),
+      Layer.succeed(VmTransport, {
+        tailscalePeers: () => Effect.succeed([]),
+        hasLocalBinary: () => Effect.succeed(false),
+        isInteractiveTty: () => false,
+        sshExec: (req: { remoteCommand: string }) => {
+          const match = req.remoteCommand.match(/printf '%s\\n' (\d+)/);
+          if (match?.[1]) stampedEpochs.push(Number(match[1]));
+          return Effect.succeed({ exitCode: 0, stdout: "", stderr: "" });
+        },
+        runRsync: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+      } as unknown as typeof VmTransport.Service),
+      Layer.succeed(CursorApi, {} as typeof CursorApi.Service),
+      Layer.succeed(ArtifactDownloader, {} as typeof ArtifactDownloader.Service),
+    );
+
+    const t0 = Date.now();
+    const nowEpoch = Math.floor(t0 / 1000);
+    await Effect.runPromise(Effect.all([
+      poolStore.upsertSlot(makeWarmSlot({ slotId: "slot-aged", agentId: "bc-aged", envName: "env-linux", host: "100.64.9.1" })),
+      poolStore.upsertSlot(makeWarmSlot({ slotId: "slot-control", agentId: "bc-control", envName: "env-linux", host: "100.64.9.2" })),
+      poolStore.upsertSlot(makeWarmSlot({ slotId: "slot-fresh", agentId: "bc-fresh", envName: "env-linux", host: "100.64.9.3" })),
+      poolStore.upsertSlot(makeWarmSlot({ slotId: "slot-eco", agentId: "bc-eco", envName: "env-linux", host: "100.64.9.4" })),
+    ]));
+
+    const claim = (slotRequest: { requestId: string; priority: "normal" | "eco"; ttlSeconds: number }) =>
+      poolStore.claimWarmSlots({
+        envName: "env-linux",
+        requestIds: [slotRequest.requestId],
+        ownerId: "twin09",
+        priority: slotRequest.priority,
+        ttlSeconds: slotRequest.ttlSeconds,
+        keepWarmSeconds: 900,
+        maxActiveVms: 8,
+        nowMs: t0,
+      });
+    await Effect.runPromise(claim({ requestId: "req-aged", priority: "normal", ttlSeconds: 90 }));
+    await Effect.runPromise(claim({ requestId: "req-control", priority: "normal", ttlSeconds: 90 }));
+    await Effect.runPromise(claim({ requestId: "req-fresh", priority: "normal", ttlSeconds: 1800 }));
+    await Effect.runPromise(claim({ requestId: "req-eco", priority: "eco", ttlSeconds: 1800 }));
+
+    const putReceipt = async (requestId: string, agentId: string, startedAtEpoch: number) => {
+      const receipt: Receipt = {
+        requestId,
+        operation: "launch",
+        account: "twin09",
+        fingerprint: `fp-${requestId}`,
+        agentId,
+        state: "prepared",
+        createdAt: new Date(t0).toISOString(),
+        updatedAt: new Date(t0).toISOString(),
+      };
+      await Effect.runPromise(receiptStore.prepare(receipt));
+      await Effect.runPromise(receiptStore.update(requestId, { state: "submitted", vm: { startedAtEpoch } }));
+    };
+    await putReceipt("req-aged", "bc-aged", nowEpoch - 80_000);
+    await putReceipt("req-fresh", "bc-fresh", nowEpoch - 30);
+
+    const renewedAged = await Effect.runPromise(poolRenew({
+      slotId: "slot-aged",
+      ttlSeconds: 180,
+      nowMs: t0 + 60_000,
+      __bypassDelegationProxy: true,
+    }).pipe(Effect.provide(layers)));
+    const renewedFresh = await Effect.runPromise(poolRenew({
+      slotId: "slot-fresh",
+      ttlSeconds: 180,
+      nowMs: t0 + 60_000,
+      __bypassDelegationProxy: true,
+    }).pipe(Effect.provide(layers)));
+    assertCondition(renewedAged.rolloverRecommended === true, "22h run age must set rolloverRecommended");
+    assertCondition(renewedAged.runAgeSeconds >= DEFAULT_RECOMMEND_ROLLOVER_AFTER_SECONDS, "aged run is below the 22h hint");
+    assertCondition(renewedFresh.rolloverRecommended === false, "fresh run must not recommend rollover");
+    assertCondition(stampedEpochs.length >= 2, "pool renew did not stamp remote lease expiry");
+
+    await Effect.runPromise(poolStore.reapExpiredLeases(t0 + 130_000));
+    const alive = await Effect.runPromise(poolStore.listActiveLeases("twin09", t0 + 130_000));
+    const aliveSlots = alive.map((lease) => lease.slotId).sort();
+    assertCondition(!aliveSlots.includes("slot-control"), "unrenewed 90s lease survived the virtual 130s mark");
+    assertCondition(aliveSlots.includes("slot-aged"), "renewed lease was reaped inside the original 90s TTL");
+
+    const high = await Effect.runPromise(poolStore.claimWarmSlots({
+      envName: "env-linux",
+      requestIds: ["req-high"],
+      ownerId: "twin09-high",
+      priority: "high",
+      ttlSeconds: 1800,
+      keepWarmSeconds: 900,
+      maxActiveVms: alive.length,
+      nowMs: t0 + 60_000,
+    }));
+    assertCondition(high.preemptedLeaseIds.length >= 1, "high-priority claim did not mark an eco lease preempted");
+    const status = await Effect.runPromise(poolStatus({ syncLive: false }).pipe(Effect.provide(layers)));
+    assertCondition(status.preemptedLeaseCount >= 1, "pool status did not report a draining eco lease");
+
+    const traced = queryLifecycleEvents({ stateDir, selector: "bc-aged", eventType: "lease_renew" });
+    assertCondition(traced.length >= 1, "lease_renew was not recorded for the aged slot");
+
+    return {
+      rolloverRecommended: true,
+      freshRolloverRecommended: false,
+      renewedSurvivedPast90sTtl: true,
+      controlReapedAt130s: true,
+      preemptedLeaseCount: status.preemptedLeaseCount,
+      recommendRolloverAfterSeconds: DEFAULT_RECOMMEND_ROLLOVER_AFTER_SECONDS,
+    };
+  } finally {
+    try {
+      rmSync(stateDir, { recursive: true, force: true });
+    } catch {
+      // SQLite may briefly keep the temp dir busy; the evidence dir is untouched.
+    }
+  }
+}
+
+function relocateLeasePaths(heartbeat: string, expiresPath: string, jsonPath: string): string {
+  return heartbeat
+    .replaceAll("/tmp/cursor-use-lease.expires", expiresPath)
+    .replaceAll("/tmp/cursor-use-lease.json", jsonPath);
+}
+
+function startHeartbeat(
+  sandbox: string,
+  heartbeatPath: string,
+  envFile: string,
+  binDir: string,
+  mode: "race" | "open",
+  ephemDir: string,
+): number {
+  const marker = join(sandbox, `stub-${mode}`);
+  const launcher = join(sandbox, `launch-${mode}.sh`);
+  writeFileSync(launcher, `#!/bin/sh
+export MODE=${mode}
+export MARKER=${shellQuoteTwin(marker)}
+export EPHEM=${shellQuoteTwin(ephemDir)}
+export PATH=${shellQuoteTwin(binDir)}:$PATH
+/bin/sh ${shellQuoteTwin(heartbeatPath)} ${shellQuoteTwin(envFile)} >${shellQuoteTwin(join(sandbox, `hb-${mode}.log`))} 2>&1 &
+echo $!
+`, { mode: 0o755 });
+  const started = spawnSync("/bin/sh", [launcher], { encoding: "utf8" });
+  assertCondition(started.status === 0, `heartbeat launch failed: ${started.stderr}`);
+  const pid = Number.parseInt(started.stdout.trim(), 10);
+  assertCondition(Number.isInteger(pid) && pid > 1, `heartbeat pid missing: ${started.stdout}`);
+  return pid;
+}
+
+function waitForFile(path: string, timeoutMs: number): boolean {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(path)) return true;
+    Bun.sleepSync(20);
+  }
+  return false;
+}
+
+async function runTwin10RolloverGuardAndBridgeHeal(): Promise<Record<string, boolean | number | string>> {
+  const sandbox = mkdtempSync(join(tmpdir(), "cu-twin10-"));
+  const pids: number[] = [];
+  try {
+    const home = join(sandbox, "home");
+    const ephem = join(sandbox, "ephem");
+    const binDir = join(sandbox, "bin");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(ephem, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(binDir, "cursor-use"), `#!/bin/sh
+touch "$MARKER"
+if [ "$MODE" = race ]; then touch "$EPHEM/rollover-in-progress"; fi
+exit 0
+`, { mode: 0o755 });
+
+    const token = "cupd_twin10_token_value";
+    const inject = buildPoolDelegationInjectScript({
+      rawToken: token,
+      endpoint: "tcp://127.0.0.1:44099",
+      ephemeralRoot: ephem,
+      startHeartbeat: false,
+    });
+    const injected = spawnSync("/bin/sh", ["-c", inject], {
+      env: { ...process.env, HOME: home, PATH: process.env.PATH },
+      encoding: "utf8",
+    });
+    assertCondition(injected.status === 0, `inject failed: ${injected.stderr}`);
+    const envPath = join(ephem, "pool-delegation.env");
+    const envLines = readFileSync(envPath, "utf8").split("\n").filter((line) => line.length > 0);
+    assertCondition(envLines.length === 4, `pool-delegation.env must be 4 lines, got ${envLines.length}`);
+    assertCondition(envLines[0] === "unset CURSOR_API_KEY", "env file must unset the API key first");
+    assertCondition(envLines[1]?.includes(token) === true, "inject dropped the delegation token");
+
+    const healedEndpoint = "tcp://127.0.0.1:44100";
+    const heal = buildDelegationEndpointHealScript(ephem, healedEndpoint);
+    assertCondition(!heal.includes(token) && !heal.includes("cupd_"), "heal script embedded the raw token");
+    const healedRun = spawnSync("/bin/sh", ["-c", heal], { encoding: "utf8" });
+    assertCondition(healedRun.status === 0, `heal script failed: ${healedRun.stderr}`);
+    const healedLines = readFileSync(envPath, "utf8").split("\n").filter((line) => line.length > 0);
+    assertCondition(healedLines.length === 4, "healed env file is no longer 4 lines");
+    assertCondition(healedLines[1]?.includes(token) === true, "heal dropped the token read from the env file");
+    assertCondition(healedLines[2]?.includes(healedEndpoint) === true, "heal did not rewrite the endpoint");
+    assertCondition(!healedLines.some((line) => line.startsWith("CURSOR_API_KEY=") || line.startsWith("export CURSOR_API_KEY=")), "heal reintroduced an API key assignment");
+
+    const heartbeat = extractHeartbeatScript(buildPoolDelegationInjectScript({
+      rawToken: token,
+      endpoint: healedEndpoint,
+      ephemeralRoot: ephem,
+      heartbeatIntervalSeconds: 5,
+    }));
+    const guard = 'if [ ! -f "$EPHEM_DIR/rollover-in-progress" ]; then';
+    const mvLine = 'mv -f "$TMP_EXP" /tmp/cursor-use-lease.expires';
+    const afterGuard = heartbeat.slice(heartbeat.lastIndexOf(guard)).split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+    assertCondition(afterGuard[0] === guard, "rollover re-check is missing before the lease mv");
+    assertCondition(afterGuard[1] === mvLine, "lease mv is not the command immediately inside the rollover re-check");
+
+    const raceExpires = join(sandbox, "race.expires");
+    const raceJson = join(sandbox, "race.json");
+    writeFileSync(raceExpires, "100\n", { mode: 0o600 });
+    writeFileSync(raceJson, "{\"startedAtEpoch\":0}\n", { mode: 0o600 });
+    const raceScript = join(sandbox, "hb-race.sh");
+    writeFileSync(raceScript, `${relocateLeasePaths(heartbeat, raceExpires, raceJson)}\n`, { mode: 0o700 });
+    pids.push(startHeartbeat(sandbox, raceScript, envPath, binDir, "race", ephem));
+    assertCondition(waitForFile(join(sandbox, "stub-race"), 2_000), "race heartbeat never called cursor-use");
+    Bun.sleepSync(150);
+    assertCondition(readFileSync(raceExpires, "utf8").trim() === "100", "heartbeat mv updated the lease file during rollover-in-progress");
+    try { process.kill(pids[pids.length - 1]!, "SIGKILL"); } catch { /* already exited */ }
+
+    const openExpires = join(sandbox, "open.expires");
+    const openJson = join(sandbox, "open.json");
+    writeFileSync(openExpires, "100\n", { mode: 0o600 });
+    writeFileSync(openJson, "{\"startedAtEpoch\":0}\n", { mode: 0o600 });
+    const openScript = join(sandbox, "hb-open.sh");
+    writeFileSync(openScript, `${relocateLeasePaths(heartbeat, openExpires, openJson)}\n`, { mode: 0o700 });
+    try { rmSync(join(ephem, "rollover-in-progress"), { force: true }); } catch { /* absent */ }
+    pids.push(startHeartbeat(sandbox, openScript, envPath, binDir, "open", ephem));
+    const openDeadline = Date.now() + 2_000;
+    let advanced = false;
+    while (Date.now() < openDeadline) {
+      const cur = Number.parseInt(readFileSync(openExpires, "utf8").trim(), 10);
+      if (Number.isInteger(cur) && cur > 100) {
+        advanced = true;
+        break;
+      }
+      Bun.sleepSync(20);
+    }
+    assertCondition(advanced, "heartbeat did not stamp the lease file when rollover was idle");
+
+    const deadBridge = await isReverseBridgeHealthy({
+      ok: true,
+      delegationId: "dlg_deadbeef",
+      bridgePid: 999_999,
+      sshPid: 999_998,
+      localPort: 1,
+      endpoint: "tcp://127.0.0.1:1",
+    });
+    assertCondition(deadBridge === false, "dead reverse bridge was reported healthy");
+    assertCondition(await isReverseBridgeHealthy(undefined) === false, "missing bridge metadata was reported healthy");
+
+    recordLifecycleEventBestEffort(sandbox, {
+      eventType: "rollover_start",
+      createdAtMs: 1,
+      agentId: "bc-twin10",
+      details: { token },
+    });
+    recordLifecycleEventBestEffort(sandbox, {
+      eventType: "bridge_heal",
+      createdAtMs: 2,
+      agentId: "bc-twin10",
+      details: { endpoint: healedEndpoint, token },
+    });
+    recordLifecycleEventBestEffort(sandbox, {
+      eventType: "rollover_done",
+      createdAtMs: 3,
+      agentId: "bc-twin10",
+      details: { endpoint: healedEndpoint },
+    });
+    const events = queryLifecycleEvents({ stateDir: sandbox, selector: "bc-twin10" });
+    assertCondition(events.map((event) => event.eventType).join(",") === "rollover_start,bridge_heal,rollover_done", "rollover/heal trace order mismatch");
+    assertCondition(!JSON.stringify(events).includes(token), "trace kept the raw delegation token");
+
+    return {
+      envFileLines: healedLines.length,
+      tokenKeptOutOfHealScript: true,
+      rolloverGuardBlocksMv: true,
+      openTickAdvancesExpiry: true,
+      deadBridgeHealthy: false,
+      traceRedacted: true,
+    };
+  } finally {
+    for (const pid of pids) {
+      try { process.kill(pid, "SIGKILL"); } catch { /* already exited */ }
+    }
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+}
+
+async function runTwin11TraceAndZeroKeyScrub(): Promise<Record<string, boolean | number | string>> {
+  const stateDir = mkdtempSync(join(tmpdir(), "cu-twin11-"));
+  try {
+    const now = Date.now();
+    recordLifecycleEventBestEffort(stateDir, {
+      eventType: "lease_acquire",
+      createdAtMs: now - (31 * 86_400_000),
+      agentId: "bc-twin11",
+      details: { note: "stale" },
+    });
+    recordLifecycleEventBestEffort(stateDir, {
+      eventType: "lease_acquire",
+      createdAtMs: now,
+      agentId: "bc-twin11",
+      slotId: "slot-twin11",
+      details: {
+        token: "cupd_supersecret",
+        key: "crsr_live_key_abcdefghijkl",
+        bearer: "Bearer abc.def",
+        pool: "CURSOR_USE_POOL_TOKEN=cupd_again",
+        ephem: "mk_ephem_should_hide",
+      },
+    });
+    recordLifecycleEventBestEffort(stateDir, {
+      eventType: "lease_renew",
+      createdAtMs: now + 1,
+      agentId: "bc-twin11",
+      details: { note: "key_should_hide_too" },
+    });
+    const events = queryLifecycleEvents({ stateDir, selector: "bc-twin11" });
+    const serialized = JSON.stringify(events);
+    assertCondition(events.length === 2, `expected retention to keep 2 events, got ${events.length}`);
+    assertCondition(events[0]?.createdAtMs === now, "trace order is not oldest-first after pruning");
+    for (const secret of ["cupd_supersecret", "crsr_live_key_abcdefghijkl", "mk_ephem_should_hide", "cupd_again", "key_should_hide_too", "abc.def"]) {
+      assertCondition(!serialized.includes(secret), `trace leaked ${secret}`);
+    }
+    assertCondition(serialized.includes("[REDACTED]"), "trace did not record a redaction marker");
+
+    const descriptor = {
+      schema: "cursor-use.pool.descriptor.v1" as const,
+      slotId: "slot-zk",
+      agentId: "bc-zk",
+      requestId: "req-zk",
+      envName: "env-linux",
+      platform: "linux" as const,
+      hibernateSemantics: "ram_and_disk" as const,
+      sshUser: "ubuntu",
+      tailscaleHost: "100.64.9.50",
+      host: "100.64.9.50",
+      ephemeralRoot: "/dev/shm/cursor-slot",
+      reposRoot: "/workspace",
+      expiresAt: new Date(now).toISOString(),
+      leaseExpiresAt: new Date(now).toISOString(),
+      syncDriver: "rsync" as const,
+      selfCompute: false,
+      preempted: false,
+    };
+    const clean = assertZeroKeyDescriptor(descriptor);
+    assertCondition(clean.host === descriptor.host, "clean descriptor was rewritten");
+    let leakBlocked = false;
+    try {
+      assertZeroKeyDescriptor({ ...descriptor, host: "crsr_live_key_abcdefghijkl" });
+    } catch (error) {
+      leakBlocked = error instanceof Fault && error.code === "DESCRIPTOR_SECRET_LEAK";
+    }
+    assertCondition(leakBlocked, "zero-key descriptor guard did not block a key-shaped host");
+
+    return {
+      retainedEvents: events.length,
+      prunedStaleEvent: true,
+      redactionMarker: true,
+      zeroKeyLeakBlocked: true,
+    };
+  } finally {
+    try {
+      rmSync(stateDir, { recursive: true, force: true });
+    } catch {
+      // evidence dir is a different path and is not removed here
+    }
+  }
+}
+
 export async function runWireTwins(options: { readonly evidenceDir: string }): Promise<WireTwinReport> {
   const evidenceDir = resolve(options.evidenceDir);
   const twinsDir = join(evidenceDir, "twins");
@@ -1252,6 +1653,9 @@ export async function runWireTwins(options: { readonly evidenceDir: string }): P
     { id: "twin-06-remote-host-ssh-control-and-data-plane", run: () => runTwin06RemoteHostSshForwarding() },
     { id: "twin-07-delegated-pool-sliding-renewal-and-cascade-reap", run: () => runTwin07DelegatedPoolLifecycle() },
     { id: "twin-08-quota-circuit-breaker-and-custom-pools", run: () => runTwin08QuotaCircuitBreaker(twinServer.baseUrl) },
+    { id: "twin-09-pool-renew-and-22h-rollover-hint", run: () => runTwin09PoolRenewAndRolloverHint() },
+    { id: "twin-10-out-of-band-4line-rollover-and-bridge-heal", run: () => runTwin10RolloverGuardAndBridgeHeal() },
+    { id: "twin-11-trace-flight-recorder-and-zero-key-scrub", run: () => runTwin11TraceAndZeroKeyScrub() },
   ];
 
   const results: WireTwinResult[] = [];
