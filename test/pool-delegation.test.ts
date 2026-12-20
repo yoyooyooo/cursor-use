@@ -499,7 +499,16 @@ describe("pool-delegation (AH-1693 Slice B)", () => {
         Effect.gen(function* () {
           yield* Effect.promise(() => new Promise((r) => setTimeout(r, 40)));
           slowAcquireCount += opts.max ?? opts.min;
-          return yield* deps.acquire(opts);
+          return {
+            schema: "v1" as const,
+            dryRun: false as const,
+            envName: opts.env,
+            requestedMin: opts.min,
+            requestedMax: opts.max ?? opts.min,
+            selfIncluded: false,
+            slots: [],
+            events: [],
+          };
         }),
     };
     const req1 = JSON.stringify({
