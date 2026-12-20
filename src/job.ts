@@ -1615,7 +1615,7 @@ export function jobSubmit(options: JobSubmitOptions) {
         options.timeoutSeconds ?? config.wait?.timeoutSeconds ?? 900,
         options.intervalSeconds ?? config.wait?.intervalSeconds ?? 5,
       ));
-      const refreshed = yield* refreshJobStatusWithArtifactGrace(jobId);
+      const refreshed = yield* jobStatus({ jobId, refresh: true });
       record = refreshed.job;
       if (delegationInfo) {
         const poolMod = yield* Effect.promise(() => import("./pool.ts"));
@@ -1641,20 +1641,6 @@ export function jobSubmit(options: JobSubmitOptions) {
 }
 
 const POST_FINISH_ARTIFACT_GRACE_DELAYS_MS = [1_500, 2_500, 4_000] as const;
-
-function refreshJobStatusWithArtifactGrace(jobId: string) {
-  return Effect.gen(function* () {
-    let refreshed = yield* jobStatus({ jobId, refresh: true });
-    for (const delayMs of POST_FINISH_ARTIFACT_GRACE_DELAYS_MS) {
-      if (refreshed.remoteRunStatus !== "FINISHED" || refreshed.jobResult !== null) {
-        break;
-      }
-      yield* Effect.sleep(`${delayMs} millis`);
-      refreshed = yield* jobStatus({ jobId, refresh: true });
-    }
-    return refreshed;
-  });
-}
 
 function resolveJobRecord(jobStore: typeof JobStore.Service, selector?: {
   readonly jobId?: string | undefined;
@@ -1714,16 +1700,48 @@ export function jobStatus(options: {
       };
     }
 
-    const summary = yield* operations.agentResult(job.agentId, job.runId);
-    const runStatus = summary.run?.status;
-    const artifactItems = summary.artifacts.items;
-    const artifactSet = new Set(artifactItems.map((a) => a.path));
-    const rawCostCents = (summary.usage as { cost?: { rawCostCents?: number } } | undefined)?.cost?.rawCostCents;
-    const chargedCents = (summary.usage as { cost?: { chargedCents?: number } } | undefined)?.cost?.chargedCents;
+    let summary = yield* operations.agentResult(job.agentId, job.runId);
+    let runStatus = summary.run?.status;
+    let artifactItems = summary.artifacts.items;
+    let artifactSet = new Set(artifactItems.map((a) => a.path));
+    let rawCostCents = (summary.usage as { cost?: { rawCostCents?: number } } | undefined)?.cost?.rawCostCents;
+    let chargedCents = (summary.usage as { cost?: { chargedCents?: number } } | undefined)?.cost?.chargedCents;
 
     let resultJson: JobResultArtifact | undefined;
     if (runStatus && operations.terminalRunStatuses.has(runStatus)) {
-      resultJson = yield* fetchJobResultArtifact(job.agentId, job.jobId, artifactSet);
+      if (runStatus === "FINISHED" && job.state !== "failed") {
+        const firstTry = yield* Effect.result(fetchJobResultArtifact(job.agentId, job.jobId, artifactSet));
+        if (firstTry._tag === "Success") {
+          resultJson = firstTry.success;
+        } else if (firstTry.failure.code === "JOB_CHECKPOINT_CORRUPT") {
+          return yield* Effect.fail(firstTry.failure);
+        }
+        for (let i = 0; i < POST_FINISH_ARTIFACT_GRACE_DELAYS_MS.length && runStatus === "FINISHED" && !resultJson; i += 1) {
+          const delayMs = POST_FINISH_ARTIFACT_GRACE_DELAYS_MS[i]!;
+          const isLast = i === POST_FINISH_ARTIFACT_GRACE_DELAYS_MS.length - 1;
+          yield* Effect.sleep(`${delayMs} millis`);
+          summary = yield* operations.agentResult(job.agentId, job.runId);
+          runStatus = summary.run?.status;
+          artifactItems = summary.artifacts.items;
+          artifactSet = new Set(artifactItems.map((a) => a.path));
+          rawCostCents = (summary.usage as { cost?: { rawCostCents?: number } } | undefined)?.cost?.rawCostCents;
+          chargedCents = (summary.usage as { cost?: { chargedCents?: number } } | undefined)?.cost?.chargedCents;
+          if (runStatus && operations.terminalRunStatuses.has(runStatus)) {
+            if (isLast) {
+              resultJson = yield* fetchJobResultArtifact(job.agentId, job.jobId, artifactSet);
+            } else {
+              const nextTry = yield* Effect.result(fetchJobResultArtifact(job.agentId, job.jobId, artifactSet));
+              if (nextTry._tag === "Success") {
+                resultJson = nextTry.success;
+              } else if (nextTry.failure.code === "JOB_CHECKPOINT_CORRUPT") {
+                return yield* Effect.fail(nextTry.failure);
+              }
+            }
+          }
+        }
+      } else {
+        resultJson = yield* fetchJobResultArtifact(job.agentId, job.jobId, artifactSet);
+      }
     }
 
     let nextState: JobState = job.state;
@@ -1752,6 +1770,17 @@ export function jobStatus(options: {
     } else if (runStatus === "ERROR" || runStatus === "EXPIRED") {
       nextState = resultJson?.pausedEpoch ? "paused_epoch" : "failed";
       errorText = `Cloud run ended with ${runStatus}.`;
+    }
+
+    // If an earlier status check marked the job `failed` solely due to delayed S3 artifact indexing
+    // (`exitCode === undefined`) and a later refresh discovers `job_result.json`, bridge cleanly via `running`.
+    if (
+      job.state === "failed"
+      && job.exitCode === undefined
+      && resultJson !== undefined
+      && (nextState === "succeeded" || nextState === "paused_epoch")
+    ) {
+      job = yield* jobStore.update(job.jobId, { state: "running", error: undefined });
     }
 
     job = yield* jobStore.update(job.jobId, {
@@ -1919,7 +1948,7 @@ export function jobResume(options: {
         options.timeoutSeconds ?? config.wait?.timeoutSeconds ?? 900,
         options.intervalSeconds ?? config.wait?.intervalSeconds ?? 5,
       ));
-      updated = (yield* refreshJobStatusWithArtifactGrace(job.jobId)).job;
+      updated = (yield* jobStatus({ jobId: job.jobId, refresh: true })).job;
     }
 
     return {
