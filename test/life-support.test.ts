@@ -13,7 +13,10 @@ import {
   resolveDelegationEnvCredentials,
 } from "../src/pool-delegation.ts";
 import {
+  buildFencedWarmReleaseScript,
   buildPoolServeDeps,
+  buildPoolSlotHealScript,
+  DEFAULT_POOL_KEEP_WARM_SECONDS,
   makePoolStore,
   poolAcquire,
   poolComplete,
@@ -280,6 +283,103 @@ describe("AH-1703 zero-cognition life support", () => {
       __bypassDelegationProxy: true,
     }).pipe(Effect.provide(layers)));
     expect(direct.completed).toBe(true);
+  });
+
+  test("poolComplete clears the warm child remote lock so the slot is immediately re-acquirable", async () => {
+    const stateDir = makeTmpStateDir();
+    const childHost = "100.64.0.77";
+    const locks = new Map<string, { leaseId: string; expiresAtEpoch: number }>();
+    const sshCalls: Array<{ host: string; user: string; remoteCommand: string }> = [];
+    const sshExec = (req: { host: string; user: string; remoteCommand: string }) => {
+      sshCalls.push({ host: req.host, user: req.user, remoteCommand: req.remoteCommand });
+      const nowEpoch = Math.floor(Date.now() / 1000);
+      const lock = locks.get(req.host);
+      const foreign = Boolean(lock && lock.expiresAtEpoch > nowEpoch && !req.remoteCommand.includes(lock.leaseId));
+      if (req.remoteCommand.includes('rm -f "$HOME/.cursor-use/lock"')) {
+        if (foreign) return Effect.succeed({ exitCode: 0, stdout: "LOCK_OWNED_BY_OTHER\n", stderr: "" });
+        locks.delete(req.host);
+        return Effect.succeed({ exitCode: 0, stdout: "HOLD_MISSING\n", stderr: "" });
+      }
+      if (req.remoteCommand.includes("exit 17")) {
+        if (foreign) return Effect.succeed({ exitCode: 17, stdout: "", stderr: "foreign lock" });
+        return Effect.succeed({ exitCode: 0, stdout: "POOL_SLOT_READY\n", stderr: "" });
+      }
+      return Effect.succeed({ exitCode: 0, stdout: "", stderr: "" });
+    };
+    const poolStore = makePoolStore(stateDir);
+    const layers = Layer.mergeAll(
+      Layer.succeed(PoolStore, poolStore),
+      Layer.succeed(ReceiptStore, makeReceiptStore(stateDir)),
+      Layer.succeed(VmTransport, {
+        tailscalePeers: () => Effect.succeed([]),
+        hasLocalBinary: () => Effect.succeed(false),
+        isInteractiveTty: () => false,
+        sshExec,
+        runRsync: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+      } as unknown as typeof VmTransport.Service),
+      Layer.succeed(CursorApi, {} as typeof CursorApi.Service),
+      Layer.succeed(ArtifactDownloader, {} as typeof ArtifactDownloader.Service),
+    );
+    const now = Date.now();
+    await Effect.runPromise(poolStore.upsertSlot(warmSlot({ slotId: "slot-kid", agentId: "bc-kid-lock", host: childHost })));
+    await Effect.runPromise(poolStore.claimWarmSlots({
+      envName: "env-linux",
+      requestIds: ["req-lock"],
+      ownerId: "owner-lock",
+      priority: "normal",
+      ttlSeconds: 1800,
+      keepWarmSeconds: 900,
+      maxActiveVms: 10,
+      nowMs: now,
+    }));
+    const [held] = await Effect.runPromise(poolStore.listActiveLeases("owner-lock", now));
+    if (!held) throw new Error("expected an active child lease");
+    const heldLeaseId = held.leaseId;
+    locks.set(childHost, { leaseId: heldLeaseId, expiresAtEpoch: Math.floor(now / 1000) + 3600 });
+
+    const heal = (leaseId: string) => sshExec({
+      host: childHost,
+      user: "ubuntu",
+      remoteCommand: buildPoolSlotHealScript({
+        platform: "linux",
+        ephemeralRoot: "/dev/shm/cursor-slot",
+        leaseId,
+        ownerId: "owner-next",
+        expiresAtMs: now + 120_000,
+      }),
+    });
+    const blocked = await Effect.runPromise(heal("lease-reacquire-next"));
+    expect(blocked.exitCode).toBe(17);
+
+    const callsBefore = sshCalls.length;
+    const lowerEpoch = Math.floor(Date.now() / 1000);
+    const completed = await Effect.runPromise(poolComplete({
+      ownerId: "owner-lock",
+      stateDir,
+      __bypassDelegationProxy: true,
+    }).pipe(Effect.provide(layers)));
+    const upperEpoch = Math.floor(Date.now() / 1000);
+    expect(completed.releasedChildCount).toBe(1);
+    expect(locks.has(childHost)).toBe(false);
+    const releaseCalls = sshCalls.slice(callsBefore);
+    expect(releaseCalls).toHaveLength(1);
+    expect(releaseCalls[0]?.host).toBe(childHost);
+    expect(releaseCalls[0]?.user).toBe("ubuntu");
+    const releaseCommand = releaseCalls[0]?.remoteCommand;
+    if (!releaseCommand) throw new Error("expected a fenced warm-release command");
+    const expectedScripts: string[] = [];
+    for (let epoch = lowerEpoch; epoch <= upperEpoch; epoch += 1) {
+      expectedScripts.push(buildFencedWarmReleaseScript(heldLeaseId, epoch + DEFAULT_POOL_KEEP_WARM_SECONDS));
+    }
+    expect(expectedScripts).toContain(releaseCommand);
+
+    const opened = await Effect.runPromise(heal("lease-reacquire-next"));
+    expect(opened.exitCode).toBe(0);
+    expect(opened.stdout).toContain("POOL_SLOT_READY");
+    const active = await Effect.runPromise(poolStore.listActiveLeases("owner-lock", now + 1_000));
+    expect(active).toHaveLength(0);
+    const slot = (await Effect.runPromise(poolStore.listSlots({ nowMs: now + 1_000 }))).find((item) => item.slotId === "slot-kid");
+    expect(slot?.state).toBe("HOT_IDLE");
   });
 
   test("trace returns a monotonic redacted timeline", async () => {

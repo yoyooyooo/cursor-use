@@ -2642,6 +2642,27 @@ export function poolHeartbeat(options: {
   });
 }
 
+function releaseWarmChildRemoteLocks(
+  released: ReadonlyArray<{ readonly lease: PoolLeaseRecord; readonly slot: PoolSlotRecord }>,
+  nowMs: number,
+) {
+  return Effect.gen(function* () {
+    const transportOpt = yield* Effect.serviceOption(VmTransport);
+    if (transportOpt._tag !== "Some") return;
+    const expEpoch = Math.floor(nowMs / 1000) + DEFAULT_POOL_KEEP_WARM_SECONDS;
+    for (const item of released) {
+      if (!item.slot.host) continue;
+      yield* Effect.ignore(transportOpt.value.sshExec({
+        host: item.slot.host,
+        user: item.slot.sshUser,
+        remoteCommand: buildFencedWarmReleaseScript(item.lease.leaseId, expEpoch),
+        connectTimeoutSeconds: 4,
+        timeoutSeconds: 10,
+      }));
+    }
+  });
+}
+
 export function poolComplete(options: {
   readonly pid?: number | undefined;
   readonly delegationId?: string | undefined;
@@ -2706,6 +2727,7 @@ export function poolComplete(options: {
         nowMs,
       });
       releasedChildCount = released.length;
+      yield* releaseWarmChildRemoteLocks(released, nowMs);
       if (released.length > 0) {
         recordLifecycleEventBestEffort(effectiveStateDir, {
           eventType: "cascade_reap",
@@ -2850,6 +2872,8 @@ export function cascadeRevokeDelegationsForParent(input: {
         }));
         if (fallback._tag === "Success") {
           releasedChildCount += fallback.success.length;
+          const fenceNowMs = input.nowMs ?? (yield* Clock.currentTimeMillis);
+          yield* releaseWarmChildRemoteLocks(fallback.success, fenceNowMs);
         }
       }
     }

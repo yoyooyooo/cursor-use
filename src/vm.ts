@@ -26,6 +26,8 @@ import {
   type DelegationPublicInfo,
   type ValidatedDelegationSpec,
 } from "./pool-delegation.ts";
+// Static import: a bun --compile binary cannot resolve dynamic import("./pool.ts") from /$bunfs.
+import { poolComplete } from "./pool.ts";
 import { recordLifecycleEventBestEffort } from "./trace.ts";
 
 export const VM_LEASE_JSON_PATH = "/tmp/cursor-use-lease.json";
@@ -4644,7 +4646,6 @@ function cascadeReapDelegatedMaster(input: {
     for (const delegation of delegations) {
       stopReversePoolBridge(input.stateDir, delegation.delegationId);
     }
-    const poolMod = yield* Effect.promise(() => import("./pool.ts"));
     if (delegations.length === 0) {
       revokePinCallerKeys(input.pin);
       const store = yield* ReceiptStore;
@@ -4657,7 +4658,7 @@ function cascadeReapDelegatedMaster(input: {
       return;
     }
     for (const delegation of delegations) {
-      yield* Effect.ignore(poolMod.poolComplete({
+      yield* Effect.ignore(poolComplete({
         delegationId: delegation.delegationId,
         ownerId: delegation.ownerId,
         parentAgentId: input.pin.agentId,

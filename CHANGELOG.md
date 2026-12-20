@@ -6,6 +6,10 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+- Statically import `poolComplete` into delegated cascade reap so a `bun build --compile` binary unpins the parent, releases child leases, and records `cascade_reap` instead of failing `import("./pool.ts")` inside `/$bunfs`.
+- Clear `$HOME/.cursor-use/lock` on released warm child VMs during `pool complete` and delegation-revoke fallback, so the next `pool acquire` is not rejected by a still-valid fenced lock.
+- Raise the live E2E-B bridge-heal budget to 75s and match E2E-E disk hits to real credential values, skipping read-only skill documentation.
+
 ## 0.9.4 - 2026-12-20
 
 - Re-check `rollover-in-progress` immediately before the delegated pool heartbeat replaces `/tmp/cursor-use-lease.expires`, so a 60-90s compressed rollover cannot race an in-flight heartbeat tick.
