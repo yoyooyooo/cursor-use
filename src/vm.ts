@@ -3,7 +3,7 @@ import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, 
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { Clock, Context, Deferred, Effect, Fiber, Layer, Stream } from "effect";
-import { downloadArtifact, type DownloadOptions, type DownloadReceipt } from "./artifact-download.ts";
+import { ArtifactDownloader, downloadArtifact, type DownloadOptions, type DownloadReceipt } from "./artifact-download.ts";
 import { loadUserConfig, SSH_USER_RE, tryLoadUserConfigSync, validateSshUser, validateTailscaleTag, type UserConfig } from "./config.ts";
 import { resolveEnvironmentCapabilities } from "./environments.ts";
 import { CursorApi } from "./cursor-api.ts";
@@ -2122,6 +2122,7 @@ export type VmUpLaunchOptions = {
   readonly maxHours?: number | undefined;
   readonly noAutoPin?: boolean | undefined;
   readonly rolloverAfterSeconds?: number | undefined;
+  readonly delegateHardTtlSeconds?: number | undefined;
   readonly callerKeyLabel?: string | undefined;
   readonly callerKeyTtlSeconds?: number | undefined;
   readonly callerKeyHelper?: string | undefined;
@@ -2804,6 +2805,14 @@ export function vmUp(options: VmUpLaunchOptions) {
             windows: isWindowsEnvName(options.env),
             macos: delegatedMasterLooksLikeMac(options.env, hostUser),
           });
+          if (options.delegateHardTtlSeconds !== undefined) {
+            assertInput(
+              Number.isInteger(options.delegateHardTtlSeconds)
+                && options.delegateHardTtlSeconds >= 60
+                && options.delegateHardTtlSeconds <= 86_400 * 30,
+              "--delegate-hard-ttl must be between 60 seconds and 30 days.",
+            );
+          }
           return validateDelegatePoolOptions({
           delegatePool: options.delegatePool!,
           delegateEnvs: options.delegateEnvs,
@@ -2820,6 +2829,9 @@ export function vmUp(options: VmUpLaunchOptions) {
           parentAgentId: aid,
           slidingTtlSeconds: spec.slidingTtlSeconds,
           parentTtlSeconds: res.ttlSeconds,
+          ...(options.delegateHardTtlSeconds !== undefined
+            ? { hardTtlMs: options.delegateHardTtlSeconds * 1000 }
+            : {}),
         });
         const host = "host" in res && typeof res.host === "string" ? res.host : undefined;
         const sshUser = "sshUser" in res && typeof res.sshUser === "string" ? res.sshUser : "ubuntu";
@@ -2831,6 +2843,7 @@ export function vmUp(options: VmUpLaunchOptions) {
               delegationId: minted.info.delegationId,
               vmHost: host,
               sshUser,
+              agentId: aid,
             }));
             if (bridgeRes._tag === "Failure") {
               yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
@@ -2866,7 +2879,7 @@ export function vmUp(options: VmUpLaunchOptions) {
         if (!options.noAutoPin && aid) {
           const pinHost = "host" in res && typeof res.host === "string" ? res.host : undefined;
           const pinUser = "sshUser" in res && typeof res.sshUser === "string" ? res.sshUser : "ubuntu";
-          yield* Effect.ignore(upsertDelegatedMasterPin({
+          const pinInfo = yield* upsertDelegatedMasterPin({
             agentId: aid,
             vmName: "vmName" in res && typeof (res as { vmName?: unknown }).vmName === "string"
               ? (res as { vmName: string }).vmName
@@ -2882,13 +2895,78 @@ export function vmUp(options: VmUpLaunchOptions) {
             callerKeyTtlSeconds: options.callerKeyTtlSeconds,
             callerKeyHelper: options.callerKeyHelper,
             delegationEphemeralRoot: options.delegationEphemeralRoot,
+          });
+          if (options.callerKeyLabel) {
+            const helperPath = resolveCallerKeyHelperPath(options.callerKeyHelper);
+            if (!helperPath) {
+              yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
+              return yield* Effect.fail(new Fault({
+                code: "CALLER_KEY_HELPER_MISSING",
+                message: "--caller-key-label needs an executable caller-key helper (pass --caller-key-helper or set CURSOR_USE_CALLER_KEY_HELPER).",
+              }));
+            }
+            if (!pinHost) {
+              yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
+              return yield* Effect.fail(new Fault({
+                code: "CALLER_KEY_INSTALL_FAILED",
+                message: "Caller-key mint requires an SSH-reachable delegated master.",
+              }));
+            }
+            const keyTtl = Math.max(60, options.callerKeyTtlSeconds ?? DEFAULT_CALLER_KEY_TTL_SEC);
+            const mintedAt = yield* currentEpochSeconds;
+            const mintedKeyRes = yield* Effect.result(Effect.try({
+              try: () => mintCallerKey(helperPath, options.callerKeyLabel!, keyTtl, mintedAt),
+              catch: (error) => error instanceof Fault
+                ? error
+                : new Fault({ code: "CALLER_KEY_MINT_FAILED", message: "Caller-key helper mint failed." }),
+            }));
+            if (mintedKeyRes._tag === "Failure") {
+              yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
+              return yield* Effect.fail(mintedKeyRes.failure);
+            }
+            const mintedKey = mintedKeyRes.success;
+            const ephem = options.delegationEphemeralRoot ?? "/dev/shm/cursor-slot";
+            const transport = yield* VmTransport;
+            const installed = yield* Effect.result(installCallerKeyOnVm({
+              host: pinHost,
+              sshUser: pinUser,
+              apiKey: mintedKey.apiKey,
+              ephemeralRoot: ephem,
+              transport,
+            }));
+            if (installed._tag === "Failure" || installed.success.exitCode !== 0) {
+              yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
+              return yield* Effect.fail(new Fault({
+                code: "CALLER_KEY_INSTALL_FAILED",
+                message: `Failed to install the ephemeral caller key on ${pinHost}.`,
+              }));
+            }
+            yield* updateDelegatedMasterPinCallerKey(dlgStateDir, pinInfo.agentId, {
+              activeKeyId: mintedKey.keyId,
+              expiresAt: mintedKey.expiresAt,
+            });
+            recordLifecycleEventBestEffort(dlgStateDir, {
+              eventType: "caller_key_rotate",
+              agentId: pinInfo.agentId,
+              delegationId: minted.info.delegationId,
+              details: {
+                phase: "initial_mint",
+                newKeyId: mintedKey.keyId,
+                expiresAt: mintedKey.expiresAt,
+              },
+            });
+          }
+        } else if (options.callerKeyLabel) {
+          yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
+          return yield* Effect.fail(new Fault({
+            code: "CALLER_KEY_HELPER_MISSING",
+            message: "--caller-key-label requires the delegated master to be pinned.",
           }));
         }
       } else if (aid && res.mode === "extended") {
         // Automatic sliding auto-renewal for active parent delegations on hot-extend
         yield* Effect.ignore(dlgStore.renewForParent({
           parentAgentId: aid,
-          extendHardCeilingSeconds: Math.max(res.ttlSeconds, 86_400),
         }));
       }
       return {
@@ -4060,6 +4138,98 @@ function runCallerKeyHelper(helper: string, args: ReadonlyArray<string>): { read
   };
 }
 
+export const DEFAULT_CALLER_KEY_TTL_SEC = 86_400;
+export const DEFAULT_CALLER_KEY_GRACE_SEC = 120;
+
+export function resolveCallerKeyHelperPath(explicit?: string | undefined): string | undefined {
+  return resolveCallerKeyHelper(explicit);
+}
+
+export function callerKeyGraceSeconds(ttlSec: number | undefined): number {
+  const ttl = ttlSec && ttlSec > 0 ? ttlSec : DEFAULT_CALLER_KEY_TTL_SEC;
+  return Math.min(DEFAULT_CALLER_KEY_GRACE_SEC, Math.max(15, Math.floor(ttl / 3)));
+}
+
+export type MintedCallerKey = {
+  readonly apiKey: string;
+  readonly keyId: string;
+  readonly expiresAt: string;
+};
+
+export function mintCallerKey(helperPath: string, label: string, ttlSec: number, nowEpoch = Math.floor(Date.now() / 1000)): MintedCallerKey {
+  const ttl = Math.max(60, Math.floor(ttlSec));
+  const minted = runCallerKeyHelper(helperPath, ["mint", "--label", label, "--ttl", String(ttl)]);
+  if (!minted.ok || minted.stdout.length === 0) {
+    throw new Fault({ code: "CALLER_KEY_MINT_FAILED", message: "Caller-key helper mint failed." });
+  }
+  const text = minted.stdout.trim();
+  if (text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text) as { apiKey?: unknown; keyId?: unknown; expiresAt?: unknown };
+      if (typeof parsed.apiKey === "string" && parsed.apiKey.length > 0) {
+        const keyId = typeof parsed.keyId === "string" && parsed.keyId.length > 0 ? parsed.keyId : label;
+        const expiresAt = typeof parsed.expiresAt === "string" && parsed.expiresAt.length > 0
+          ? parsed.expiresAt
+          : new Date((nowEpoch + ttl) * 1000).toISOString();
+        return { apiKey: parsed.apiKey, keyId, expiresAt };
+      }
+    } catch {
+      // helper returned a raw key, not a JSON envelope
+    }
+  }
+  return {
+    apiKey: text,
+    keyId: label,
+    expiresAt: new Date((nowEpoch + ttl) * 1000).toISOString(),
+  };
+}
+
+export function installCallerKeyOnVm(input: {
+  readonly host: string;
+  readonly sshUser: string;
+  readonly apiKey: string;
+  readonly ephemeralRoot: string;
+  readonly transport: typeof VmTransport.Service;
+}) {
+  const body = input.apiKey.endsWith("\n") ? input.apiKey : `${input.apiKey}\n`;
+  return input.transport.sshExec({
+    host: input.host,
+    user: input.sshUser,
+    remoteCommand: buildCallerKeyInstallScript(input.ephemeralRoot),
+    stdin: new TextEncoder().encode(body),
+    connectTimeoutSeconds: 5,
+    timeoutSeconds: 15,
+  });
+}
+
+export function updateDelegatedMasterPinCallerKey(
+  stateDir: string,
+  agentId: string,
+  patch: { readonly activeKeyId: string; readonly expiresAt?: string | undefined; readonly expiresAtEpoch?: number | undefined },
+) {
+  return Effect.gen(function* () {
+    if (stateDir.trim().length === 0) {
+      return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "stateDir is required to record the active caller key." }));
+    }
+    const store = yield* ReceiptStore;
+    const pin = yield* store.getPin(agentId);
+    if (!pin) {
+      return yield* Effect.fail(new Fault({
+        code: "NOT_FOUND",
+        message: `No pin exists for ${agentId}.`,
+      }));
+    }
+    const parsedExpires = patch.expiresAt !== undefined ? Math.floor(Date.parse(patch.expiresAt) / 1000) : undefined;
+    const expiresAtEpoch = patch.expiresAtEpoch ?? (parsedExpires !== undefined && Number.isFinite(parsedExpires) ? parsedExpires : undefined);
+    return yield* store.upsertPin({
+      ...pin,
+      callerKeyActiveLabel: patch.activeKeyId,
+      ...(expiresAtEpoch !== undefined ? { callerKeyExpiresAtEpoch: expiresAtEpoch } : {}),
+      updatedAt: new Date().toISOString(),
+    });
+  });
+}
+
 export function revokePinCallerKeys(pin: Pick<VmPin, "callerKeyHelper" | "callerKeyActiveLabel" | "previousCallerKeyLabel">): void {
   const helper = resolveCallerKeyHelper(pin.callerKeyHelper);
   if (!helper) return;
@@ -4389,6 +4559,7 @@ export type VmReconcileAction =
   | "rolled-over"
   | "woken"
   | "expired-max-hours"
+  | "cascade-reaped"
   | "dry-run"
   | "failed";
 
@@ -4422,8 +4593,81 @@ export type VmReconcileOptions = {
     readonly delegationId: string;
     readonly vmHost: string;
     readonly sshUser: string;
+    readonly agentId?: string | undefined;
   }) => Effect.Effect<{ readonly endpoint: string; readonly bridgePid: number }, Fault>) | undefined;
 };
+
+function probeDelegatedWorkloadPid(
+  transport: typeof VmTransport.Service,
+  pin: VmPin,
+  sshUser: string,
+) {
+  const ephem = pin.delegationEphemeralRoot ?? "/dev/shm/cursor-slot";
+  const remoteCommand = [
+    "set +e",
+    `EPHEM=${shellQuote(ephem)}`,
+    'PID_FILE="$EPHEM/workload.pid"',
+    'if [ ! -f "$PID_FILE" ] || [ -L "$PID_FILE" ]; then echo ABSENT; exit 0; fi',
+    'PID=$(tr -dc "0-9" < "$PID_FILE" 2>/dev/null || true)',
+    'if [ -z "$PID" ]; then echo ABSENT; exit 0; fi',
+    'if kill -0 "$PID" 2>/dev/null; then echo "ALIVE:$PID"; else echo "DEAD:$PID"; fi',
+  ].join("\n");
+  return Effect.gen(function* () {
+    if (!pin.host) return { state: "absent" as const };
+    const probed = yield* Effect.result(transport.sshExec({
+      host: pin.host,
+      user: sshUser,
+      remoteCommand,
+      connectTimeoutSeconds: 5,
+      timeoutSeconds: 12,
+    }));
+    if (probed._tag === "Failure" || probed.success.exitCode !== 0) return { state: "absent" as const };
+    const line = probed.success.stdout.split(/\r?\n/).map((item) => item.trim()).find((item) => /^(ALIVE|DEAD|ABSENT)(:\d+)?$/.test(item));
+    if (!line || line === "ABSENT") return { state: "absent" as const };
+    if (line.startsWith("ALIVE:")) return { state: "alive" as const, pid: Number(line.slice("ALIVE:".length)) };
+    if (line.startsWith("DEAD:")) return { state: "dead" as const, pid: Number(line.slice("DEAD:".length)) };
+    return { state: "absent" as const };
+  });
+}
+
+function cascadeReapDelegatedMaster(input: {
+  readonly pin: VmPin;
+  readonly stateDir: string;
+  readonly pid?: number | undefined;
+}) {
+  return Effect.gen(function* () {
+    const dlgStore = makePoolDelegationStore(input.stateDir);
+    const delegations = yield* Effect.orElseSucceed(
+      dlgStore.listActiveForParent({ parentAgentId: input.pin.agentId, includeExpired: true }),
+      () => [],
+    );
+    for (const delegation of delegations) {
+      stopReversePoolBridge(input.stateDir, delegation.delegationId);
+    }
+    const poolMod = yield* Effect.promise(() => import("./pool.ts"));
+    if (delegations.length === 0) {
+      revokePinCallerKeys(input.pin);
+      const store = yield* ReceiptStore;
+      yield* Effect.ignore(store.unpin({ agentId: input.pin.agentId, reason: "workload-complete" }));
+      recordLifecycleEventBestEffort(input.stateDir, {
+        eventType: "cascade_reap",
+        agentId: input.pin.agentId,
+        details: { reason: "workload-pid-dead", ...(input.pid !== undefined ? { pid: input.pid } : {}), releasedChildCount: 0 },
+      });
+      return;
+    }
+    for (const delegation of delegations) {
+      yield* Effect.ignore(poolMod.poolComplete({
+        delegationId: delegation.delegationId,
+        ownerId: delegation.ownerId,
+        parentAgentId: input.pin.agentId,
+        ...(input.pid !== undefined ? { pid: input.pid } : {}),
+        stateDir: input.stateDir,
+        __bypassDelegationProxy: true,
+      }));
+    }
+  });
+}
 
 function maintainPinnedDelegation(input: {
   readonly pin: VmPin;
@@ -4437,8 +4681,8 @@ function maintainPinnedDelegation(input: {
     const dlgStore = makePoolDelegationStore(input.stateDir);
     yield* Effect.ignore(dlgStore.renewForParent({
       parentAgentId: input.pin.agentId,
-      extendHardCeilingSeconds: Math.max(86_400, input.pin.ttlSeconds),
       allowExpiredIfNotRevoked: true,
+      nowMs: input.nowEpoch * 1000,
     }));
     const delegations = yield* Effect.orElseSucceed(
       dlgStore.listActiveForParent({ parentAgentId: input.pin.agentId, includeExpired: true }),
@@ -4460,6 +4704,7 @@ function maintainPinnedDelegation(input: {
         delegationId: delegation.delegationId,
         vmHost: input.pin.host,
         sshUser: input.pin.sshUser,
+        agentId: input.pin.agentId,
       }));
       if (healed._tag === "Failure") continue;
       yield* Effect.ignore(dlgStore.updateEndpoint(delegation.delegationId, healed.success.endpoint));
@@ -4513,24 +4758,29 @@ function rotatePinnedCallerKey(input: {
       || input.action === "rolled-over";
     if (!needsMint) return;
     const genLabel = `${working.callerKeyLabel}-g${(working.rolloverCount ?? 0) + 1}-${input.nowEpoch % 100000}`;
-    const minted = runCallerKeyHelper(helper, ["mint", "--label", genLabel, "--ttl", String(keyTtl)]);
-    if (!minted.ok || minted.stdout.length === 0) return;
+    const minted = yield* Effect.result(Effect.try({
+      try: () => mintCallerKey(helper, genLabel, keyTtl, input.nowEpoch),
+      catch: (error) => error instanceof Fault
+        ? error
+        : new Fault({ code: "CALLER_KEY_MINT_FAILED", message: "Caller-key helper mint failed." }),
+    }));
+    if (minted._tag === "Failure") return;
     const ephem = working.delegationEphemeralRoot ?? "/dev/shm/cursor-slot";
-    const installed = yield* Effect.result(input.transport.sshExec({
+    const installed = yield* Effect.result(installCallerKeyOnVm({
       host: working.host,
-      user: working.sshUser,
-      remoteCommand: buildCallerKeyInstallScript(ephem),
-      stdin: new TextEncoder().encode(minted.stdout),
-      connectTimeoutSeconds: 5,
-      timeoutSeconds: 15,
+      sshUser: working.sshUser,
+      apiKey: minted.success.apiKey,
+      ephemeralRoot: ephem,
+      transport: input.transport,
     }));
     if (installed._tag === "Failure" || installed.success.exitCode !== 0) return;
     const previous = working.callerKeyActiveLabel;
+    const graceSec = callerKeyGraceSeconds(working.callerKeyTtlSeconds);
     yield* store.upsertPin({
       ...working,
-      callerKeyActiveLabel: genLabel,
+      callerKeyActiveLabel: minted.success.keyId,
       callerKeyExpiresAtEpoch: input.nowEpoch + keyTtl,
-      ...(previous ? { previousCallerKeyLabel: previous, previousCallerKeyRevokeAfterEpoch: input.nowEpoch + 120 } : {}),
+      ...(previous ? { previousCallerKeyLabel: previous, previousCallerKeyRevokeAfterEpoch: input.nowEpoch + graceSec } : {}),
       updatedAt: new Date(input.nowEpoch * 1000).toISOString(),
     });
   });
@@ -4722,7 +4972,36 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
           } satisfies VmReconcileItem;
         });
 
-      const reconcileOne: Effect.Effect<VmReconcileItem, Fault, CursorApi | ReceiptStore | VmTransport> = Effect.gen(function* () {
+      const reconcileOne: Effect.Effect<VmReconcileItem, Fault, CursorApi | ReceiptStore | VmTransport | ArtifactDownloader> = Effect.gen(function* () {
+        if (!options.dryRun && (sshVm?.host || pin.host)) {
+          const dlgStore = makePoolDelegationStore(defaultStateDir());
+          const delegations = yield* Effect.orElseSucceed(
+            dlgStore.listActiveForParent({ parentAgentId: pin.agentId, includeExpired: true }),
+            () => [],
+          );
+          if (delegations.length > 0) {
+            yield* Effect.ignore(dlgStore.renewForParent({
+              parentAgentId: pin.agentId,
+              allowExpiredIfNotRevoked: true,
+              nowMs: nowEpoch * 1000,
+            }));
+            if (sshVm?.host) {
+              const watched = yield* probeDelegatedWorkloadPid(transport, { ...pin, host: sshVm.host }, sshUser);
+              if (watched.state === "dead") {
+                yield* cascadeReapDelegatedMaster({
+                  pin: { ...pin, host: sshVm.host, sshUser },
+                  stateDir: defaultStateDir(),
+                  ...(watched.pid !== undefined ? { pid: watched.pid } : {}),
+                });
+                return {
+                  agentId: pin.agentId,
+                  ...(vmName ? { vmName } : {}),
+                  action: "cascade-reaped" as const,
+                } satisfies VmReconcileItem;
+              }
+            }
+          }
+        }
         const shouldVerifyCloudRun = Boolean(process.env.CURSOR_API_KEY)
           && (
             (!sshVm && Boolean(pin.host))

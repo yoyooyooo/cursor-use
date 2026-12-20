@@ -13,6 +13,7 @@ import { deleteAgent, launchBody, listReceipts } from "../src/operations.ts";
 import { makeReceiptStore, ReceiptStore } from "../src/receipts.ts";
 import {
   buildVmLeasePrompt,
+  callerKeyGraceSeconds,
   chooseVmDefaultModel,
   computeRolloverJitterOffsetSeconds,
   computeVmFreezePrediction,
@@ -2711,6 +2712,74 @@ test("AH-1703 vm reconcile refreshes the run, extends delegation, heals a dead b
   } finally {
     if (prevState === undefined) delete process.env.CURSOR_USE_STATE_DIR;
     else process.env.CURSOR_USE_STATE_DIR = prevState;
+    rmSync(home, { recursive: true, force: true });
+    rmSync(h.stateDir, { recursive: true, force: true });
+  }
+});
+
+test("caller-key grace shrinks with a compressed TTL and vm up mints at T=0", async () => {
+  expect(callerKeyGraceSeconds(90)).toBe(30);
+  expect(callerKeyGraceSeconds(3_600)).toBe(120);
+  expect(callerKeyGraceSeconds(86_400)).toBe(120);
+
+  const home = mkdtempSync(join(tmpdir(), "cursor-use-key-home-"));
+  mkdirSync(join(home, ".cursor-use"));
+  writeFileSync(join(home, ".cursor-use", "config.json"), JSON.stringify({
+    version: 2,
+    vm: { tailscaleTag: "tag:cursor-cloud", defaultTtlSeconds: 1800, sshUser: "ubuntu" },
+  }));
+  const helper = join(home, "caller-key-helper");
+  writeFileSync(helper, "#!/bin/sh\nif [ \"$1\" = \"mint\" ]; then printf '%s\\n' 'mk_ephem_initial'; exit 0; fi\nexit 0\n");
+  chmodSync(helper, 0o755);
+  const h = makeMockVmHarness({
+    home,
+    peers: [{ ip: "100.88.1.9", hostName: "cursor-cloud-vm01", online: true, tags: ["tag:cursor-cloud"] }],
+  });
+  const prevState = process.env.CURSOR_USE_STATE_DIR;
+  const prevHelperEnv = process.env.CURSOR_USE_CALLER_KEY_HELPER;
+  process.env.CURSOR_USE_STATE_DIR = h.stateDir;
+  delete process.env.CURSOR_USE_CALLER_KEY_HELPER;
+  try {
+    const up = await h.run(vmUp({
+      env: "common",
+      name: "key-main",
+      ttlSeconds: 1800,
+      requestId: "req-key-0",
+      delegatePool: 1,
+      delegateEndpoint: "tcp://127.0.0.1:9",
+      callerKeyLabel: "slot-zero",
+      callerKeyTtlSeconds: 90,
+      callerKeyHelper: helper,
+      __delegationStateDir: h.stateDir,
+    }));
+    if (!("agentId" in up) || typeof up.agentId !== "string") throw new Error("expected agent");
+    const installed = h.sshCalls.find((call) => call.remoteCommand.includes("ephem.key"));
+    expect(installed).toBeTruthy();
+    const stdin = installed?.stdin ? new TextDecoder().decode(installed.stdin) : "";
+    expect(stdin).toContain("mk_ephem_initial");
+    const pin = await Effect.runPromise(h.store.getPin(up.agentId));
+    expect(pin?.callerKeyActiveLabel).toBe("slot-zero");
+    expect(pin?.callerKeyExpiresAtEpoch).toBe(h.getNowEpoch() + 90);
+    const traced = queryLifecycleEvents({ stateDir: h.stateDir, selector: up.agentId });
+    const minted = traced.find((event) => event.eventType === "caller_key_rotate");
+    expect(minted?.details).toMatchObject({ phase: "initial_mint", newKeyId: "slot-zero" });
+    expect(JSON.stringify(traced)).not.toContain("mk_ephem_initial");
+
+    await expect(h.run(vmUp({
+      env: "common",
+      name: "key-missing",
+      ttlSeconds: 1800,
+      requestId: "req-key-missing",
+      delegatePool: 1,
+      delegateEndpoint: "tcp://127.0.0.1:9",
+      callerKeyLabel: "slot-zero",
+      __delegationStateDir: h.stateDir,
+    }))).rejects.toMatchObject({ code: "CALLER_KEY_HELPER_MISSING" });
+  } finally {
+    if (prevState === undefined) delete process.env.CURSOR_USE_STATE_DIR;
+    else process.env.CURSOR_USE_STATE_DIR = prevState;
+    if (prevHelperEnv === undefined) delete process.env.CURSOR_USE_CALLER_KEY_HELPER;
+    else process.env.CURSOR_USE_CALLER_KEY_HELPER = prevHelperEnv;
     rmSync(home, { recursive: true, force: true });
     rmSync(h.stateDir, { recursive: true, force: true });
   }

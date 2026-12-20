@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -65,6 +66,8 @@ import { vmClusterDown } from "../../../../src/vm-cluster.ts";
 import {
   buildDirtyWorktreeAuditCommand,
   runDirtyWorktreeGate,
+  callerKeyGraceSeconds,
+  mintCallerKey,
   vmExec,
   vmSsh,
   vmSync,
@@ -1074,6 +1077,39 @@ async function runTwin07DelegatedPoolLifecycle(): Promise<Record<string, boolean
       `Expected sliding renewal to extend expiresAtMs (${renewed.expiresAtMs} <= ${rowBefore!.expires_at_ms})`,
     );
 
+    const shortNow = t0;
+    const short = await Effect.runPromise(dlgStore.mint({
+      endpoint: "tcp://127.0.0.1:9",
+      maxVms: 1,
+      allowedEnvs: ["env-linux"],
+      parentAgentId: "bc-short-ttl",
+      slidingTtlSeconds: 120,
+      hardTtlMs: 90_000,
+      nowMs: shortNow,
+    }));
+    assertCondition(Date.parse(short.info.hardExpiresAt) === shortNow + 90_000, "90s hard TTL was not stored");
+    const shortRenewed = await Effect.runPromise(dlgStore.renewForParent({
+      parentAgentId: "bc-short-ttl",
+      nowMs: shortNow + 30_000,
+    }));
+    assertCondition(shortRenewed[0]?.hardExpiresAtMs === shortNow + 30_000 + 90_000, "renewForParent did not extend by the stored 90s hard TTL");
+
+    const helperPath = join(stateDir, "caller-key-helper");
+    writeFileSync(helperPath, "#!/bin/sh\nif [ \"$1\" = \"mint\" ]; then printf '%s\\n' 'mk_ephem_twin'; exit 0; fi\nexit 0\n");
+    chmodSync(helperPath, 0o755);
+    const mintedKey = mintCallerKey(helperPath, "twin-label", 90, 1_700_000_000);
+    assertCondition(mintedKey.apiKey === "mk_ephem_twin", "T=0 caller-key mint did not return the helper key");
+    assertCondition(mintedKey.keyId === "twin-label", "T=0 caller-key mint did not keep the label as key id");
+    assertCondition(callerKeyGraceSeconds(90) === 30, "compressed caller-key grace must be 30s");
+    assertCondition(callerKeyGraceSeconds(86_400) === 120, "24h caller-key grace must stay 120s");
+    const help = Bun.spawnSync([process.execPath, MAIN_TS, "vm", "up", "--help"], {
+      cwd: REPO_ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    assertCondition(help.exitCode === 0, `vm up --help failed: ${help.stderr.toString("utf8")}`);
+    assertCondition(help.stdout.toString("utf8").includes("--delegate-hard-ttl"), "vm up is missing --delegate-hard-ttl");
+
     const cascade = await Effect.runPromise(
       cascadeRevokeDelegationsForParent({
         stateDir,
@@ -1099,6 +1135,9 @@ async function runTwin07DelegatedPoolLifecycle(): Promise<Record<string, boolean
       cascadeRevokedCount: cascade.revokedDelegationIds.length,
       releasedChildCount: cascade.releasedChildCount ?? 0,
       childVmsReturnedWarm: childReturned,
+      hardTtlExtendedByMs: 90_000,
+      callerKeyMintedAtT0: true,
+      delegateHardTtlFlag: true,
     };
   } finally {
     try {
