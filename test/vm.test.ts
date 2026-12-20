@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Clock, Effect, Layer, Stream } from "effect";
 import { ArtifactDownloader } from "../src/artifact-download.ts";
 import { CursorApi } from "../src/cursor-api.ts";
 import { Fault } from "../src/errors.ts";
+import { makePoolDelegationStore } from "../src/pool-delegation.ts";
+import { queryLifecycleEvents } from "../src/trace.ts";
 import { deleteAgent, launchBody, listReceipts } from "../src/operations.ts";
 import { makeReceiptStore, ReceiptStore } from "../src/receipts.ts";
 import {
@@ -2628,3 +2630,88 @@ test("v0.7.0: dual-platform ubuntu/lume SSH discovery & stickiness, vm exec --de
 
   rmSync(home, { recursive: true, force: true });
 }, 25_000);
+
+test("AH-1703 vm reconcile refreshes the run, extends delegation, heals a dead bridge, and rotates caller keys", async () => {
+  const home = mkdtempSync(join(tmpdir(), "cursor-use-life-home-"));
+  mkdirSync(join(home, ".cursor-use"));
+  writeFileSync(join(home, ".cursor-use", "config.json"), JSON.stringify({
+    version: 2,
+    vm: { tailscaleTag: "tag:cursor-cloud", defaultTtlSeconds: 1800, sshUser: "ubuntu" },
+  }));
+  const helper = join(home, "caller-key-helper");
+  writeFileSync(helper, "#!/bin/sh\nif [ \"$1\" = \"mint\" ]; then printf '%s\\n' 'mk_ephem_rotate_secret'; exit 0; fi\nexit 0\n");
+  chmodSync(helper, 0o755);
+  const h = makeMockVmHarness({
+    home,
+    peers: [{ ip: "100.88.1.9", hostName: "keeper-vm01", online: true, tags: ["tag:cursor-cloud"] }],
+  });
+  const prevState = process.env.CURSOR_USE_STATE_DIR;
+  process.env.CURSOR_USE_STATE_DIR = h.stateDir;
+  try {
+    const t0 = 1_800_000_000;
+    h.setNowEpoch(t0);
+    const up = await h.run(vmUp({ env: "common", name: "life-main", ttlSeconds: 1800, requestId: "req-life-1" }));
+    if (!("agentId" in up) || typeof up.agentId !== "string") throw new Error("expected agent");
+    await h.run(vmPin({
+      agentId: up.agentId,
+      ttlSeconds: 3600,
+      maxHours: 48,
+      rolloverAfterSeconds: 120,
+    }));
+    const existing = await Effect.runPromise(h.store.getPin(up.agentId));
+    if (!existing) throw new Error("missing pin");
+    await Effect.runPromise(h.store.upsertPin({
+      ...existing,
+      callerKeyLabel: "caller-slot",
+      callerKeyActiveLabel: "caller-slot-g0",
+      callerKeyExpiresAtEpoch: t0 + 7200,
+      callerKeyHelper: helper,
+      callerKeyTtlSeconds: 3600,
+      delegationEphemeralRoot: "/dev/shm/cursor-slot",
+    }));
+    const dlg = makePoolDelegationStore(h.stateDir);
+    const minted = await Effect.runPromise(dlg.mint({
+      endpoint: "tcp://127.0.0.1:9",
+      maxVms: 2,
+      allowedEnvs: ["common"],
+      parentAgentId: up.agentId,
+      slidingTtlSeconds: 900,
+      nowMs: (t0 - 10_000) * 1000,
+    }));
+    mkdirSync(join(h.stateDir, "bridges"), { recursive: true });
+    writeFileSync(join(h.stateDir, "bridges", `${minted.info.delegationId}.json`), JSON.stringify({
+      ok: true,
+      delegationId: minted.info.delegationId,
+      bridgePid: 999_999,
+      sshPid: 999_998,
+      localPort: 1,
+      remotePort: 9,
+      endpoint: "tcp://127.0.0.1:9",
+    }));
+    h.setNowEpoch(t0 + 200);
+    const tick = await h.run(vmReconcile({
+      __bridgeLauncher: () => Effect.succeed({ endpoint: "tcp://127.0.0.1:44001", bridgePid: 1 }),
+    }));
+    expect(tick.rolledOverCount).toBe(1);
+    expect(tick.items[0]?.leaseRunId).toBeTruthy();
+    const row = await Effect.runPromise(dlg.listActiveForParent({ parentAgentId: up.agentId, includeExpired: true }));
+    expect(row[0]?.hardExpiresAtMs).toBeGreaterThan((t0 + 200) * 1000);
+    expect(row[0]?.endpoint).toBe("tcp://127.0.0.1:44001");
+    const heal = h.sshCalls.map((call) => call.remoteCommand).find((cmd) => cmd.includes("tcp://127.0.0.1:44001"));
+    expect(heal).toContain("unset CURSOR_API_KEY");
+    const pin = await Effect.runPromise(h.store.getPin(up.agentId));
+    expect(pin?.callerKeyActiveLabel).toContain("caller-slot-g");
+    expect(pin?.previousCallerKeyRevokeAfterEpoch).toBe(t0 + 200 + 120);
+    const traced = queryLifecycleEvents({ stateDir: h.stateDir, selector: up.agentId });
+    const types = traced.map((event) => event.eventType);
+    expect(types).toContain("rollover_start");
+    expect(types).toContain("rollover_done");
+    expect(types).toContain("bridge_heal");
+    expect(JSON.stringify(traced)).not.toContain("mk_ephem_rotate_secret");
+  } finally {
+    if (prevState === undefined) delete process.env.CURSOR_USE_STATE_DIR;
+    else process.env.CURSOR_USE_STATE_DIR = prevState;
+    rmSync(home, { recursive: true, force: true });
+    rmSync(h.stateDir, { recursive: true, force: true });
+  }
+});

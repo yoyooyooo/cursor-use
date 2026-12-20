@@ -68,11 +68,14 @@ All duration flags (`--ttl`, `--rollover-after`, `--wait-timeout`, `--keep-warm`
 
 ## Zero-Ceremony Delegated Pool Sessions (`--delegate-pool` & `pool serve`)
 
-Grant a Master Cloud VM bounded authority to lease up to `K` worker VMs from the warm pool without exposing `CURSOR_API_KEY`:
+Grant a Linux master VM bounded authority to lease up to `K` workers with zero `CURSOR_API_KEY`:
 
-- Pass `--delegate-pool <K>` (`1..32`, optional `--delegate-envs <csv>`, `--delegate-endpoint ssh://user@host`) on `vm up`, `pool acquire`, `job submit`, or `run`.
-- Injects `CURSOR_USE_POOL_TOKEN` + `CURSOR_USE_POOL_ENDPOINT` into `0600` ephemeral RAM env; inside the Master VM, standard `cursor-use pool acquire / status / release` routes transparently over `ssh <endpoint> cursor-use pool serve`.
-- Sliding expiry auto-renews on 120s lease heartbeats and pool RPCs; tearing down or releasing the parent VM cascade-revokes the session and releases all child VMs back to the warm pool.
+- `--delegate-pool <K>` on `vm up` or `pool acquire` auto-pins the master (`--max-hours` default 48, `--no-auto-pin` to skip). Nested delegation and macOS/Windows masters are rejected.
+- `pool-delegation.env` is mode `0600`, starts with `unset CURSOR_API_KEY`, and is re-read on every `pool` command so a healed bridge port applies with no restart.
+- `cursor-use pool renew` extends a child lease at 0 LLM tokens and sets `rolloverRecommended` once run age reaches 22h.
+- `cursor-use pool heartbeat` / `pool complete --pid <n>` bind liveness to a workload PID. Completion cascade-reaps child leases and unpins the master.
+- `cursor-use vm reconcile` rolls the master near 23.5h, renews delegations, restarts a dead reverse bridge, and rotates caller keys with a 120s grace.
+- `cursor-use trace <selector>` prints the redacted `lifecycle_events` timeline (`--host ssh://...` forwards like other control-plane commands).
 
 ## Deep-Dive References
 
