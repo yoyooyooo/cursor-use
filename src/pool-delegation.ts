@@ -767,7 +767,7 @@ function buildSshArgsForEndpoint(endpoint: string): {
   if (parsed.port !== undefined) {
     args.push("-p", String(parsed.port));
   }
-  args.push(target, "cursor-use pool serve");
+  args.push(target, 'if [ -r "$HOME/.config/cursor-use/env.sh" ] && [ ! -L "$HOME/.config/cursor-use/env.sh" ]; then . "$HOME/.config/cursor-use/env.sh"; fi; cursor-use --local pool serve');
   return { args };
 }
 

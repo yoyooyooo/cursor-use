@@ -92,7 +92,7 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 - Add `cursor-use run` one-shot lifecycle: idempotent launch/resume, `runs wait`, automatic `--pull-artifacts` verification, `EMPTY_RESULT` gate, and `--archive-on-finish`.
 - Support `WAITING_FOR_BACKGROUND_WORK` as an active run status across `runs wait` and `agents follow-up`, and fix `--scratch` validation when `agent.repos` is omitted.
-- Add OMP-compatible `version: 2` `modelRoles` in `~/.cursor-use/config.json` with `@role` pointers, ordered fallback arrays, `defaultThinkingLevel`, and `:<level>[:fast|slow]` automatic variant matching.
+- Add role-based `version: 2` `modelRoles` in `~/.cursor-use/config.json` with `@role` pointers, ordered fallback arrays, `defaultThinkingLevel`, and `:<level>[:fast|slow]` automatic variant matching.
 - Add `--pr` pull-request targeting, mainline-guarded `--push-to-ref` (`workOnCurrentBranch`), `--skip-reviewer-request`, `agents steer`, and `agents archive` / `unarchive`.
 - Replace local-only environment guesses with authoritative `/v1/environments` (`envs list`, `envs show --name|--id` with `activeBuild`, and `envs rebuild --wait`).
 - Record run token and cost telemetry (`rawCostCents`, `chargedCents`) in SQLite receipts and add `cursor-use stats [--remote]`.

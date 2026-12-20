@@ -295,4 +295,68 @@ describe("skill slimming and section embedding", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test("sources remote ~/.config/cursor-use/env.sh over non-interactive /bin/sh SSH forwarding", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "cursor-use-rh-envsh-"));
+    try {
+      const cfgDir = join(tmp, ".config", "cursor-use");
+      mkdirSync(cfgDir, { recursive: true });
+      writeFileSync(join(cfgDir, "env.sh"), 'CURSOR_API_KEY="hydrated_from_xdg_env_sh"; export CURSOR_API_KEY\n', { mode: 0o600 });
+      const fakeSsh = join(tmp, "fake-ssh.sh");
+      writeFileSync(
+        fakeSsh,
+        '#!/usr/bin/env bash\nset -eu\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c "$1"\n',
+        { mode: 0o755 },
+      );
+      const fakeRemoteBin = join(tmp, "fake-cursor-use.sh");
+      writeFileSync(
+        fakeRemoteBin,
+        `#!/usr/bin/env bash
+if [ "\${CURSOR_API_KEY:-}" = "hydrated_from_xdg_env_sh" ]; then echo '{"ok":true,"keyPresent":true}'; else echo '{"ok":true,"keyPresent":false}'; fi
+`,
+        { mode: 0o755 },
+      );
+      const host = parseSshHostUrl("ssh://hub@remote.example", "--host");
+      const res = forwardToRemoteHost(host, ["whoami", "--json"], {
+        sshBin: fakeSsh,
+        remoteBin: fakeRemoteBin,
+        env: { ...process.env, HOME: tmp, CURSOR_API_KEY: "" },
+      });
+      expect(res.exitCode).toBe(0);
+      expect(JSON.parse(res.stdout)).toEqual({ ok: true, keyPresent: true });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("falls back to materialized-cache with complete referencesDir when package-tree lacks references/", () => {
+    const simRoot = mkdtempSync(join(tmpdir(), "cursor-use-npm-sim-"));
+    try {
+      const distDir = join(simRoot, "dist");
+      const skillDir = join(simRoot, "skills", "cursor-use");
+      const cacheDir = join(simRoot, "cache");
+      mkdirSync(distDir, { recursive: true });
+      mkdirSync(skillDir, { recursive: true });
+      writeFileSync(join(distDir, "main.js"), readFileSync(join(import.meta.dir, "../dist/main.js")));
+      writeFileSync(join(skillDir, "SKILL.md"), readFileSync(join(import.meta.dir, "../skills/cursor-use/SKILL.md")));
+      const proc = Bun.spawnSync([process.execPath, join(distDir, "main.js"), "skill", "--path", "--json"], {
+        env: { ...process.env, HOME: simRoot, XDG_CACHE_HOME: cacheDir },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode).toBe(0);
+      const payload = JSON.parse(new TextDecoder().decode(proc.stdout)) as {
+        ok: boolean;
+        data: { source: string; referencesDir: string };
+      };
+      expect(payload.ok).toBe(true);
+      expect(payload.data.source).toBe("materialized-cache");
+      expect(existsSync(join(payload.data.referencesDir, "vm-pool.md"))).toBe(true);
+      expect(existsSync(join(payload.data.referencesDir, "jobs-artifacts.md"))).toBe(true);
+      expect(existsSync(join(payload.data.referencesDir, "envs-models.md"))).toBe(true);
+      expect(existsSync(join(payload.data.referencesDir, "recovery.md"))).toBe(true);
+    } finally {
+      rmSync(simRoot, { recursive: true, force: true });
+    }
+  });
 });
