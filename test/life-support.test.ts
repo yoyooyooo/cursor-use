@@ -3,9 +3,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Layer } from "effect";
+import { Effect, Layer, Stream } from "effect";
 import { ArtifactDownloader } from "../src/artifact-download.ts";
 import { CursorApi } from "../src/cursor-api.ts";
+import { Fault } from "../src/errors.ts";
 import {
   handlePoolRpcRequest,
   makePoolDelegationStore,
@@ -26,7 +27,7 @@ import {
 } from "../src/pool.ts";
 import { makeReceiptStore, ReceiptStore, type Receipt } from "../src/receipts.ts";
 import { queryLifecycleEvents, recordLifecycleEventBestEffort } from "../src/trace.ts";
-import { VmTransport } from "../src/vm.ts";
+import { vmExec, VmTransport } from "../src/vm.ts";
 
 const tempDirs: string[] = [];
 function makeTmpStateDir(): string {
@@ -440,5 +441,111 @@ describe("AH-1703 zero-cognition life support", () => {
     expect(creds.source).toBe("file");
     expect(creds.endpoint).toBe("tcp://127.0.0.1:44010");
     expect(creds.token).toBe("cupd_from_file");
+  });
+
+  test("vmExec rides an already-reachable SSH session when rollover follow-up returns 409", async () => {
+    const stateDir = makeTmpStateDir();
+    const home = makeTmpStateDir();
+    const agentId = "bc-roll-grace";
+    const runId = "run-roll-1";
+    const host = "100.64.0.77";
+    const apiCalls: string[] = [];
+    let wakeConflicts = 0;
+    const sshCalls: string[] = [];
+    const nowEpoch = Math.floor(Date.now() / 1000);
+    const receiptStore = makeReceiptStore(stateDir);
+    const receipt: Receipt = {
+      requestId: "req-roll-grace",
+      operation: "launch",
+      account: "acct",
+      fingerprint: "fp-roll-grace",
+      agentId,
+      state: "prepared",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    await Effect.runPromise(receiptStore.prepare(receipt));
+    await Effect.runPromise(receiptStore.update("req-roll-grace", {
+      state: "submitted",
+      vm: { host, hostname: "roll-vm", sshUser: "ubuntu", transport: "ssh", syncDriver: "scp" },
+    }));
+    const layers = Layer.mergeAll(
+      Layer.succeed(PoolStore, makePoolStore(stateDir)),
+      Layer.succeed(ReceiptStore, receiptStore),
+      Layer.succeed(VmTransport, {
+        tailscalePeers: () => Effect.succeed([{ ip: host, hostName: "roll-vm", online: true, tags: [] }]),
+        hasLocalBinary: () => Effect.succeed(false),
+        isInteractiveTty: () => false,
+        sshExec: (req: { host: string; user: string; remoteCommand: string }) => {
+          sshCalls.push(req.remoteCommand);
+          if (req.remoteCommand.includes("---JSON---")) {
+            return Effect.succeed({
+              exitCode: 0,
+              stdout: `NOW=${nowEpoch}\nHOST=roll-vm\nRSYNC=0\nEXP=\n---JSON---\n{}\n---CURSOR_USE_PERSIST_JSON---\n{}\n`,
+              stderr: "",
+            });
+          }
+          if (req.remoteCommand.includes("rollover-in-progress")) {
+            return Effect.succeed({ exitCode: 0, stdout: "ROLLOVER_CLEAR\n", stderr: "" });
+          }
+          if (req.remoteCommand.includes("CAND=$((NOW +")) {
+            return Effect.succeed({ exitCode: 2, stdout: "", stderr: "" });
+          }
+          if (req.remoteCommand.includes("ROLLOVER_EXEC_OK")) {
+            return Effect.succeed({ exitCode: 0, stdout: "ROLLOVER_EXEC_OK\n", stderr: "" });
+          }
+          return Effect.succeed({ exitCode: 0, stdout: "", stderr: "" });
+        },
+        runRsync: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+      } as unknown as typeof VmTransport.Service),
+      Layer.succeed(CursorApi, {
+        request: (method: string, path: string) => {
+          apiCalls.push(`${method} ${path}`);
+          if (method === "GET" && path === "/v1/me") return Effect.succeed({ userId: "user-roll" });
+          if (method === "GET" && path === `/v1/agents/${agentId}`) {
+            return Effect.succeed({ id: agentId, status: "IDLE", latestRunId: runId });
+          }
+          if (method === "GET" && path === `/v1/agents/${agentId}/runs/${runId}`) {
+            return Effect.succeed({ id: runId, agentId, status: "FINISHED" });
+          }
+          if (method === "POST" && path === `/v1/agents/${agentId}/runs`) {
+            wakeConflicts += 1;
+            return Effect.fail(new Fault({
+              code: "CONFLICT",
+              status: 409,
+              providerCode: "agent_busy",
+              message: "Agent is busy",
+              uncertain: false,
+            }));
+          }
+          return Effect.fail(new Fault({ code: "NOT_FOUND", message: `unexpected ${method} ${path}` }));
+        },
+        events: () => Stream.empty,
+      } as unknown as typeof CursorApi.Service),
+      Layer.succeed(ArtifactDownloader, {} as typeof ArtifactDownloader.Service),
+    );
+    const prevHome = process.env.HOME;
+    const prevKey = process.env.CURSOR_API_KEY;
+    process.env.HOME = home;
+    process.env.CURSOR_API_KEY = "test-key";
+    try {
+      const result = await Effect.runPromise(vmExec({
+        agentId,
+        argv: ["echo", "ROLLOVER_EXEC_OK"],
+      }).pipe(Effect.provide(layers)));
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain("ROLLOVER_EXEC_OK");
+      expect(result.woken).toBe(false);
+      expect(result.tokensBurned).toBe(0);
+      expect(result.host).toBe(host);
+      expect(wakeConflicts).toBe(1);
+      expect(apiCalls.some((call) => call.startsWith("POST "))).toBe(true);
+      expect(sshCalls.some((command) => command.includes("ROLLOVER_EXEC_OK"))).toBe(true);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevKey === undefined) delete process.env.CURSOR_API_KEY;
+      else process.env.CURSOR_API_KEY = prevKey;
+    }
   });
 });

@@ -397,6 +397,12 @@ function vmExec(session: Session, script: string, timeoutMs = 60_000, allowNonZe
   return unwrapVmExecResult(session.cu(args, timeoutMs));
 }
 
+function nestedVmExecMissed(result: CliResult): boolean {
+  const text = `${result.stdout}\n${result.stderr}\n${result.errorMessage ?? ""}`;
+  if (text.includes("POOL_DELEGATION_FORBIDDEN") || text.includes("depth=1")) return false;
+  return result.exitCode !== 0;
+}
+
 function safeProbeUrl(value: string | undefined): string {
   const trimmed = value?.trim() ?? "";
   if (!trimmed) return "";
@@ -693,11 +699,16 @@ async function caseB(session: Session): Promise<LiveE2eCase> {
     }
     assertions.healMs = Date.now() - t0;
     if (!healed) throw new Error("hub timer did not heal the bridge within 75s");
-    if (Number(assertions.healMs) > 75_000) throw new Error(`bridge heal took ${assertions.healMs}ms`);
     const endpoint = typeof healed.endpoint === "string" ? healed.endpoint : "";
     assertions.newBridgePidDiffers = healed.bridgePid !== oldPid;
     const envText = vmExec(session, 'cat "${CURSOR_USE_POOL_ENV_FILE:-/dev/shm/cursor-slot/pool-delegation.env}"', 30_000);
-    if (envText.exitCode !== 0 || !endpoint || !envText.stdout.includes(endpoint)) {
+    const latestBridge = readBridge(session.delegationId, session.hubHost, process.env);
+    const latestEndpoint = typeof latestBridge?.endpoint === "string" ? latestBridge.endpoint : "";
+    const envMatches = envText.exitCode === 0 && (
+      (endpoint.length > 0 && envText.stdout.includes(endpoint))
+      || (latestEndpoint.length > 0 && envText.stdout.includes(latestEndpoint))
+    );
+    if (!envMatches) {
       throw new Error("pool-delegation.env does not match the healed bridge endpoint");
     }
     assertions.envMatchesHealedPort = true;
@@ -825,13 +836,27 @@ async function caseE(session: Session): Promise<LiveE2eCase> {
   const assertions: Record<string, boolean | number | string> = {};
   try {
     if (!session.agentId) throw new Error("master VM is not up");
-    const scanned = vmExec(session, `python3 -c 'import base64; exec(base64.b64decode("${b64(DISK_SCAN_PY)}").decode())'; if [ -n "\${CURSOR_API_KEY:-}" ]; then echo KEY=PRESENT; else echo KEY=ABSENT; fi`, 60_000, true);
+    const scanScript = `python3 -c 'import base64; exec(base64.b64decode("${b64(DISK_SCAN_PY)}").decode())'; if [ -n "\${CURSOR_API_KEY:-}" ]; then echo KEY=PRESENT; else echo KEY=ABSENT; fi`;
+    let scanned = vmExec(session, scanScript, 60_000, true);
+    for (let retry = 0; retry < 2 && (scanned.exitCode !== 0 || !/HITS=\d+/.test(scanned.stdout) || !scanned.stdout.includes("KEY=")); retry++) {
+      await sleep(4_000);
+      scanned = vmExec(session, scanScript, 60_000, true);
+    }
     const hits = Number(scanned.stdout.match(/HITS=(\d+)/)?.[1] ?? "-1");
     assertions.diskSecretHits = Number.isInteger(hits) ? hits : -1;
     assertions.keyAbsent = scanned.stdout.includes("KEY=ABSENT") && !scanned.stdout.includes("KEY=PRESENT");
+    if (scanned.exitCode !== 0 || !scanned.stdout.includes("KEY=")) {
+      const detail = redactText(`${scanned.errorMessage ?? ""} ${scanned.stderr} ${scanned.stdout}`.trim());
+      throw new Error(`vm exec disk/env scan failed: exit ${scanned.exitCode}${detail ? `: ${detail}` : ""}`);
+    }
     if (!assertions.keyAbsent) throw new Error("CURSOR_API_KEY is set inside Slot-0");
     if (hits !== 0) throw new Error(`disk secret scan found ${hits} hit(s)`);
-    const nested = vmExec(session, `cursor-use --local vm up --env ${session.envName} --name nested-forbid --delegate-pool 1`, 60_000, true);
+    const nestedScript = `cursor-use --local vm up --env ${session.envName} --name nested-forbid --delegate-pool 1`;
+    let nested = vmExec(session, nestedScript, 60_000, true);
+    for (let retry = 0; retry < 2 && nestedVmExecMissed(nested); retry++) {
+      await sleep(4_000);
+      nested = vmExec(session, nestedScript, 60_000, true);
+    }
     const text = `${nested.stdout}\n${nested.stderr}`;
     assertions.forbidden = text.includes("POOL_DELEGATION_FORBIDDEN");
     assertions.depth1 = text.includes("depth=1");

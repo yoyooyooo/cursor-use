@@ -2981,6 +2981,41 @@ export function vmUp(options: VmUpLaunchOptions) {
   );
 }
 
+const DEFAULT_ROLLOVER_EPHEMERAL_ROOT = "/dev/shm/cursor-slot";
+
+function isConcurrentRolloverBusyFault(error: unknown): boolean {
+  if (!(error instanceof Fault)) return false;
+  const provider = (error.providerCode ?? "").toLowerCase();
+  const code = error.code.toUpperCase();
+  if (error.status === 409 || provider === "agent_busy" || code === "CURSOR_API_ERROR") return true;
+  const text = `${provider} ${error.message}`.toLowerCase();
+  const mentionsBusy = text.includes("busy") || text.includes("agent_busy");
+  const mentionsConflict = code === "CONFLICT" || text.includes("conflict");
+  return mentionsBusy && mentionsConflict;
+}
+
+function rolloverMarkerPresent(
+  host: string,
+  sshUser: string,
+  connectTimeoutSeconds: number,
+  ephemeralRoot: string | undefined,
+) {
+  return Effect.gen(function* () {
+    const root = (ephemeralRoot?.trim() || DEFAULT_ROLLOVER_EPHEMERAL_ROOT).replace(/\/+$/, "");
+    if (!root.startsWith("/") || /[\0\r\n]/.test(root)) return false;
+    const transport = yield* VmTransport;
+    const probed = yield* Effect.result(transport.sshExec({
+      host,
+      user: sshUser,
+      remoteCommand: `if [ -f ${shellQuote(`${root}/rollover-in-progress`)} ]; then printf '%s\n' ROLLOVER_IN_PROGRESS; else printf '%s\n' ROLLOVER_CLEAR; fi`,
+      connectTimeoutSeconds,
+      timeoutSeconds: Math.max(connectTimeoutSeconds + 4, 8),
+    }));
+    if (probed._tag !== "Success" || probed.success.exitCode !== 0) return false;
+    return probed.success.stdout.split(/\r?\n/).some((line) => line.trim() === "ROLLOVER_IN_PROGRESS");
+  });
+}
+
 function ensureSshTargetReady(selector: {
   readonly name?: string | undefined;
   readonly offOk?: boolean | undefined;
@@ -2997,22 +3032,50 @@ function ensureSshTargetReady(selector: {
       ...selector,
       offOk: selector.offOk ?? Boolean(process.env.CURSOR_API_KEY),
     });
-    if (resolved.sshReachable && resolved.host && resolved.leased) {
-      return { target: resolved, woken: false };
+    const sshLive = Boolean(resolved.sshReachable && resolved.host);
+    if (sshLive && resolved.leased) {
+      return { target: resolved, woken: false, rolloverGrace: false };
+    }
+    // Reconcile deletes the lease file before followUp. The VM is still awake.
+    // A second vmUp follow-up collides with that rollover (409 agent_busy) or steals it.
+    if (resolved.sshReachable && resolved.host && !resolved.leased) {
+      const store = yield* ReceiptStore;
+      const pin = resolved.agentId
+        ? yield* Effect.orElseSucceed(store.getPin(resolved.agentId), () => undefined)
+        : undefined;
+      const pinned = pin?.status === "active";
+      const marker = pinned
+        ? false
+        : yield* rolloverMarkerPresent(
+          resolved.host,
+          resolved.sshUser ?? selector.sshUser,
+          selector.connectTimeoutSeconds,
+          pin?.delegationEphemeralRoot,
+        );
+      if (pinned || marker) {
+        return { target: resolved, woken: false, rolloverGrace: true };
+      }
     }
     if (resolved.agentId && process.env.CURSOR_API_KEY) {
       const agentRes = yield* Effect.result(operations.getAgent(resolved.agentId));
       if (agentRes._tag === "Success" && agentRes.success.latestRunId) {
         const runRes = yield* Effect.result(operations.getRun(resolved.agentId, agentRes.success.latestRunId));
         if (runRes._tag === "Success" && operations.activeRunStatuses.has(runRes.success.status)) {
-          return { target: resolved, woken: false };
+          return { target: resolved, woken: false, rolloverGrace: false };
         }
       }
-      const woken = yield* vmUp({
+      const wokenAttempt = yield* Effect.result(vmUp({
         agentId: resolved.agentId,
         ...(selector.explicitSshUser ? { sshUser: selector.sshUser } : {}),
         tailscaleTag: selector.tailscaleTag,
-      });
+      }));
+      if (wokenAttempt._tag === "Failure") {
+        if (sshLive && isConcurrentRolloverBusyFault(wokenAttempt.failure)) {
+          return { target: resolved, woken: false, rolloverGrace: true };
+        }
+        return yield* Effect.fail(wokenAttempt.failure);
+      }
+      const woken = wokenAttempt.success;
       if ("transport" in woken && woken.transport === "ssh" && "host" in woken && typeof woken.host === "string") {
         return {
           target: {
@@ -3028,10 +3091,11 @@ function ensureSshTargetReady(selector: {
             remoteHostname: "hostname" in woken && typeof woken.hostname === "string" ? woken.hostname : undefined,
           } satisfies ResolvedVmTarget,
           woken: woken.mode === "woken",
+          rolloverGrace: false,
         };
       }
     }
-    return { target: resolved, woken: false };
+    return { target: resolved, woken: false, rolloverGrace: false };
   });
 }
 
@@ -3394,7 +3458,7 @@ export function vmExec(options: VmExecOptions) {
       if (match) yield* assertSshSupportedForTarget(match, "exec");
     }
 
-    const { target, woken } = yield* ensureSshTargetReady({
+    const ready = yield* ensureSshTargetReady({
       name: options.name,
       agentId: options.agentId,
       requestId: options.requestId,
@@ -3404,6 +3468,7 @@ export function vmExec(options: VmExecOptions) {
       tailscaleTag,
       connectTimeoutSeconds,
     });
+    const { target, woken } = ready;
     yield* assertSshSupportedForTarget(target, "exec");
     if (!target.sshReachable || !target.host) {
       return yield* Effect.fail(new Fault({
@@ -3420,20 +3485,27 @@ export function vmExec(options: VmExecOptions) {
     const remoteCommand = detach
       ? buildDetachedLaunchCommand(`${REMOTE_PATH_SH}; ${shellExpr}`, logTarget!)
       : `bash -lc ${shellQuote(`${REMOTE_PATH_SH}; ${shellExpr}`)}`;
-    const execResult = yield* withSlidingLeaseRenewal(
+    const remoteExec = transport.sshExec({
       host,
-      targetSshUser,
+      user: targetSshUser,
+      remoteCommand,
       connectTimeoutSeconds,
-      transport.sshExec({
-        host,
-        user: targetSshUser,
-        remoteCommand,
-        connectTimeoutSeconds,
-        timeoutSeconds: detach ? Math.min(timeoutSeconds, 30) : timeoutSeconds,
-        streamRaw: detach ? false : options.raw,
-        stdin: stdinBytes,
-      }),
-    );
+      timeoutSeconds: detach ? Math.min(timeoutSeconds, 30) : timeoutSeconds,
+      streamRaw: detach ? false : options.raw,
+      stdin: stdinBytes,
+    });
+    const guardedExec = withSlidingLeaseRenewal(host, targetSshUser, connectTimeoutSeconds, remoteExec);
+    const execResult = yield* ready.rolloverGrace
+      ? Effect.gen(function* () {
+          const attempt = yield* Effect.result(guardedExec);
+          if (attempt._tag === "Success") return attempt.success;
+          // Rollover removes /tmp/cursor-use-lease.expires before the new run is stamped.
+          if (attempt.failure instanceof Fault && attempt.failure.code === "VM_LEASE_INACTIVE") {
+            return yield* remoteExec;
+          }
+          return yield* Effect.fail(attempt.failure);
+        })
+      : guardedExec;
     const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
 
     let released = false;
