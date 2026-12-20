@@ -274,4 +274,25 @@ describe("skill slimming and section embedding", () => {
       rmSync(sandbox, { recursive: true, force: true });
     }
   });
+
+  test("rejects symlinked --push directory in remote host forwarding", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "cursor-use-rh-sym-"));
+    try {
+      const realDir = join(tmp, "real-dir");
+      const symDir = join(tmp, "sym-dir");
+      mkdirSync(realDir, { recursive: true });
+      const { symlinkSync } = require("node:fs") as typeof import("node:fs");
+      symlinkSync(realDir, symDir);
+      const fakeSsh = join(tmp, "fake-ssh.sh");
+      writeFileSync(fakeSsh, '#!/usr/bin/env bash\nprintf "/tmp/cursor-use-relay/mock-id\\n"\n', { mode: 0o755 });
+      const host = parseSshHostUrl("ssh://hub@remote.example", "--host");
+      expect(() =>
+        forwardToRemoteHost(host, ["job", "submit", "--env", "my-linux-env", `--push=${symDir}`, "--cmd", "echo hi"], {
+          sshBin: fakeSsh,
+        }),
+      ).toThrow(/non-symlinked directory/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
