@@ -9,6 +9,10 @@ test("public package metadata has an explicit license and bounded contents", () 
   expect(manifest.files).toEqual([
     "dist/main.js",
     "skills/cursor-use/SKILL.md",
+    "skills/cursor-use/references/vm-pool.md",
+    "skills/cursor-use/references/jobs-artifacts.md",
+    "skills/cursor-use/references/envs-models.md",
+    "skills/cursor-use/references/recovery.md",
     "README.md",
     "README.zh-CN.md",
     "LICENSE",

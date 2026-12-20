@@ -622,9 +622,10 @@ export function forwardToRemoteHost(
       registerOutputFlag(["--save-patch"], "save-patch");
     }
 
-    // Always inject --local on remote invocation to prevent forwarding recursion.
+    // Always source XDG env.sh if present (e.g. RAM-backed API key) and inject --local to prevent forwarding recursion.
     const remoteCmdParts = [remoteBin, "--local", ...forwardedArgs];
-    const remoteShellCmd = remoteCmdParts.map(shellQuote).join(" ");
+    const envHook = 'if [ -r "$HOME/.config/cursor-use/env.sh" ] && [ ! -L "$HOME/.config/cursor-use/env.sh" ]; then . "$HOME/.config/cursor-use/env.sh"; fi';
+    const remoteShellCmd = `${envHook}; ${remoteCmdParts.map(shellQuote).join(" ")}`;
     const res = runSshCommand(sshBin, host, remoteShellCmd, {
       input: stdinBytes,
       env,

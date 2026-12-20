@@ -1094,7 +1094,11 @@ async function runTwin07DelegatedPoolLifecycle(): Promise<Record<string, boolean
       childVmsReturnedWarm: childReturned,
     };
   } finally {
-    rmSync(stateDir, { recursive: true, force: true });
+    try {
+      rmSync(stateDir, { recursive: true, force: true });
+    } catch {
+      // Ignore transient SQLite handle lock (e.g. EBUSY on Windows) during temp dir cleanup.
+    }
   }
 }
 
@@ -1220,7 +1224,11 @@ async function runTwin08QuotaCircuitBreaker(
       jobResumeBlocked: true,
     };
   } finally {
-    rmSync(stateDir, { recursive: true, force: true });
+    try {
+      rmSync(stateDir, { recursive: true, force: true });
+    } catch {
+      // Ignore transient SQLite handle lock (e.g. EBUSY on Windows) during temp dir cleanup.
+    }
   }
 }
 

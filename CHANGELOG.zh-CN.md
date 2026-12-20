@@ -92,7 +92,7 @@
 
 - 新增 `cursor-use run` 一体式批处理原语：幂等发车/续接、`runs wait`、`--pull-artifacts` 自动拉取校验、`EMPTY_RESULT` 空结果拦截与 `--archive-on-finish` 自动软归档。
 - 支持 `WAITING_FOR_BACKGROUND_WORK` 活跃运行态，修复 `--scratch` 在服务端省略 `agent.repos` 时的校验误报。
-- `~/.cursor-use/config.json` 支持 `version: 2` OMP 同构 `modelRoles`（`@role` 指针、有序回退数组、`defaultThinkingLevel` 与 `:<level>[:fast|slow]` 自动变体匹配）。
+- `~/.cursor-use/config.json` 支持 `version: 2` 角色化 `modelRoles`（`@role` 指针、有序回退数组、`defaultThinkingLevel` 与 `:<level>[:fast|slow]` 自动变体匹配）。
 - 新增 `--pr` PR 靶向、带主干保护（拒绝 `main`/`master`）的 `--push-to-ref`、`--skip-reviewer-request`、`agents steer` 运行中纠偏与 `agents archive` / `unarchive`。
 - `envs list` / `envs show` / `envs rebuild` 全面切换至官方权威 `/v1/environments` 与 `/builds` 接口。
 - 本地回执自动记录 Token 与费用遥测（`rawCostCents`、`chargedCents`），新增 `cursor-use stats [--remote]` 算力统计。

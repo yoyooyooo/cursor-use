@@ -97,7 +97,18 @@ function tryPackageTreeSkillPath(): { readonly path: string; readonly references
     const diskContent = readFileSync(candidate, "utf8");
     const diskSha = createHash("sha256").update(diskContent, "utf8").digest("hex");
     if (diskSha !== SKILL_SHA256) return undefined;
-    return { path: candidate, referencesDir: join(dirname(candidate), "references") };
+    const referencesDir = join(dirname(candidate), "references");
+    const refsDirStat = lstatSync(referencesDir, { throwIfNoEntry: false });
+    if (!refsDirStat || refsDirStat.isSymbolicLink() || !refsDirStat.isDirectory()) return undefined;
+    for (const ref of Object.values(EMBEDDED_REFERENCES)) {
+      const refPath = join(referencesDir, ref.filename);
+      const refStat = lstatSync(refPath, { throwIfNoEntry: false });
+      if (!refStat || refStat.isSymbolicLink() || !refStat.isFile()) return undefined;
+      const expectedSha = createHash("sha256").update(ref.content, "utf8").digest("hex");
+      const actualSha = createHash("sha256").update(readFileSync(refPath, "utf8"), "utf8").digest("hex");
+      if (actualSha !== expectedSha) return undefined;
+    }
+    return { path: candidate, referencesDir };
   } catch {
     return undefined;
   }
