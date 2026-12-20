@@ -734,15 +734,18 @@ async function caseC(session: Session): Promise<LiveE2eCase> {
     const leases = recordsOf(global.data, "activeLeases");
     const stillForeign = leases.filter((lease) => leaseTier(lease) === "eco" && !ownedByThisRun(lease, session));
     if (stillForeign.length > 0) throw new Error(`refusing to preempt ${stillForeign.length} foreign eco lease(s)`);
-    const ownedEco = leases.filter((lease) => leaseTier(lease) === "eco" && ownedByThisRun(lease, session)).length;
+    const ownedEco = Math.max(1, leases.filter((lease) => leaseTier(lease) === "eco" && ownedByThisRun(lease, session)).length);
     const active = findNumber(global.data, "activeLeaseCount") ?? leases.length;
-    const cap = Math.max(1, active - ownedEco + 1);
+    const cap = active + 1;
+    const highMax = ownedEco + 1;
     assertions.preemptCap = cap;
+    assertions.highMaxRequested = highMax;
     const highOwner = `e2e-c-high-${session.vmName}`;
     const high = session.cu([
       "pool", "acquire",
       "--env", session.envName,
       "--min", "1",
+      "--max", String(highMax),
       "--priority", "high",
       "--max-active-vms", String(cap),
       "--ttl", "120s",
@@ -750,8 +753,17 @@ async function caseC(session: Session): Promise<LiveE2eCase> {
       "--request-id", `req-high-${session.vmName}`,
     ], 300_000);
     if (high.exitCode !== 0) throw new Error(high.errorMessage ?? "high acquire failed");
-    const highSlot = findString(high.data, "slotId");
-    if (highSlot) leased.push({ slotId: highSlot, ownerId: highOwner });
+    const highLeases = recordsOf(high.data, "leases");
+    const highSlotIds = new Set<string>();
+    for (const item of highLeases) {
+      const sid = findString(item, "slotId");
+      if (sid) highSlotIds.add(sid);
+    }
+    const fallbackHighSlot = findString(high.data, "slotId");
+    if (fallbackHighSlot) highSlotIds.add(fallbackHighSlot);
+    for (const sid of highSlotIds) {
+      leased.push({ slotId: sid, ownerId: highOwner });
+    }
     const marked = session.cu(["pool", "renew", "--slot-id", ecoSlot, "--owner-id", ecoOwner], 60_000);
     const markedBody = marked.data ?? parseJsonLines(marked.stdout);
     assertions.preempted = markedBody?.preempted === true || findBoolean(markedBody, "preempted") === true;
@@ -926,10 +938,11 @@ export async function runLiveE2e(input: {
     const a = await caseA(session);
     produced.push(a);
     produced.push(a.ok ? await caseB(session) : failCase("E2E-B", Date.now(), "skipped: E2E-A did not leave a live master"));
-    produced.push(a.ok ? await caseC(session) : failCase("E2E-C", Date.now(), "skipped: E2E-A did not leave a live master"));
     const e = a.ok ? await caseE(session) : failCase("E2E-E", Date.now(), "skipped: E2E-A did not leave a live master");
     const d = a.ok ? await caseD(session) : failCase("E2E-D", Date.now(), "skipped: E2E-A did not leave a live master");
-    produced.push(d, applyUsageDelta(e, session));
+    produced.push(d);
+    produced.push(await caseC(session));
+    produced.push(applyUsageDelta(e, session));
   } finally {
     const ordered = (["E2E-A", "E2E-B", "E2E-C", "E2E-D", "E2E-E"] as const).map((id) =>
       produced.find((item) => item.id === id) ?? failCase(id, started, "case did not run"),
