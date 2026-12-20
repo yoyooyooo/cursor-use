@@ -31,6 +31,7 @@ Use this reference for lease-locked warm Cloud VMs, multi-platform warm pools, T
 - `cursor-use pool acquire --env <env> --min 1 --max 4 --keep-warm 15m --ttl 30m` acquires warm or elastic slots and emits zero-key descriptors.
 - Pass `--verbose` on `pool acquire` to include full lifecycle `events[]` in JSON output; by default only `eventCount` is returned.
 - Pass `--include-self` inside a Cloud VM to register the current sandbox as Slot 0 (protected from self-lock and `--archive`).
+- Pass `--delegate-pool <N> [--delegate-envs a,b]` on `vm up` or `pool acquire` to inject a parent-bound zero-key pool capability into the parent VM over an automatic loopback reverse bridge (`tcp://127.0.0.1:<port>`), or pass `--delegate-endpoint ssh://[user@]host[:port]` when direct inbound SSH to the hub is enabled.
 - `cursor-use pool release --slot-id <id> --keep-warm 15m` returns slots to `HOT_IDLE` / `IDLE_WARM`, or add `--archive` to tear down non-Slot-0 VMs.
 - `cursor-use pool status --no-sync` inspects local SQLite pool state without probing live Tailscale peers.
 

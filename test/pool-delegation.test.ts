@@ -549,4 +549,84 @@ describe("pool-delegation (AH-1693 Slice B)", () => {
       expect(floatResp.error.code).toBe("INVALID_INPUT");
     }
   });
+
+  test("loopback TCP endpoint validation, reverse bridge daemon lifecycle, and revokeForParent bridge teardown", async () => {
+    const { callDelegatedPoolRpc, servePoolReverseBridge, validatePoolDelegationEndpoint } = await import("../src/pool-delegation.ts");
+    const { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+
+    expect(validatePoolDelegationEndpoint("reverse")).toBe("reverse");
+    expect(validatePoolDelegationEndpoint("tcp://127.0.0.1:24567")).toBe("tcp://127.0.0.1:24567");
+    expect(validatePoolDelegationEndpoint("tcp://localhost:31234")).toBe("tcp://localhost:31234");
+    expect(() => validatePoolDelegationEndpoint("tcp://100.111.202.38:24567")).toThrow(/non-loopback/);
+    expect(() => validatePoolDelegationEndpoint("tcp://0.0.0.0:24567")).toThrow(/non-loopback/);
+    expect(validateDelegatePoolOptions({
+      delegatePool: 2,
+      defaultEnv: "my-linux-env",
+      env: {},
+      defaultToReverseBridge: true,
+    }).endpoint).toBe("reverse");
+
+    const stateDir = makeTmpStateDir();
+    const { layers } = makeTestLayers(stateDir);
+    const dlgStore = makePoolDelegationStore(stateDir);
+    const minted = await Effect.runPromise(
+      dlgStore.mint({
+        endpoint: "reverse",
+        maxVms: 2,
+        allowedEnvs: ["my-linux-env"],
+        parentAgentId: "bc-rev-bridge-parent",
+      }),
+    );
+
+    const binDir = join(stateDir, "fake-bin");
+    mkdirSync(binDir, { recursive: true });
+    const fakeSsh = join(binDir, "fake-ssh");
+    writeFileSync(
+      fakeSsh,
+      `#!/usr/bin/env bash
+set -eu
+printf 'CU_BRIDGE_READY\\n'
+sleep 30
+`,
+    );
+    chmodSync(fakeSsh, 0o755);
+
+    const readyFile = join(stateDir, "bridge-ready.json");
+    const deps = buildPoolServeDeps(stateDir);
+    const bridgePromise = Effect.runPromise(
+      servePoolReverseBridge(deps, {
+        stateDir,
+        delegationId: minted.info.delegationId,
+        vmHost: "100.111.28.38",
+        sshUser: "ubuntu",
+        readyFile,
+        sshBin: fakeSsh,
+      }).pipe(Effect.provide(layers)),
+    );
+
+    const deadline = Date.now() + 8_000;
+    while (!existsSync(readyFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    expect(existsSync(readyFile)).toBe(true);
+    const readyMeta = JSON.parse(readFileSync(readyFile, "utf8")) as { ok: boolean; localPort: number; endpoint: string };
+    expect(readyMeta.ok).toBe(true);
+    expect(readyMeta.localPort).toBeGreaterThan(0);
+    expect(readyMeta.endpoint).toMatch(/^tcp:\/\/127\.0\.0\.1:\d+$/);
+
+    const statusResp = await Effect.runPromise(
+      callDelegatedPoolRpc({
+        endpoint: `tcp://127.0.0.1:${readyMeta.localPort}`,
+        token: minted.rawToken,
+        method: "status",
+      }),
+    ) as { delegationId?: string; maxVms?: number };
+    expect(statusResp.delegationId).toBe(minted.info.delegationId);
+    expect(statusResp.maxVms).toBe(2);
+
+    await Effect.runPromise(dlgStore.revokeForParent({ parentAgentId: "bc-rev-bridge-parent" }));
+    await bridgePromise;
+    expect(existsSync(join(stateDir, "bridges", `${minted.info.delegationId}.json`))).toBe(false);
+  });
 });

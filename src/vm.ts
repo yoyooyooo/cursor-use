@@ -15,6 +15,7 @@ import { defaultStateDir } from "./quota.ts";
 import {
   buildPoolDelegationInjectScript,
   makePoolDelegationStore,
+  startReversePoolBridge,
   validateDelegatePoolOptions,
   type DelegationPublicInfo,
   type ValidatedDelegationSpec,
@@ -2768,6 +2769,7 @@ export function vmUp(options: VmUpLaunchOptions) {
           delegateEnvs: options.delegateEnvs,
           delegateEndpoint: options.delegateEndpoint,
           defaultEnv: options.env,
+          defaultToReverseBridge: options.__detectEndpoint === undefined,
           ...(options.__detectEndpoint ? { detectEndpoint: options.__detectEndpoint } : {}),
         }));
         const minted = yield* dlgStore.mint({
@@ -2780,14 +2782,28 @@ export function vmUp(options: VmUpLaunchOptions) {
         });
         const host = "host" in res && typeof res.host === "string" ? res.host : undefined;
         const sshUser = "sshUser" in res && typeof res.sshUser === "string" ? res.sshUser : "ubuntu";
+        let effectiveEndpoint = spec.endpoint;
         if (host && res.transport === "ssh") {
+          if (effectiveEndpoint === "reverse") {
+            const bridgeRes = yield* Effect.result(startReversePoolBridge({
+              stateDir: dlgStateDir,
+              delegationId: minted.info.delegationId,
+              vmHost: host,
+              sshUser,
+            }));
+            if (bridgeRes._tag === "Failure") {
+              yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
+              return yield* Effect.fail(bridgeRes.failure);
+            }
+            effectiveEndpoint = bridgeRes.success.endpoint;
+          }
           const transport = yield* VmTransport;
           const injectRes = yield* Effect.result(transport.sshExec({
             host,
             user: sshUser,
             remoteCommand: buildPoolDelegationInjectScript({
               rawToken: minted.rawToken,
-              endpoint: spec.endpoint,
+              endpoint: effectiveEndpoint,
             }),
             connectTimeoutSeconds: 5,
             timeoutSeconds: 20,
@@ -2800,7 +2816,7 @@ export function vmUp(options: VmUpLaunchOptions) {
             }));
           }
         }
-        delegationInfo = minted.info;
+        delegationInfo = { ...minted.info, endpoint: effectiveEndpoint };
       } else if (aid && res.mode === "extended") {
         // Automatic sliding auto-renewal for active parent delegations on hot-extend
         yield* Effect.ignore(dlgStore.renewForParent({

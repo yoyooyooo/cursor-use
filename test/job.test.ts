@@ -393,4 +393,32 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
     const syntax = Bun.spawnSync(["/bin/bash", "-n"], { stdin: Buffer.from(bashBlock!, "utf8") });
     expect(syntax.exitCode).toBe(0);
   });
+
+  test("Windows jobSubmit defaults to C:/opt/cursor/artifacts and emits plain PowerShell 5.1 without bash.exe or Base64", async () => {
+    const { buildWindowsSingleTurnEntrypointScript, buildWindowsSingleTurnJobPrompt, DEFAULT_WINDOWS_ARTIFACTS_DIR } = await import("../src/job.ts");
+    expect(DEFAULT_WINDOWS_ARTIFACTS_DIR).toBe("C:/opt/cursor/artifacts");
+    const ps1 = buildWindowsSingleTurnEntrypointScript({
+      jobId: "job_winplain001",
+      command: '$out = Join-Path $CURSOR_JOB_ARTIFACTS_DIR "win_probe.json"; [IO.File]::WriteAllText($out, "{\\"ok\\":true}"); exit 42',
+      artifactsDir: DEFAULT_WINDOWS_ARTIFACTS_DIR,
+      bundleName: "win-bundle",
+      chunkMb: 90,
+      drainAfterSeconds: 120,
+      epochCurrent: 1,
+      epochMax: 2,
+      epochFence: "ep_0001_11223344",
+      remoteWorkdir: ".cursor-use-jobs/job_winplain001/workspace",
+    });
+    expect(ps1).not.toContain("??");
+    expect(ps1).not.toContain("FromBase64String");
+    expect(ps1).toContain("C:\\opt\\cursor\\artifacts");
+    expect(ps1).toContain("on-wake.ps1");
+    expect(ps1).toContain("Remove-Item Env:\\CURSOR_API_KEY");
+
+    const prompt = buildWindowsSingleTurnJobPrompt(ps1);
+    expect(prompt).toContain("```powershell");
+    expect(prompt).toContain("NEVER invoke `bash.exe`");
+    expect(prompt).not.toContain("FromBase64String");
+    expect(prompt).not.toContain("/bin/bash");
+  });
 });

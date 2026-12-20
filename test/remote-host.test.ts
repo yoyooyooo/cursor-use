@@ -134,7 +134,7 @@ exec /bin/sh -c "$1"
       const remoteCmd = `${process.execPath} run ${JSON.stringify(join(import.meta.dir, "../src/main.ts"))}`;
       const res = forwardToRemoteHost(host, ["run", "--env", "sandbox-env", "--prompt-file", promptPath, "--dry-run"], {
         sshBin: fakeSsh,
-        remoteBin: "cursor-use",
+        remoteBin: "nonexistent-cursor-use-bin",
       });
       // Because remoteBin "cursor-use" may not be on PATH, use a wrapper script for real src/main.ts:
       const fakeRemoteBin = join(sandbox, "cursor-use");

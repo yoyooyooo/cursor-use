@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+## 0.9.1 - 2026-12-20
+
+- 为 `vm up --delegate-pool` 与 `pool acquire --delegate-pool` 默认启用零密钥 SSH `-R` 回环反向 RPC 桥接（`--delegate-endpoint reverse`，通过 `tcp://127.0.0.1:<port>` 承载 `cursor-use.pool.rpc.v1` 并在 `revokeForParent` 时自动回收桥接守护进程），无需向云端 VM 开放指向控制面主机的入站 SSH 权限。
+- 为 Windows 云端环境（`platform: "windows"`）的 `job submit` 与 `job resume` 提供原生 PowerShell 5.1 单回合入口脚本并默认将产物写往 `C:/opt/cursor/artifacts`，规避 Windows 容器内 MSYS2 `bash.exe` 崩溃并保持纯明文可读脚本以防低成本模型转写损坏。
+
 ## 0.9.0 - 2026-12-19
 
 - 新增远端控制面转发（`--host ssh://[user@]host[:port]`、`--local`、`CURSOR_USE_HOST`、`config.host`），支持 `--prompt-file` 标准输入流式传输、`job submit --push` 与 `job pull --out` 中转暂存与强清理。

@@ -6,6 +6,11 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.9.1 - 2026-12-20
+
+- Add zero-key SSH `-R` reverse loopback RPC bridging (`--delegate-endpoint reverse`, automatic default for `vm up --delegate-pool` and `pool acquire --delegate-pool`, speaking `cursor-use.pool.rpc.v1` over `tcp://127.0.0.1:<port>`) with automatic daemon teardown on `revokeForParent` so delegated parent VMs operate without inbound SSH access to the control-plane hub.
+- Add native Windows PowerShell 5.1 single-turn entrypoint generation and `C:/opt/cursor/artifacts` default artifact path on `job submit` and `job resume` for Windows Cloud Agent environments (`platform: "windows"`), avoiding MSYS2 `bash.exe` container faults and opaque Base64 wrappers.
+
 ## 0.9.0 - 2026-12-19
 
 - Add remote control-plane forwarding (`--host ssh://[user@]host[:port]`, `--local`, `CURSOR_USE_HOST`, `config.host`) with `--prompt-file` stdin streaming, automatic relay staging for `job submit --push` and `job pull --out`, and guaranteed relay cleanup.

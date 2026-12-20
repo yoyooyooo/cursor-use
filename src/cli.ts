@@ -901,7 +901,19 @@ const poolCommand = Command.make("pool").pipe(
     }))).pipe(Command.withDescription("Release pool lease(s) back to HOT_IDLE/IDLE_WARM or optionally archive.")),
     poolStatusSubcommand("status"),
     poolStatusSubcommand("ls"),
-    Command.make("serve", {}, () => poolOps.poolServe()).pipe(
+    Command.make("serve", {
+      bridgeHost: optionalString("bridge-host").pipe(Flag.withDescription("Internal: target parent VM host for reverse loopback RPC bridge.")),
+      bridgeUser: optionalString("bridge-user").pipe(Flag.withDescription("Internal: SSH user on parent VM for reverse loopback RPC bridge.")),
+      delegationId: optionalString("delegation-id").pipe(Flag.withDescription("Internal: delegation ID monitored by reverse loopback RPC bridge.")),
+      stateDir: optionalString("state-dir").pipe(Flag.withDescription("Internal: state directory override for pool serve.")),
+      readyFile: optionalString("ready-file").pipe(Flag.withDescription("Internal: atomic readiness metadata file path.")),
+    }, (args) => poolOps.poolServe({
+      stateDir: optional(args.stateDir),
+      bridgeHost: optional(args.bridgeHost),
+      bridgeUser: optional(args.bridgeUser),
+      delegationId: optional(args.delegationId),
+      readyFile: optional(args.readyFile),
+    })).pipe(
       Command.withDescription("Run the bounded stdio JSON-RPC server (cursor-use.pool.rpc.v1) for delegated zero-key pool clients."),
     ),
   ]),
