@@ -19,7 +19,7 @@
 | doctor | 无 | 只读核验 API Key 身份、运行时与能力 |
 | models / repos | 无 | 读取账号模型或可访问 GitHub 仓库 |
 | run | 目标、prompt、--request-id，可选 --pull-artifacts、--archive-on-finish | 一体式幂等发车/续等、非空结果门禁、拉取全部产物并可选完活软归档 |
-| vm up | 目标或 --name/--agent-id/--request-id，可选 --label、--ttl、--timeout（默认 360s，最高 900s）、--verify-agent、--ssh-user、--tailscale-tag、--delegate-pool、--max-hours、--no-auto-pin、--rollover-after、--caller-key-label | 创建、唤醒或零 Token 热顺延租约锁定的 Linux/macOS 云端 VM；`--delegate-pool` 仅 Linux 主机且默认自动 pin |
+| vm up | 目标或 --name/--agent-id/--request-id，可选 --label、--ttl、--timeout（默认 360s，最高 900s）、--verify-agent、--ssh-user、--tailscale-tag、--delegate-pool、--delegate-hard-ttl（最短 60s，默认 24h）、--max-hours、--no-auto-pin、--rollover-after、--caller-key-label、--caller-key-ttl、--caller-key-helper | 创建、唤醒或零 Token 热顺延租约锁定的 Linux/macOS 云端 VM；`--delegate-pool` 仅 Linux 主机且默认自动 pin；传入 `--caller-key-label` 时在 `vm up` 返回前铸造并安装调用方密钥 |
 | vm list | 可选 --name、--label、--concurrency、--tailscale-tag、--ssh-user、--all | 基于 Tailscale Tag 与有界并发多候选用户 SSH 探测零密钥跨机器发现在线云端 VM、逻辑名、标签与四档冻结置信度 |
 | vm exec | 可选 --name/--agent-id/--request-id、--cwd、--detach、--stdin/--stdin-file、--release，`-- <cmd...>` 或 `--command` | 走 Tailscale SSH 零 Token 远程执行命令（支持 `--detach` 后台守护脱钩返回 `remotePid` 及最大 16 MiB 标准输入流透传免落盘），附带 120s 滑动租约续期协程 |
 | vm push / vm pull | `<src> <dst>`，可选 --name/--agent-id/--request-id、--delete | `vm push` 走 `rsync --partial`（瞬态错误最多 3 次自动重试）/scp（需 SSH）；`vm pull` 走 rsync/scp，无 SSH 时支持拉取 `/opt/cursor/artifacts/*` S3 产物 |

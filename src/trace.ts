@@ -21,6 +21,7 @@ export const LIFECYCLE_EVENT_TYPES = [
   "preempt_marked",
   "dirty_blocked",
   "cascade_reap",
+  "caller_key_rotate",
 ] as const;
 export type LifecycleEventType = (typeof LIFECYCLE_EVENT_TYPES)[number];
 

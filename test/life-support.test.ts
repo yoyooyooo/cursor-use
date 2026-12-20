@@ -335,6 +335,7 @@ describe("AH-1703 zero-cognition life support", () => {
       CURSOR_USE_POOL_ENV_FILE: envFile,
       CURSOR_USE_POOL_TOKEN: "cupd_from_env",
       CURSOR_USE_POOL_ENDPOINT: "tcp://127.0.0.1:1",
+      CURSOR_USE_POOL_RPC_PORT: "59999",
     });
     expect(creds.source).toBe("file");
     expect(creds.endpoint).toBe("tcp://127.0.0.1:44010");

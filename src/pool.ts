@@ -45,6 +45,7 @@ import {
   servePoolReverseBridge,
   servePoolStdio,
   startReversePoolBridge,
+  stopReversePoolBridge,
   validateDelegatePoolOptions,
   type DelegationPublicInfo,
   type PoolDelegationRpcTransport,
@@ -1989,6 +1990,7 @@ export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcqu
             delegationId: minted.info.delegationId,
             vmHost: parentDesc.host,
             sshUser: parentDesc.sshUser,
+            agentId: parentDesc.agentId,
           }));
           if (bridgeRes._tag === "Failure") {
             yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
@@ -2461,6 +2463,7 @@ export type PoolRenewResult = {
   readonly preempted: boolean;
   readonly runAgeSeconds: number;
   readonly rolloverRecommended: boolean;
+  readonly reason?: "tier_preempted_by_high" | undefined;
 };
 
 export function poolRenew(options: {
@@ -2587,6 +2590,7 @@ export function poolRenew(options: {
       preempted: renewed.lease.preempted,
       runAgeSeconds,
       rolloverRecommended: runAgeSeconds >= threshold,
+      ...(renewed.lease.preempted ? { reason: "tier_preempted_by_high" as const } : {}),
     };
     recordLifecycleEventBestEffort(poolStore.stateDir, {
       eventType: "lease_renew",
@@ -2718,6 +2722,16 @@ export function poolComplete(options: {
     }
 
     const dlgStore = makePoolDelegationStore(effectiveStateDir);
+    const bridgeIds = new Set<string>();
+    if (options.delegationId) bridgeIds.add(options.delegationId);
+    if (options.parentAgentId) {
+      const parentRows = yield* Effect.orElseSucceed(
+        dlgStore.listActiveForParent({ parentAgentId: options.parentAgentId, includeExpired: true }),
+        () => [],
+      );
+      for (const row of parentRows) bridgeIds.add(row.delegationId);
+    }
+    for (const bridgeId of bridgeIds) stopReversePoolBridge(effectiveStateDir, bridgeId);
     const revoked = options.delegationId || options.parentAgentId
       ? yield* dlgStore.revokeForParent({
         delegationId: options.delegationId,
@@ -2750,6 +2764,20 @@ export function poolComplete(options: {
         });
         unpinned = unpinnedRows.length > 0;
       }
+    }
+
+    if (releasedChildCount === 0 && (revoked.length > 0 || unpinned)) {
+      recordLifecycleEventBestEffort(effectiveStateDir, {
+        eventType: "cascade_reap",
+        createdAtMs: nowMs,
+        delegationId: options.delegationId ?? revoked[0]?.delegationId,
+        agentId: options.parentAgentId,
+        details: {
+          releasedChildCount: 0,
+          reason: "workload-complete",
+          ...(options.pid !== undefined ? { pid: options.pid } : {}),
+        },
+      });
     }
 
     return {

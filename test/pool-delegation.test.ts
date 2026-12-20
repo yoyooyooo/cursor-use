@@ -9,6 +9,7 @@ import { ArtifactDownloader } from "../src/artifact-download.ts";
 import { CursorApi } from "../src/cursor-api.ts";
 import {
   buildPoolDelegationInjectScript,
+  createPoolDelegation,
   detectTailscaleSshEndpoint,
   handlePoolRpcRequest,
   makePoolDelegationStore,
@@ -683,5 +684,90 @@ sleep 30
     try { process.kill(hbPid, "SIGTERM"); } catch { /* ignore */ }
     rmSync(ephemDir, { recursive: true, force: true });
     rmSync(fakeHome, { recursive: true, force: true });
+  });
+
+  test("hardTtlMs is stored and renewForParent extends by that duration", async () => {
+    const stateDir = makeTmpStateDir();
+    const dlg = makePoolDelegationStore(stateDir);
+    const now = 1_700_000_000_000;
+    const minted = await Effect.runPromise(createPoolDelegation(dlg, {
+      endpoint: "tcp://127.0.0.1:9",
+      maxVms: 1,
+      allowedEnvs: ["env-linux"],
+      parentAgentId: "bc-short",
+      slidingTtlSeconds: 120,
+      hardTtlMs: 90_000,
+      nowMs: now,
+    }));
+    expect(Date.parse(minted.info.hardExpiresAt)).toBe(now + 90_000);
+    const db = new Database(join(stateDir, "state.sqlite"), { readonly: true });
+    const row = db.query<{ hard_ttl_ms: number; hard_expires_at_ms: number }, []>(
+      "SELECT hard_ttl_ms, hard_expires_at_ms FROM pool_delegations",
+    ).get();
+    db.close();
+    expect(row?.hard_ttl_ms).toBe(90_000);
+    expect(row?.hard_expires_at_ms).toBe(now + 90_000);
+
+    const renewed = await Effect.runPromise(dlg.renewForParent({
+      parentAgentId: "bc-short",
+      nowMs: now + 30_000,
+    }));
+    expect(renewed).toHaveLength(1);
+    expect(renewed[0]?.hardExpiresAtMs).toBe(now + 30_000 + 90_000);
+
+    const legacyDir = makeTmpStateDir();
+    const legacy = new Database(join(legacyDir, "state.sqlite"));
+    legacy.exec(`
+      CREATE TABLE pool_delegations (
+        delegation_id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        parent_agent_id TEXT,
+        parent_lease_id TEXT,
+        owner_id TEXT NOT NULL,
+        max_vms INTEGER NOT NULL,
+        allowed_envs_json TEXT NOT NULL,
+        sliding_ttl_seconds INTEGER NOT NULL,
+        hard_expires_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        revoked_at_ms INTEGER,
+        last_renewed_at_ms INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        endpoint TEXT
+      );
+    `);
+    legacy.query(`
+      INSERT INTO pool_delegations (
+        delegation_id, token_hash, parent_agent_id, parent_lease_id, owner_id,
+        max_vms, allowed_envs_json, sliding_ttl_seconds, hard_expires_at_ms,
+        expires_at_ms, revoked_at_ms, last_renewed_at_ms, created_at, endpoint
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+    `).run(
+      "dlg_legacyttl",
+      "a".repeat(64),
+      "bc-legacy",
+      null,
+      "delegated:dlg_legacyttl",
+      1,
+      '["env-linux"]',
+      900,
+      now + 86_400_000,
+      now + 900_000,
+      now,
+      new Date(now).toISOString(),
+      "tcp://127.0.0.1:9",
+    );
+    legacy.close();
+    const migrated = makePoolDelegationStore(legacyDir);
+    const extended = await Effect.runPromise(migrated.renewForParent({
+      parentAgentId: "bc-legacy",
+      nowMs: now + 1_000,
+    }));
+    expect(extended[0]?.hardExpiresAtMs).toBe(now + 1_000 + 86_400_000);
+    const migratedDb = new Database(join(legacyDir, "state.sqlite"), { readonly: true });
+    const migratedRow = migratedDb.query<{ hard_ttl_ms: number }, [string]>(
+      "SELECT hard_ttl_ms FROM pool_delegations WHERE delegation_id = ?",
+    ).get("dlg_legacyttl");
+    migratedDb.close();
+    expect(migratedRow?.hard_ttl_ms).toBe(86_400_000);
   });
 });

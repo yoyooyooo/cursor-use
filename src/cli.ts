@@ -1141,6 +1141,7 @@ const vmCommand = Command.make("vm").pipe(
       noAutoPin: Flag.boolean("no-auto-pin").pipe(Flag.withDescription("Do not automatically pin the master VM when --delegate-pool is set.")),
       maxHours: Flag.integer("max-hours").pipe(Flag.optional, Flag.withDescription("Auto-pin keep-alive window in hours when --delegate-pool is set (1-720; default 48).")),
       rolloverAfter: optionalString("rollover-after").pipe(Flag.withDescription("Auto-pin rollover threshold (e.g. 23h30m or 60s; 60-85800s).")),
+      delegateHardTtl: optionalString("delegate-hard-ttl").pipe(Flag.withDescription("Delegated pool hard cap (minimum 60s; default 24h). Rollover extends by this same duration.")),
       callerKeyLabel: optionalString("caller-key-label").pipe(Flag.withDescription("Stable label for ephemeral caller-key rotation on the delegated master.")),
       callerKeyTtl: optionalString("caller-key-ttl").pipe(Flag.withDescription("Ephemeral caller-key lifetime (minimum 60s).")),
       callerKeyHelper: optionalString("caller-key-helper").pipe(Flag.withDescription("Executable that implements mint and revoke for ephemeral caller keys.")),
@@ -1148,6 +1149,7 @@ const vmCommand = Command.make("vm").pipe(
       const ttlSeconds = yield* operations.validate(() => parseDur(args.ttl, "--ttl", 60, 86_400));
       const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
       const rolloverAfterSeconds = yield* operations.validate(() => parseDur(args.rolloverAfter, "--rollover-after", 60, 85_800));
+      const delegateHardTtlSeconds = yield* operations.validate(() => parseDur(args.delegateHardTtl, "--delegate-hard-ttl", 60, 86_400 * 30));
       const callerKeyTtlSeconds = yield* operations.validate(() => parseDur(args.callerKeyTtl, "--caller-key-ttl", 60, 86_400 * 30));
       const modelParams = yield* readJson(args.modelParams, Schema.Array(ModelParam));
       const repos = yield* readJson(args.repos, Schema.Array(Schema.Struct({
@@ -1184,6 +1186,7 @@ const vmCommand = Command.make("vm").pipe(
         noAutoPin: args.noAutoPin,
         maxHours: optional(args.maxHours),
         rolloverAfterSeconds,
+        delegateHardTtlSeconds,
         callerKeyLabel: optional(args.callerKeyLabel),
         callerKeyTtlSeconds,
         callerKeyHelper: optional(args.callerKeyHelper),

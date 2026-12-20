@@ -32,10 +32,12 @@ export interface LiveE2eArgs {
   readonly hubHost?: string;
   readonly envName: string;
   readonly callerKeyHelper?: string;
+  readonly callerKeyProbeUrl?: string;
 }
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../../../", import.meta.url)));
 const MAIN_TS = join(REPO_ROOT, "src/main.ts");
+const CALLER_KEY_NAME = `${["mag", "pie"].join("")}-ephem.key`;
 
 type JsonRecord = Record<string, unknown>;
 
@@ -44,6 +46,7 @@ export function parseLiveE2eArgs(argv: readonly string[]): LiveE2eArgs {
   let hubHost: string | undefined;
   let envName = "env-tts";
   let callerKeyHelper: string | undefined;
+  let callerKeyProbeUrl: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const next = argv[i + 1];
@@ -59,6 +62,9 @@ export function parseLiveE2eArgs(argv: readonly string[]): LiveE2eArgs {
     } else if (arg === "--caller-key-helper" && next) {
       callerKeyHelper = next;
       i++;
+    } else if (arg === "--caller-key-probe-url" && next) {
+      callerKeyProbeUrl = next;
+      i++;
     } else {
       throw new Error(`Unknown or incomplete argument: ${arg ?? ""}`);
     }
@@ -71,6 +77,7 @@ export function parseLiveE2eArgs(argv: readonly string[]): LiveE2eArgs {
     envName,
     ...(hubHost && hubHost.trim().length > 0 ? { hubHost: hubHost.trim() } : {}),
     ...(callerKeyHelper && callerKeyHelper.trim().length > 0 ? { callerKeyHelper: callerKeyHelper.trim() } : {}),
+    ...(callerKeyProbeUrl && callerKeyProbeUrl.trim().length > 0 ? { callerKeyProbeUrl: callerKeyProbeUrl.trim() } : {}),
   };
 }
 
@@ -131,25 +138,12 @@ interface CliResult {
   readonly errorMessage: string | undefined;
 }
 
-function runCursor(
-  args: readonly string[],
-  env: NodeJS.ProcessEnv,
-  timeoutMs: number,
-): CliResult {
-  const proc = spawnSync(process.execPath, [MAIN_TS, ...args], {
-    cwd: REPO_ROOT,
-    env,
-    encoding: "utf8",
-    timeout: timeoutMs,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const stdout = proc.stdout ?? "";
-  const stderr = proc.stderr ?? "";
+function cliFrom(stdout: string, stderr: string, status: number | null): CliResult {
   const body = parseJsonLines(stdout) ?? parseJsonLines(stderr);
   const data = asRecord(body?.data) ?? (body && body.ok === true ? body : undefined);
   const error = asRecord(asRecord(body)?.error) ?? asRecord(parseJsonLines(stderr)?.error);
   return {
-    exitCode: proc.status ?? 1,
+    exitCode: status ?? 1,
     stdout,
     stderr,
     body,
@@ -157,6 +151,50 @@ function runCursor(
     errorCode: typeof error?.code === "string" ? error.code : undefined,
     errorMessage: typeof error?.message === "string" ? error.message : undefined,
   };
+}
+
+function runCursor(args: readonly string[], env: NodeJS.ProcessEnv, timeoutMs: number): CliResult {
+  const proc = spawnSync(process.execPath, [MAIN_TS, ...args], {
+    cwd: REPO_ROOT,
+    env,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return cliFrom(proc.stdout ?? "", proc.stderr ?? "", proc.status);
+}
+
+function runHub(command: string, hubHost: string | undefined, env: NodeJS.ProcessEnv, timeoutMs = 20_000): CliResult {
+  if (!hubHost) {
+    const proc = spawnSync("bash", ["-lc", command], {
+      encoding: "utf8",
+      timeout: timeoutMs,
+      stdio: ["ignore", "pipe", "pipe"],
+      env,
+    });
+    return cliFrom(proc.stdout ?? "", proc.stderr ?? "", proc.status);
+  }
+  const parsed = parseSshHostUrl(hubHost, "--hub-host");
+  const sshArgs = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
+  if (parsed.port !== undefined) sshArgs.push("-p", String(parsed.port));
+  sshArgs.push(parsed.user ? `${parsed.user}@${parsed.host}` : parsed.host, command);
+  const proc = spawnSync("ssh", sshArgs, {
+    encoding: "utf8",
+    timeout: timeoutMs,
+    stdio: ["ignore", "pipe", "pipe"],
+    env,
+  });
+  return cliFrom(proc.stdout ?? "", proc.stderr ?? "", proc.status);
+}
+
+function assertHubReconcileTimer(hubHost: string | undefined, env: NodeJS.ProcessEnv): void {
+  const checked = runHub("systemctl is-active cursor-use-hub-reconcile.timer", hubHost, env, 20_000);
+  const state = checked.stdout.trim();
+  if (checked.exitCode !== 0 || state !== "active") {
+    throw new Error(
+      `cursor-use-hub-reconcile.timer is not active on the hub (got ${state || "empty"}, exit ${checked.exitCode}). ${redactText(checked.stderr)}`,
+    );
+  }
 }
 
 function findString(value: unknown, key: string): string | undefined {
@@ -197,20 +235,51 @@ function findNumber(value: unknown, key: string): number | undefined {
   return undefined;
 }
 
-function chargedCentsOf(value: unknown): number {
+function findBoolean(value: unknown, key: string): boolean | undefined {
   const record = asRecord(value);
-  const cost = asRecord(record?.cost);
-  if (typeof cost?.chargedCents === "number") return cost.chargedCents;
-  if (typeof record?.chargedCents === "number") return record.chargedCents;
-  return findNumber(value, "chargedCents") ?? 0;
+  if (!record) {
+    if (!Array.isArray(value)) return undefined;
+    for (const item of value) {
+      const found = findBoolean(item, key);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  const direct = record[key];
+  if (typeof direct === "boolean") return direct;
+  for (const child of Object.values(record)) {
+    const found = findBoolean(child, key);
+    if (found !== undefined) return found;
+  }
+  return undefined;
 }
 
-function eventTypes(value: unknown): string[] {
-  const events = asRecord(value)?.events;
-  if (!Array.isArray(events)) return [];
-  return events.flatMap((event) => {
-    const record = asRecord(event);
-    return typeof record?.eventType === "string" ? [record.eventType] : [];
+function recordsOf(value: unknown, key: string): JsonRecord[] {
+  const record = asRecord(value);
+  const raw = record?.[key];
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((item) => {
+    const row = asRecord(item);
+    return row ? [row] : [];
+  });
+}
+
+function leaseTier(lease: JsonRecord): string {
+  const value = lease.priority ?? lease.tier;
+  return typeof value === "string" ? value : "";
+}
+
+interface TraceEvent {
+  readonly eventId: number;
+  readonly eventType: string;
+}
+
+function traceEvents(value: unknown): TraceEvent[] {
+  return recordsOf(value, "events").flatMap((event) => {
+    const eventType = event.eventType;
+    const eventId = event.eventId;
+    if (typeof eventType !== "string" || typeof eventId !== "number") return [];
+    return [{ eventId, eventType }];
   });
 }
 
@@ -220,75 +289,83 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-const BRIDGE_KILL_PY = `
+function b64(text: string): string {
+  return Buffer.from(text, "utf8").toString("base64");
+}
+
+function requireDelegationId(delegationId: string): string {
+  if (!/^dlg_[a-f0-9]{8,64}$/.test(delegationId)) {
+    throw new Error(`Refusing to touch an unsafe delegation id: ${delegationId}`);
+  }
+  return delegationId;
+}
+
+const BRIDGE_PY = `
 import json, os, signal, sys
 delegation_id = os.environ["DELEGATION_ID"]
+action = os.environ.get("BRIDGE_ACTION", "read")
 state = os.environ.get("CURSOR_USE_STATE_DIR") or os.path.expanduser("~/.local/state/cursor-use")
 path = os.path.join(state, "bridges", delegation_id + ".json")
+if action == "read":
+    if (not os.path.isfile(path)) or os.path.islink(path):
+        print(json.dumps({"ok": False, "present": False}))
+        sys.exit(0)
+    meta = json.load(open(path))
+    print(json.dumps({"ok": True, "present": True, "bridgePid": meta.get("bridgePid"), "sshPid": meta.get("sshPid"), "endpoint": meta.get("endpoint"), "localPort": meta.get("localPort"), "remotePort": meta.get("remotePort")}))
+    sys.exit(0)
 if (not os.path.isfile(path)) or os.path.islink(path):
-    print(json.dumps({"ok": False, "error": "missing-bridge-metadata", "path": path}))
+    print(json.dumps({"ok": False, "error": "missing-bridge-metadata"}))
     sys.exit(2)
 meta = json.load(open(path))
-killed = []
-for key in ("bridgePid", "sshPid"):
-    pid = int(meta.get(key) or 0)
-    if pid > 1:
-        os.kill(pid, signal.SIGKILL)
-        killed.append({"key": key, "pid": pid})
-print(json.dumps({"ok": True, "killed": killed}))
+pid = int(meta.get("bridgePid") or 0)
+if pid <= 1:
+    print(json.dumps({"ok": False, "error": "missing-bridge-pid"}))
+    sys.exit(2)
+os.kill(pid, signal.SIGKILL)
+print(json.dumps({"ok": True, "killed": pid}))
 `;
 
-function killRecordedBridge(delegationId: string, hubHost: string | undefined, env: NodeJS.ProcessEnv): CliResult {
-  if (!/^dlg_[a-f0-9]{8,64}$/.test(delegationId)) {
-    throw new Error(`Refusing to signal an unsafe delegation id: ${delegationId}`);
+function bridgeCommand(delegationId: string, action: "read" | "kill"): string {
+  const id = requireDelegationId(delegationId);
+  return `DELEGATION_ID=${id} BRIDGE_ACTION=${action} python3 -c 'import base64,os; exec(base64.b64decode("${b64(BRIDGE_PY)}").decode())'`;
+}
+
+function readBridge(delegationId: string, hubHost: string | undefined, env: NodeJS.ProcessEnv): JsonRecord | undefined {
+  const result = runHub(bridgeCommand(delegationId, "read"), hubHost, env, 20_000);
+  const body = parseJsonLines(result.stdout);
+  if (!body || body.present !== true) return undefined;
+  return body;
+}
+
+function readChargedCents(result: CliResult): number {
+  if (result.exitCode !== 0 || !result.data) {
+    throw new Error(result.errorMessage ?? (result.stderr || "usage --json failed"));
   }
-  const b64 = Buffer.from(BRIDGE_KILL_PY, "utf8").toString("base64");
-  const remote = `DELEGATION_ID=${delegationId} python3 -c 'import base64,os; exec(base64.b64decode("${b64}").decode())'`;
-  if (!hubHost) {
-    const proc = spawnSync("python3", ["-c", "import base64,os; exec(base64.b64decode(os.environ['CU_BRIDGE_PY']).decode())"], {
-      encoding: "utf8",
-      timeout: 15_000,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...env, CU_BRIDGE_PY: b64, DELEGATION_ID: delegationId },
-    });
-    return {
-      exitCode: proc.status ?? 1,
-      stdout: proc.stdout ?? "",
-      stderr: proc.stderr ?? "",
-      body: parseJsonLines(proc.stdout ?? ""),
-      data: parseJsonLines(proc.stdout ?? ""),
-      errorCode: undefined,
-      errorMessage: proc.stderr || undefined,
-    };
+  const cost = asRecord(result.data.cost);
+  const candidates = [cost?.chargedCents, cost?.onDemandSpendCents, result.data.chargedCents, result.data.onDemandSpendCents];
+  for (const value of candidates) {
+    if (typeof value === "number" && Number.isFinite(value)) return value;
   }
-  const parsed = parseSshHostUrl(hubHost, "--hub-host");
-  const sshArgs = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
-  if (parsed.port !== undefined) sshArgs.push("-p", String(parsed.port));
-  sshArgs.push(parsed.user ? `${parsed.user}@${parsed.host}` : parsed.host, remote);
-  const proc = spawnSync("ssh", sshArgs, { encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"], env });
-  return {
-    exitCode: proc.status ?? 1,
-    stdout: proc.stdout ?? "",
-    stderr: proc.stderr ?? "",
-    body: parseJsonLines(proc.stdout ?? ""),
-    data: parseJsonLines(proc.stdout ?? ""),
-    errorCode: undefined,
-    errorMessage: proc.stderr || undefined,
-  };
+  throw new Error("usage --json lacks onDemandSpendCents / chargedCents");
 }
 
 interface Session {
   readonly cu: (args: readonly string[], timeoutMs?: number) => CliResult;
+  readonly hub: (command: string, timeoutMs?: number) => CliResult;
   readonly vmName: string;
   readonly envName: string;
   readonly callerKeyHelper?: string;
+  readonly callerKeyProbeUrl?: string;
   readonly hubHost?: string;
   agentId?: string;
   run1?: string;
   pid0?: number;
   delegationId?: string;
   slotId?: string;
-  ownerId?: string;
+  t0Ms?: number;
+  memToken?: string;
+  sha1?: string;
+  chargedCentsBefore?: number;
 }
 
 function failCase(id: LiveE2eCase["id"], started: number, error: unknown, assertions: Record<string, boolean | number | string> = {}): LiveE2eCase {
@@ -301,6 +378,109 @@ function failCase(id: LiveE2eCase["id"], started: number, error: unknown, assert
   };
 }
 
+function vmExec(session: Session, script: string, timeoutMs = 60_000, allowNonZero = false): CliResult {
+  const args = ["vm", "exec", "--name", session.vmName];
+  if (allowNonZero) args.push("--allow-non-zero");
+  args.push("--cmd", script);
+  return session.cu(args, timeoutMs);
+}
+
+function safeProbeUrl(value: string | undefined): string {
+  const trimmed = value?.trim() ?? "";
+  if (!trimmed) return "";
+  if (!/^https?:\/\/[A-Za-z0-9._:~/-]+$/.test(trimmed)) {
+    throw new Error("caller-key probe URL contains unsupported characters");
+  }
+  return trimmed;
+}
+
+function callerKeyProbeScript(probeUrl: string): string {
+  const key = `/dev/shm/cursor-slot/${CALLER_KEY_NAME}`;
+  const injected = safeProbeUrl(probeUrl);
+  return `python3 - <<'PY'
+import hashlib, os, socket, subprocess
+key = ${JSON.stringify(key)}
+probe = ${JSON.stringify(injected)}
+if os.path.islink(key) or not os.path.isfile(key):
+    print("KEYFILE=ABSENT")
+    raise SystemExit(2)
+print("MODE=%s" % format(os.stat(key).st_mode & 0o777, "o"))
+print("SHA=%s" % hashlib.sha1(open(key, "rb").read()).hexdigest())
+if not probe:
+    path = os.path.expanduser("~/.config/shell/pi-proxy.env")
+    if os.path.isfile(path) and not os.path.islink(path):
+        for raw in open(path):
+            line = raw.strip()
+            if line.startswith("export "):
+                line = line[len("export "):]
+            if line.startswith("OPENAI_BASE_URL="):
+                base = line.split("=", 1)[1].strip().strip("'").strip('"').rstrip("/")
+                if base:
+                    probe = base + "/models"
+if not probe:
+    print("PROBE=ABSENT")
+    raise SystemExit(3)
+proxy = []
+sock = socket.socket()
+sock.settimeout(0.5)
+try:
+    sock.connect(("127.0.0.1", 1055))
+    proxy = ["-x", "http://127.0.0.1:1055"]
+except Exception:
+    pass
+finally:
+    sock.close()
+token = open(key).read().strip()
+proc = subprocess.run(["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", *proxy, "-H", "Authorization: Bearer " + token, probe], capture_output=True, text=True)
+print("HTTP:%s" % ((proc.stdout or "000").strip() or "000"))
+PY`;
+}
+
+const PID0_SCRIPT = [
+  "set -u",
+  "trap 'exit 0' TERM INT",
+  "MEM_TOKEN=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')",
+  "EPHEM=/dev/shm/cursor-slot",
+  'mkdir -p -m 0700 "$EPHEM"',
+  'printf \'%s\\n\' "$$" > "$EPHEM/workload.pid"',
+  'chmod 0600 "$EPHEM/workload.pid"',
+  "while true; do",
+  '  printf \'%s\\n\' "$MEM_TOKEN:$(date +%s)" > "$EPHEM/e2e-mem.pulse"',
+  'chmod 0600 "$EPHEM/e2e-mem.pulse"',
+  "  sleep 2",
+  "done",
+].join("\n");
+
+const DISK_SCAN_PY = `
+import os, sys
+roots = ["/home", "/tmp", "/dev/shm", "/etc/environment"]
+hits = 0
+for root in roots:
+    paths = []
+    if os.path.isfile(root) and not os.path.islink(root):
+        paths = [root]
+    elif os.path.isdir(root) and not os.path.islink(root):
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
+            for name in filenames:
+                paths.append(os.path.join(dirpath, name))
+    for path in paths:
+        if os.path.islink(path):
+            continue
+        try:
+            if os.path.getsize(path) > 2_000_000:
+                continue
+            text = open(path, "rb").read().decode("utf-8", "ignore")
+        except Exception:
+            continue
+        if "CURSOR_API_KEY=" in text or "crsr_" in text:
+            hits += 1
+            continue
+        if "cupd_" in text and os.path.basename(path) != "pool-delegation.env":
+            hits += 1
+print("HITS=%d" % hits)
+`;
+
 async function caseA(session: Session): Promise<LiveE2eCase> {
   const started = Date.now();
   const assertions: Record<string, boolean | number | string> = {};
@@ -311,18 +491,22 @@ async function caseA(session: Session): Promise<LiveE2eCase> {
       "--env", session.envName,
       "--name", session.vmName,
       "--ttl", "30m",
-      "--delegate-pool", "2",
+      "--delegate-pool", "1",
       "--rollover-after", "90s",
+      "--delegate-hard-ttl", "90s",
       "--max-hours", "2",
       "--request-id", requestId,
     ];
     if (session.callerKeyHelper) {
-      upArgs.push("--caller-key-label", "cu1704", "--caller-key-ttl", "1h", "--caller-key-helper", session.callerKeyHelper);
+      upArgs.push(
+        "--caller-key-label", "ah1704-e2e",
+        "--caller-key-ttl", "90s",
+        "--caller-key-helper", session.callerKeyHelper,
+      );
     }
     const up = session.cu(upArgs, 420_000);
-    if (up.exitCode !== 0 || !up.data) {
-      throw new Error(up.errorMessage ?? (up.stderr || "vm up failed"));
-    }
+    if (up.exitCode !== 0 || !up.data) throw new Error(up.errorMessage ?? (up.stderr || "vm up failed"));
+    session.t0Ms = Date.now();
     const agentId = findString(up.data, "agentId");
     const run1 = findString(up.data, "runId");
     const delegationId = findString(up.data, "delegationId");
@@ -332,104 +516,124 @@ async function caseA(session: Session): Promise<LiveE2eCase> {
     if (!session.agentId) throw new Error("vm up did not return an agent id");
     assertions.run1 = session.run1 ?? "";
     assertions.delegationMinted = Boolean(session.delegationId);
+    session.chargedCentsBefore = readChargedCents(session.cu(["usage", "--agent-id", session.agentId], 60_000));
+    assertions.chargedCentsBefore = session.chargedCentsBefore;
 
-    const detached = session.cu(["vm", "exec", "--name", session.vmName, "--detach", "--cmd", "sleep 3600"], 60_000);
-    if (detached.exitCode !== 0) throw new Error(detached.errorMessage ?? "detach failed");
-    const pid = findNumber(detached.data, "remotePid");
+    const launched = session.cu(["vm", "exec", "--name", session.vmName, "--detach", "--cmd", PID0_SCRIPT], 60_000);
+    if (launched.exitCode !== 0) throw new Error(launched.errorMessage ?? "detach failed");
+    const pid = findNumber(launched.data, "remotePid");
     if (!pid || pid <= 1) throw new Error("detach did not return remotePid");
     session.pid0 = pid;
     assertions.pid0 = pid;
 
-    const bound = session.cu([
-      "vm", "exec", "--name", session.vmName, "--cmd",
-      `EPHEM=$(dirname "$CURSOR_USE_POOL_ENV_FILE"); test -n "$EPHEM" && printf '%s\\n' ${pid} > "$EPHEM/workload.pid" && echo BOUND`,
-    ], 60_000);
-    assertions.workloadPidBound = bound.exitCode === 0 && bound.stdout.includes("BOUND");
-    if (!assertions.workloadPidBound) throw new Error("failed to bind workload.pid");
+    if (session.callerKeyHelper) {
+      const probed = vmExec(session, callerKeyProbeScript(session.callerKeyProbeUrl ?? ""), 60_000, true);
+      const sha = probed.stdout.match(/^SHA=([0-9a-f]{40})$/m)?.[1] ?? "";
+      const mode = probed.stdout.match(/^MODE=([0-9]+)$/m)?.[1] ?? "";
+      const http = probed.stdout.match(/^HTTP:(\d+)$/m)?.[1] ?? "";
+      assertions.callerKeyMode = mode;
+      assertions.sha1Present = sha.length === 40;
+      assertions.callerKeyHttp = http;
+      if (!sha) throw new Error(`caller key missing at T=0: ${redactText(probed.stdout)}`);
+      if (!mode.endsWith("600")) throw new Error(`caller key mode is ${mode}, expected 0600`);
+      if (http !== "200") throw new Error(`caller key probe returned HTTP ${http || "none"} at T=0`);
+      session.sha1 = sha;
+    } else {
+      assertions.callerKeyHttp = "skipped";
+    }
 
-    const listed = session.cu(["vm", "list", "--name", session.vmName], 60_000);
-    const startedAt = findNumber(listed.data, "startedAtEpoch");
-    const ageFloor = startedAt !== undefined ? startedAt * 1000 + 95_000 : Date.now() + 95_000;
-    const waitMs = Math.max(0, ageFloor - Date.now());
-    assertions.rolloverWaitMs = waitMs;
-    if (waitMs > 0) await sleep(waitMs);
+    const pulse = vmExec(session, "cat /dev/shm/cursor-slot/e2e-mem.pulse", 30_000);
+    const pulseMatch = pulse.stdout.trim().match(/^([0-9a-f]{32}):(\d+)$/);
+    const memToken = pulseMatch?.[1];
+    const memStamp = pulseMatch?.[2];
+    if (pulse.exitCode !== 0 || memToken === undefined || memStamp === undefined) {
+      throw new Error("e2e-mem.pulse did not emit MEM_TOKEN at T=0");
+    }
+    session.memToken = memToken;
+    assertions.memTokenBytes = memToken.length;
 
-    let run2 = "";
-    let rolled = false;
-    const deadline = Date.now() + 120_000;
+    const acquired = vmExec(session, `cursor-use --local pool acquire --env ${session.envName} --min 1 --priority eco --ttl 180s --json`, 300_000);
+    if (acquired.exitCode !== 0) throw new Error(acquired.errorMessage ?? (acquired.stdout || "child pool acquire failed"));
+    const slotId = findString(parseJsonLines(acquired.stdout), "slotId");
+    if (!slotId) throw new Error("child acquire did not return a slot id");
+    session.slotId = slotId;
+    assertions.slot1 = slotId;
+
+    let sawRollover = false;
+    const deadline = Date.now() + 180_000;
     while (Date.now() < deadline) {
-      const tick = session.cu(["vm", "reconcile", "--name", session.vmName], 180_000);
-      if (tick.exitCode !== 0) throw new Error(tick.errorMessage ?? "vm reconcile failed");
-      const count = findNumber(tick.data, "rolledOverCount") ?? 0;
-      const action = findString(tick.data, "action");
-      run2 = findString(tick.data, "leaseRunId") ?? findString(tick.data, "runId") ?? "";
-      if (count >= 1 || action === "rolled-over") {
-        rolled = true;
+      const traced = session.cu(["trace", session.agentId, "--limit", "1000"], 30_000);
+      if (traced.exitCode !== 0) throw new Error(traced.errorMessage ?? "trace failed");
+      if (traceEvents(traced.data).some((event) => event.eventType === "rollover_done")) {
+        sawRollover = true;
         break;
       }
-      await sleep(10_000);
+      await sleep(5_000);
     }
-    assertions.rolledOver = rolled;
+    assertions.rolledOver = sawRollover;
+    if (!sawRollover) throw new Error("rollover_done was not recorded within 180s");
+    const elapsed = Date.now() - (session.t0Ms ?? started);
+    if (elapsed < 95_000) await sleep(95_000 - elapsed + 250);
+    assertions.elapsedMs = Date.now() - (session.t0Ms ?? started);
+    if (Number(assertions.elapsedMs) <= 95_000) throw new Error("post-rollover checks ran before 95s");
+
+    const listed = session.cu(["vm", "list", "--name", session.vmName], 60_000);
+    const run2 = findString(listed.data, "runId") ?? findString(listed.data, "leaseRunId") ?? "";
     assertions.run2 = run2;
-    if (!rolled) throw new Error("compressed rollover did not reach run_2");
-    if (session.run1 && run2 === session.run1) throw new Error("run id did not change across rollover");
+    if (!run2 || run2 === session.run1) throw new Error("run id did not change across rollover");
 
-    const alive = session.cu(["vm", "exec", "--name", session.vmName, "--cmd", `kill -0 ${pid}`], 60_000);
-    assertions.pid0AliveAcrossRollover = alive.exitCode === 0;
+    const alive = vmExec(session, `kill -0 ${pid}`, 30_000, true);
+    assertions.pid0Alive = alive.exitCode === 0;
     if (alive.exitCode !== 0) throw new Error("PID_0 died across rollover");
-
-    const acquired = session.cu([
-      "vm", "exec", "--name", session.vmName, "--cmd",
-      `cursor-use --local pool acquire --env ${session.envName} --min 1 --ttl 30m --priority normal --request-id req-a-child-${session.vmName}`,
-    ], 300_000);
-    if (acquired.exitCode !== 0) throw new Error(acquired.errorMessage ?? (acquired.stdout || "child pool acquire failed"));
-    const childBody = parseJsonLines(acquired.stdout);
-    const slotId = findString(childBody, "slotId");
-    const ownerId = findString(childBody, "ownerId");
-    if (slotId) session.slotId = slotId;
-    if (ownerId) session.ownerId = ownerId;
-    if (!session.slotId) throw new Error("child acquire did not return a slot id");
-    const renewed = session.cu([
-      "vm", "exec", "--name", session.vmName, "--cmd",
-      `cursor-use --local pool renew --slot-id ${session.slotId} --ttl 30m`,
-    ], 60_000);
-    if (renewed.exitCode !== 0) throw new Error(renewed.errorMessage ?? "pool renew failed");
-    const renewBody = parseJsonLines(renewed.stdout);
-    assertions.renewRolloverRecommended = findString(renewBody, "rolloverRecommended") ?? String(asRecord(asRecord(renewBody)?.data)?.rolloverRecommended ?? "");
-    assertions.poolRenewed = renewed.exitCode === 0;
+    const pulseAfter = vmExec(session, "cat /dev/shm/cursor-slot/e2e-mem.pulse", 30_000);
+    const afterMatch = pulseAfter.stdout.trim().match(/^([0-9a-f]{32}):(\d+)$/);
+    if (!afterMatch || afterMatch[1] !== memToken) throw new Error("MEM_TOKEN changed across rollover");
+    if (Number(afterMatch[2]) <= Number(memStamp)) throw new Error("memory pulse timestamp did not advance");
+    assertions.memTokenHeld = true;
 
     if (session.callerKeyHelper) {
-      const probe = process.env.CURSOR_USE_CALLER_KEY_PROBE_URL?.trim();
-      if (probe && !/[\s'"`]/.test(probe)) {
-        const checked = session.cu([
-          "vm", "exec", "--name", session.vmName, "--allow-non-zero", "--cmd",
-          `KEY=$(find "$(dirname "$CURSOR_USE_POOL_ENV_FILE")" -type f -name '*.key' ! -type l -size +0c | head -n 1); if [ -z "$KEY" ]; then echo KEYFILE=ABSENT; exit 2; fi; CODE=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(cat "$KEY")" ${probe} || echo 000); echo KEYFILE=PRESENT; echo HTTP:$CODE`,
-        ], 60_000);
-        assertions.callerKeyHttpCheck = redactText(checked.stdout).includes("HTTP:2") ? "2xx" : "failed";
-        if (assertions.callerKeyHttpCheck !== "2xx") throw new Error(`caller-key HTTP check failed: ${redactText(checked.stdout)}`);
-      } else {
-        const checked = session.cu([
-          "vm", "exec", "--name", session.vmName, "--cmd",
-          `KEY=$(find "$(dirname "$CURSOR_USE_POOL_ENV_FILE")" -type f -name '*.key' ! -type l -size +0c | head -n 1); if [ -n "$KEY" ]; then echo KEYFILE=PRESENT; else echo KEYFILE=ABSENT; exit 2; fi`,
-        ], 60_000);
-        assertions.callerKeyHttpCheck = "skipped";
-        assertions.callerKeyFilePresent = checked.stdout.includes("KEYFILE=PRESENT");
-        if (!assertions.callerKeyFilePresent) throw new Error("caller-key file was not installed");
-      }
-    } else {
-      assertions.callerKeyHttpCheck = "skipped";
+      const rotated = vmExec(session, callerKeyProbeScript(session.callerKeyProbeUrl ?? ""), 60_000, true);
+      const sha2 = rotated.stdout.match(/^SHA=([0-9a-f]{40})$/m)?.[1] ?? "";
+      const http = rotated.stdout.match(/^HTTP:(\d+)$/m)?.[1] ?? "";
+      assertions.shaRotated = sha2.length === 40 && sha2 !== session.sha1;
+      assertions.callerKeyHttpAfter = http;
+      if (!assertions.shaRotated) throw new Error("caller key was not rotated");
+      if (http !== "200") throw new Error(`rotated caller key probe returned HTTP ${http || "none"}`);
     }
 
-    const traced = session.cu(["trace", session.agentId], 60_000);
+    let renewBody: JsonRecord | undefined;
+    const renewDeadline = Date.now() + 20_000;
+    while (Date.now() < renewDeadline) {
+      const renewed = vmExec(session, `cursor-use --local pool renew --slot-id ${session.slotId} --ttl 180s --json`, 60_000, true);
+      renewBody = parseJsonLines(renewed.stdout);
+      if (renewed.exitCode === 0 && renewBody?.ok === true) break;
+      await sleep(2_000);
+    }
+    if (!renewBody || renewBody.ok !== true) throw new Error("pool renew failed after rollover");
+    const hardExpiresAt = findString(renewBody, "hardExpiresAt") ?? "";
+    const hardMs = Date.parse(hardExpiresAt);
+    assertions.hardExpiresAt = hardExpiresAt;
+    if (!Number.isFinite(hardMs) || hardMs <= (session.t0Ms ?? 0) + 95_000) {
+      throw new Error("hardExpiresAt was not extended past the initial 90s cap");
+    }
+    assertions.hardTtlExtended = true;
+
+    const traced = session.cu(["trace", session.agentId, "--limit", "1000"], 30_000);
     if (traced.exitCode !== 0) throw new Error(traced.errorMessage ?? "trace failed");
-    const types = eventTypes(traced.data);
-    assertions.traceHasRolloverStart = types.includes("rollover_start");
-    assertions.traceHasRolloverDone = types.includes("rollover_done");
+    const events = traceEvents(traced.data);
+    const order = ["bridge_spawn", "lease_acquire", "rollover_start", "rollover_done", "lease_renew"];
+    let previous = -1;
+    for (const eventType of order) {
+      const match = events.find((event) => event.eventType === eventType);
+      if (!match || match.eventId <= previous) {
+        throw new Error(`trace order broken at ${eventType}: ${events.map((event) => event.eventType).join(",")}`);
+      }
+      previous = match.eventId;
+    }
+    assertions.traceOrder = order.join("<");
     const rawTrace = JSON.stringify(traced.data ?? {});
     assertions.traceScrubbed = !/cupd_[A-Za-z0-9_-]+/.test(rawTrace) && !/crsr_[A-Za-z0-9_-]+/.test(rawTrace);
-    if (!assertions.traceHasRolloverStart || !assertions.traceHasRolloverDone) {
-      throw new Error(`trace missing rollover events: ${types.join(",")}`);
-    }
+    if (!assertions.traceScrubbed) throw new Error("trace leaked a credential");
     return { id: "E2E-A", ok: true, durationMs: Date.now() - started, assertions };
   } catch (error) {
     return failCase("E2E-A", started, error, assertions);
@@ -440,72 +644,141 @@ async function caseB(session: Session): Promise<LiveE2eCase> {
   const started = Date.now();
   const assertions: Record<string, boolean | number | string> = {};
   try {
-    if (!session.delegationId || !session.agentId) throw new Error("E2E-A did not leave a delegation to kill");
-    const killed = killRecordedBridge(session.delegationId, session.hubHost, process.env);
+    if (!session.delegationId || !session.agentId) throw new Error("E2E-A did not leave a delegation");
+    const before = readBridge(session.delegationId, session.hubHost, process.env);
+    const oldPid = typeof before?.bridgePid === "number" ? before.bridgePid : 0;
+    const oldEndpoint = typeof before?.endpoint === "string" ? before.endpoint : "";
+    if (oldPid <= 1 || !oldEndpoint) throw new Error("bridge metadata is missing a pid or endpoint");
+    const killed = runHub(bridgeCommand(session.delegationId, "kill"), session.hubHost, process.env, 20_000);
     assertions.bridgeSignalExit = killed.exitCode;
     if (killed.exitCode !== 0) throw new Error(killed.errorMessage ?? (killed.stdout || "bridge kill failed"));
     const t0 = Date.now();
-    const tick = session.cu(["vm", "reconcile", "--name", session.vmName], 60_000);
-    if (tick.exitCode !== 0) throw new Error(tick.errorMessage ?? "reconcile after bridge kill failed");
-    const traced = session.cu(["trace", session.agentId, "--event-type", "bridge_heal"], 30_000);
-    const healed = eventTypes(traced.data).includes("bridge_heal") || (traced.stdout.includes("bridge_heal"));
+    let healed: JsonRecord | undefined;
+    while (Date.now() - t0 <= 50_000) {
+      const meta = readBridge(session.delegationId, session.hubHost, process.env);
+      const traced = session.cu(["trace", session.agentId, "--event-type", "bridge_heal", "--limit", "50"], 20_000);
+      const newPid = typeof meta?.bridgePid === "number" ? meta.bridgePid : 0;
+      if (newPid > 1 && newPid !== oldPid && (traced.stdout.includes("bridge_heal") || traceEvents(traced.data).some((event) => event.eventType === "bridge_heal"))) {
+        healed = meta;
+        break;
+      }
+      await sleep(3_000);
+    }
     assertions.healMs = Date.now() - t0;
-    assertions.bridgeHealed = healed;
-    if (!healed) throw new Error("bridge_heal was not recorded");
-    if (Number(assertions.healMs) >= 35_000) throw new Error(`bridge heal took ${assertions.healMs}ms`);
+    if (!healed) throw new Error("hub timer did not heal the bridge within 50s");
+    if (Number(assertions.healMs) > 50_000) throw new Error(`bridge heal took ${assertions.healMs}ms`);
+    const endpoint = typeof healed.endpoint === "string" ? healed.endpoint : "";
+    assertions.newBridgePidDiffers = healed.bridgePid !== oldPid;
+    const envText = vmExec(session, 'cat "${CURSOR_USE_POOL_ENV_FILE:-/dev/shm/cursor-slot/pool-delegation.env}"', 30_000);
+    if (envText.exitCode !== 0 || !endpoint || !envText.stdout.includes(endpoint)) {
+      throw new Error("pool-delegation.env does not match the healed bridge endpoint");
+    }
+    assertions.envMatchesHealedPort = true;
+    const status = vmExec(session, "cursor-use --local pool status --json", 60_000);
+    const statusBody = parseJsonLines(status.stdout);
+    if (status.exitCode !== 0 || statusBody?.ok !== true) throw new Error("pool status failed inside Slot-0 after heal");
+    const stale = vmExec(session, "CURSOR_USE_POOL_RPC_PORT=59999 CURSOR_USE_POOL_ENDPOINT=tcp://127.0.0.1:59999 cursor-use --local pool status --json", 60_000);
+    const staleBody = parseJsonLines(stale.stdout);
+    if (stale.exitCode !== 0 || staleBody?.ok !== true) throw new Error("stale inherited endpoint overrode pool-delegation.env");
+    assertions.poolStatusAfterHeal = true;
+    assertions.staleEnvOverridden = true;
     return { id: "E2E-B", ok: true, durationMs: Date.now() - started, assertions };
   } catch (error) {
     return failCase("E2E-B", started, error, assertions);
   }
 }
 
+function ownedByThisRun(lease: JsonRecord, session: Session): boolean {
+  const owner = typeof lease.ownerId === "string" ? lease.ownerId : "";
+  if (session.delegationId && owner === `delegated:${session.delegationId}`) return true;
+  return owner.includes(session.vmName);
+}
+
 async function caseC(session: Session): Promise<LiveE2eCase> {
   const started = Date.now();
   const assertions: Record<string, boolean | number | string> = {};
+  const leased: Array<{ slotId: string; ownerId: string }> = [];
+  let result: LiveE2eCase;
   try {
-    if (!session.agentId) throw new Error("master VM is not up");
-    const requestId = `req-c-${session.vmName}`;
-    const acquired = session.cu([
-      "vm", "exec", "--name", session.vmName, "--cmd",
-      `cursor-use --local pool acquire --env ${session.envName} --min 1 --priority eco --ttl 90s --request-id ${requestId}`,
-    ], 300_000);
-    if (acquired.exitCode !== 0) throw new Error(acquired.errorMessage ?? (acquired.stdout || "eco acquire failed"));
-    const body = parseJsonLines(acquired.stdout);
-    const slotId = findString(body, "slotId");
-    const ownerId = findString(body, "ownerId") ?? session.ownerId;
-    if (!slotId) throw new Error("eco acquire did not return a slot id");
-    await sleep(60_000);
-    const renewed = session.cu([
-      "vm", "exec", "--name", session.vmName, "--cmd",
-      `cursor-use --local pool renew --slot-id ${slotId} --ttl 180s`,
-    ], 60_000);
-    if (renewed.exitCode !== 0) throw new Error(renewed.errorMessage ?? "eco renew failed");
-    await sleep(70_000);
-    const statusArgs = ["pool", "status", "--no-sync", ...(ownerId ? ["--owner-id", ownerId] : [])];
-    const status = session.cu(statusArgs, 60_000);
-    if (status.exitCode !== 0) throw new Error(status.errorMessage ?? "pool status failed");
-    const active = findNumber(status.data, "activeLeaseCount") ?? 0;
-    assertions.leasedCount = active;
-    assertions.survived130s = active > 0;
-    if (active <= 0) throw new Error("renewed eco lease was gone before 130s");
+    const initial = session.cu(["pool", "status", "--no-sync"], 60_000);
+    if (initial.exitCode !== 0) throw new Error(initial.errorMessage ?? "global pool status failed");
+    const foreign = recordsOf(initial.data, "activeLeases").filter((lease) => leaseTier(lease) === "eco" && !ownedByThisRun(lease, session));
+    if (foreign.length > 0) throw new Error(`refusing to preempt ${foreign.length} foreign eco lease(s)`);
 
+    const ecoOwner = `e2e-c-eco-${session.vmName}`;
+    const eco = session.cu([
+      "pool", "acquire",
+      "--env", session.envName,
+      "--min", "1",
+      "--priority", "eco",
+      "--ttl", "90s",
+      "--owner-id", ecoOwner,
+      "--request-id", `req-eco-${session.vmName}`,
+    ], 300_000);
+    if (eco.exitCode !== 0) throw new Error(eco.errorMessage ?? "eco acquire failed");
+    const ecoSlot = findString(eco.data, "slotId");
+    if (!ecoSlot) throw new Error("eco acquire did not return a slot id");
+    leased.push({ slotId: ecoSlot, ownerId: ecoOwner });
+    await sleep(55_000);
+    const renewed = session.cu(["pool", "renew", "--slot-id", ecoSlot, "--owner-id", ecoOwner, "--ttl", "120s"], 60_000);
+    if (renewed.exitCode !== 0) throw new Error(renewed.errorMessage ?? "eco renew failed");
+    await sleep(40_000);
+    const mid = session.cu(["pool", "status", "--no-sync", "--owner-id", ecoOwner], 60_000);
+    session.cu(["pool", "heartbeat"], 30_000);
+    const midLease = recordsOf(mid.data, "activeLeases").find((lease) => lease.slotId === ecoSlot);
+    assertions.ecoStillActive = Boolean(midLease) && midLease?.preempted === false;
+    if (!assertions.ecoStillActive) throw new Error("renewed eco lease was gone or already preempted before 95s");
+
+    const global = session.cu(["pool", "status", "--no-sync"], 60_000);
+    if (global.exitCode !== 0 || !global.data) throw new Error(global.errorMessage ?? "global pool status failed");
+    const leases = recordsOf(global.data, "activeLeases");
+    const stillForeign = leases.filter((lease) => leaseTier(lease) === "eco" && !ownedByThisRun(lease, session));
+    if (stillForeign.length > 0) throw new Error(`refusing to preempt ${stillForeign.length} foreign eco lease(s)`);
+    const ownedEco = leases.filter((lease) => leaseTier(lease) === "eco" && ownedByThisRun(lease, session)).length;
+    const active = findNumber(global.data, "activeLeaseCount") ?? leases.length;
+    const cap = Math.max(1, active - ownedEco + 1);
+    assertions.preemptCap = cap;
+    const highOwner = `e2e-c-high-${session.vmName}`;
     const high = session.cu([
       "pool", "acquire",
       "--env", session.envName,
       "--min", "1",
       "--priority", "high",
-      "--max-active-vms", String(Math.max(1, active)),
+      "--max-active-vms", String(cap),
+      "--ttl", "120s",
+      "--owner-id", highOwner,
       "--request-id", `req-high-${session.vmName}`,
-    ], 180_000);
-    const after = session.cu(statusArgs, 60_000);
-    const preempted = findNumber(after.data, "preemptedLeaseCount") ?? findNumber(high.data, "preemptedLeaseIds") ?? 0;
-    assertions.preemptedLeaseCount = preempted;
-    assertions.highAcquireExit = high.exitCode;
-    if (preempted < 1) throw new Error("eco lease was not marked preempted");
-    return { id: "E2E-C", ok: true, durationMs: Date.now() - started, assertions };
+    ], 300_000);
+    if (high.exitCode !== 0) throw new Error(high.errorMessage ?? "high acquire failed");
+    const highSlot = findString(high.data, "slotId");
+    if (highSlot) leased.push({ slotId: highSlot, ownerId: highOwner });
+    const marked = session.cu(["pool", "renew", "--slot-id", ecoSlot, "--owner-id", ecoOwner], 60_000);
+    const markedBody = marked.data ?? parseJsonLines(marked.stdout);
+    assertions.preempted = markedBody?.preempted === true || findBoolean(markedBody, "preempted") === true;
+    assertions.preemptReason = findString(markedBody, "reason") ?? "";
+    if (assertions.preempted !== true) throw new Error("eco lease was not preempted by the high acquire");
+    result = { id: "E2E-C", ok: true, durationMs: Date.now() - started, assertions };
   } catch (error) {
-    return failCase("E2E-C", started, error, assertions);
+    result = failCase("E2E-C", started, error, assertions);
+  } finally {
+    for (const item of leased.splice(0).reverse()) {
+      session.cu(["pool", "release", "--slot-id", item.slotId, "--owner-id", item.ownerId], 60_000);
+    }
   }
+  const ecoLeft = session.cu(["pool", "status", "--no-sync", "--owner-id", `e2e-c-eco-${session.vmName}`], 30_000);
+  const highLeft = session.cu(["pool", "status", "--no-sync", "--owner-id", `e2e-c-high-${session.vmName}`], 30_000);
+  const ecoCount = findNumber(ecoLeft.data, "activeLeaseCount") ?? -1;
+  const highCount = findNumber(highLeft.data, "activeLeaseCount") ?? -1;
+  const assertionsOut: Record<string, boolean | number | string> = { ...result.assertions, cleanupLeases: `${ecoCount},${highCount}` };
+  if (ecoCount !== 0 || highCount !== 0) {
+    return {
+      ...result,
+      ok: false,
+      assertions: assertionsOut,
+      error: result.error ?? `pool release left active leases eco=${ecoCount} high=${highCount}`,
+    };
+  }
+  return { ...result, assertions: assertionsOut };
 }
 
 async function caseE(session: Session): Promise<LiveE2eCase> {
@@ -513,30 +786,17 @@ async function caseE(session: Session): Promise<LiveE2eCase> {
   const assertions: Record<string, boolean | number | string> = {};
   try {
     if (!session.agentId) throw new Error("master VM is not up");
-    const before = session.cu(["usage", "--agent-id", session.agentId], 60_000);
-    const beforeCents = before.exitCode === 0 ? chargedCentsOf(before.data) : 0;
-    const probed = session.cu([
-      "vm", "exec", "--name", session.vmName, "--allow-non-zero", "--cmd",
-      `if [ -n "\${CURSOR_API_KEY:-}" ]; then echo KEY=PRESENT; else echo KEY=ABSENT; fi; if [ -z "\${CURSOR_USE_POOL_TOKEN:-}" ]; then echo TOKEN=ABSENT; exit 3; fi; cursor-use --local pool acquire --env ${session.envName} --min 1 --delegate-pool 1 --request-id req-nested-${session.vmName}; echo NESTED_EXIT:$?`,
-    ], 60_000);
-    const text = `${probed.stdout}\n${probed.stderr}`;
-    assertions.keyAbsent = text.includes("KEY=ABSENT") && !text.includes("KEY=PRESENT");
-    assertions.nestedExitSeen = /NESTED_EXIT:(?!0\b)\d+/.test(text) || text.includes("POOL_DELEGATION_FORBIDDEN");
+    const scanned = vmExec(session, `python3 -c 'import base64; exec(base64.b64decode("${b64(DISK_SCAN_PY)}").decode())'; if [ -n "\${CURSOR_API_KEY:-}" ]; then echo KEY=PRESENT; else echo KEY=ABSENT; fi`, 60_000, true);
+    const hits = Number(scanned.stdout.match(/HITS=(\d+)/)?.[1] ?? "-1");
+    assertions.diskSecretHits = Number.isInteger(hits) ? hits : -1;
+    assertions.keyAbsent = scanned.stdout.includes("KEY=ABSENT") && !scanned.stdout.includes("KEY=PRESENT");
+    if (!assertions.keyAbsent) throw new Error("CURSOR_API_KEY is set inside Slot-0");
+    if (hits !== 0) throw new Error(`disk secret scan found ${hits} hit(s)`);
+    const nested = vmExec(session, `cursor-use --local vm up --env ${session.envName} --name nested-forbid --delegate-pool 1`, 60_000, true);
+    const text = `${nested.stdout}\n${nested.stderr}`;
     assertions.forbidden = text.includes("POOL_DELEGATION_FORBIDDEN");
     assertions.depth1 = text.includes("depth=1");
-    if (!assertions.keyAbsent) throw new Error("CURSOR_API_KEY was present inside the delegated VM");
     if (!assertions.forbidden || !assertions.depth1) throw new Error(redactText(text) || "nested delegate-pool was not forbidden");
-    const execBurn = findNumber(probed.data, "tokensBurned");
-    if (execBurn !== undefined) {
-      assertions.tokensBurned = execBurn;
-      if (execBurn !== 0) throw new Error(`vm exec burned ${execBurn} tokens`);
-    }
-    const after = session.cu(["usage", "--agent-id", session.agentId], 60_000);
-    const afterCents = after.exitCode === 0 ? chargedCentsOf(after.data) : beforeCents;
-    assertions.chargedCentsBefore = beforeCents;
-    assertions.chargedCentsAfter = afterCents;
-    assertions.chargedCentsDelta = afterCents - beforeCents;
-    if (afterCents !== beforeCents) throw new Error(`nested call changed chargedCents by ${afterCents - beforeCents}`);
     return { id: "E2E-E", ok: true, durationMs: Date.now() - started, assertions };
   } catch (error) {
     return failCase("E2E-E", started, error, assertions);
@@ -547,36 +807,86 @@ async function caseD(session: Session): Promise<LiveE2eCase> {
   const started = Date.now();
   const assertions: Record<string, boolean | number | string> = {};
   try {
-    if (!session.agentId || !session.pid0) throw new Error("PID_0 was not started");
-    const ownerId = session.ownerId;
-    const killed = session.cu(["vm", "exec", "--name", session.vmName, "--allow-non-zero", "--cmd", `kill -9 ${session.pid0} || true`], 60_000);
-    assertions.pidSignalExit = killed.exitCode;
-    let leasedCount = -1;
+    if (!session.agentId || !session.pid0 || !session.delegationId) throw new Error("PID_0 was not started");
+    const signaled = vmExec(session, `kill -TERM ${session.pid0}`, 30_000, true);
+    assertions.pidSignalExit = signaled.exitCode;
     let sawCascade = false;
-    const deadline = Date.now() + 90_000;
+    let leasedCount = -1;
+    let pinned: boolean | undefined;
+    let bridgeGone = false;
+    let bridgeDead = false;
+    const deadline = Date.now() + 75_000;
     while (Date.now() < deadline) {
-      const traced = session.cu(["trace", session.agentId, "--event-type", "cascade_reap"], 30_000);
-      sawCascade = traced.stdout.includes("cascade_reap") || eventTypes(traced.data).includes("cascade_reap");
-      const statusArgs = ["pool", "status", "--no-sync", ...(ownerId ? ["--owner-id", ownerId] : [])];
-      const status = session.cu(statusArgs, 30_000);
+      const traced = session.cu(["trace", session.agentId, "--event-type", "cascade_reap", "--limit", "20"], 20_000);
+      sawCascade = traced.stdout.includes("cascade_reap") || traceEvents(traced.data).some((event) => event.eventType === "cascade_reap");
+      const listed = session.cu(["vm", "list", "--name", session.vmName], 30_000);
+      pinned = findBoolean(listed.data, "pinned");
+      const bridge = readBridge(session.delegationId, session.hubHost, process.env);
+      bridgeGone = !bridge;
+      const bridgePid = typeof bridge?.bridgePid === "number" ? bridge.bridgePid : 0;
+      if (bridgePid > 1) {
+        const alive = session.hub(`kill -0 ${bridgePid}`, 10_000);
+        bridgeDead = alive.exitCode !== 0;
+      } else {
+        bridgeDead = bridgeGone;
+      }
+      const status = session.cu(["pool", "status", "--no-sync", "--owner-id", `delegated:${session.delegationId}`], 30_000);
       leasedCount = findNumber(status.data, "activeLeaseCount") ?? -1;
-      if (sawCascade && leasedCount === 0) break;
+      if (sawCascade && pinned === false && bridgeGone && bridgeDead && leasedCount === 0) break;
       await sleep(5_000);
     }
     assertions.cascadeReap = sawCascade;
+    assertions.pinned = pinned === true;
+    assertions.bridgeGone = bridgeGone;
+    assertions.bridgeDead = bridgeDead;
     assertions.leasedCount = leasedCount;
-    if (!sawCascade) throw new Error("cascade_reap was not recorded within 90s of PID_0 exit");
-    if (leasedCount !== 0) throw new Error(`leasedCount ${leasedCount} after pool.complete`);
+    if (!sawCascade) throw new Error("cascade_reap was not recorded within 75s");
+    if (pinned !== false) throw new Error("master pin is still active");
+    if (!bridgeGone || !bridgeDead) throw new Error("reverse bridge metadata or pid survived cascade reap");
+    if (leasedCount !== 0) throw new Error(`delegated activeLeaseCount is ${leasedCount}`);
+    if (session.callerKeyHelper) {
+      const probed = vmExec(session, callerKeyProbeScript(session.callerKeyProbeUrl ?? ""), 60_000, true);
+      const http = Number(probed.stdout.match(/^HTTP:(\d+)$/m)?.[1] ?? "0");
+      assertions.callerKeyHttpAfterReap = http;
+      if (http !== 401 && http !== 403) throw new Error(`revoked caller key returned HTTP ${http || "none"}`);
+    }
     return { id: "E2E-D", ok: true, durationMs: Date.now() - started, assertions };
   } catch (error) {
     return failCase("E2E-D", started, error, assertions);
   }
 }
 
+function applyUsageDelta(caseE: LiveE2eCase, session: Session): LiveE2eCase {
+  if (session.chargedCentsBefore === undefined || !session.agentId) return caseE;
+  const assertions: Record<string, boolean | number | string> = { ...caseE.assertions };
+  try {
+    const after = readChargedCents(session.cu(["usage", "--agent-id", session.agentId], 60_000));
+    const delta = after - session.chargedCentsBefore;
+    assertions.chargedCentsAfter = after;
+    assertions.deltaChargedCents = delta;
+    if (delta !== 0) {
+      return {
+        ...caseE,
+        ok: false,
+        assertions,
+        error: caseE.error ?? `deltaChargedCents is ${delta}`,
+      };
+    }
+    return { ...caseE, assertions };
+  } catch (error) {
+    return {
+      ...caseE,
+      ok: false,
+      assertions,
+      error: redactText(error instanceof Error ? error.message : String(error)),
+    };
+  }
+}
+
 function cleanupSession(session: Session): void {
   if (session.pid0) {
     try {
-      session.cu(["vm", "exec", "--name", session.vmName, "--allow-non-zero", "--cmd", `kill -9 ${session.pid0} || true`], 30_000);
+      session.cu(["vm", "exec", "--name", session.vmName, "--allow-non-zero", "--cmd", `kill -TERM ${session.pid0} || true`], 30_000);
     } catch {
       // best-effort
     }
@@ -590,19 +900,24 @@ export async function runLiveE2e(input: {
   readonly hubHost?: string | undefined;
   readonly envName: string;
   readonly callerKeyHelper?: string | undefined;
+  readonly callerKeyProbeUrl?: string | undefined;
   readonly env?: NodeJS.ProcessEnv | undefined;
 }): Promise<LiveE2eReport> {
   const evidenceDir = resolve(input.evidenceDir);
   mkdirSync(evidenceDir, { recursive: true });
   const env = input.env ?? process.env;
   const hubHost = resolveConfiguredHubHost(input.hubHost, env);
+  assertHubReconcileTimer(hubHost, env);
   const vmName = `cu1704${Date.now().toString(36)}`;
   const prefix = hubHost ? ["--host", hubHost] : [];
+  const probeUrl = input.callerKeyProbeUrl ?? env.CURSOR_USE_CALLER_KEY_PROBE_URL;
   const session: Session = {
     vmName,
     envName: input.envName,
     cu: (args, timeoutMs = 60_000) => runCursor([...prefix, ...args], env, timeoutMs),
+    hub: (command, timeoutMs = 20_000) => runHub(command, hubHost, env, timeoutMs),
     ...(input.callerKeyHelper ? { callerKeyHelper: input.callerKeyHelper } : {}),
+    ...(probeUrl ? { callerKeyProbeUrl: probeUrl } : {}),
     ...(hubHost ? { hubHost } : {}),
   };
   const started = Date.now();
@@ -614,7 +929,7 @@ export async function runLiveE2e(input: {
     produced.push(a.ok ? await caseC(session) : failCase("E2E-C", Date.now(), "skipped: E2E-A did not leave a live master"));
     const e = a.ok ? await caseE(session) : failCase("E2E-E", Date.now(), "skipped: E2E-A did not leave a live master");
     const d = a.ok ? await caseD(session) : failCase("E2E-D", Date.now(), "skipped: E2E-A did not leave a live master");
-    produced.push(d, e);
+    produced.push(d, applyUsageDelta(e, session));
   } finally {
     const ordered = (["E2E-A", "E2E-B", "E2E-C", "E2E-D", "E2E-E"] as const).map((id) =>
       produced.find((item) => item.id === id) ?? failCase(id, started, "case did not run"),
@@ -635,8 +950,7 @@ export async function runLiveE2e(input: {
     writeFileSync(join(evidenceDir, "live-e2e-report.json"), `${JSON.stringify(report, null, 2)}\n`);
     if (session.agentId) cleanupSession(session);
   }
-  const written = JSON.parse(readFileSync(join(evidenceDir, "live-e2e-report.json"), "utf8")) as LiveE2eReport;
-  return written;
+  return JSON.parse(readFileSync(join(evidenceDir, "live-e2e-report.json"), "utf8")) as LiveE2eReport;
 }
 
 if (import.meta.main) {

@@ -16,6 +16,7 @@ export const DEFAULT_DELEGATION_SLIDING_TTL_SECONDS = 900; // 15m
 export const MIN_DELEGATION_SLIDING_TTL_SECONDS = 120; // 2m
 export const MAX_DELEGATION_SLIDING_TTL_SECONDS = 86_400; // 24h
 export const DEFAULT_DELEGATION_HARD_CEILING_SECONDS = 86_400; // 24h
+export const DEFAULT_HARD_TTL_MS = DEFAULT_DELEGATION_HARD_CEILING_SECONDS * 1000;
 export const MIN_DELEGATION_MAX_VMS = 1;
 export const MAX_DELEGATION_MAX_VMS = 32;
 export const DELEGATION_TOKEN_PREFIX = "cupd_";
@@ -431,6 +432,7 @@ type DelegationRow = {
   last_renewed_at_ms: number;
   created_at: string;
   endpoint: string | null;
+  hard_ttl_ms: number;
 };
 
 function rowToDelegation(row: DelegationRow): PoolDelegationRecord {
@@ -501,6 +503,7 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
         max_vms INTEGER NOT NULL CHECK (max_vms >= 1 AND max_vms <= 32),
         allowed_envs_json TEXT NOT NULL,
         sliding_ttl_seconds INTEGER NOT NULL CHECK (sliding_ttl_seconds >= 120 AND sliding_ttl_seconds <= 86400),
+        hard_ttl_ms INTEGER NOT NULL DEFAULT 86400000,
         hard_expires_at_ms INTEGER NOT NULL,
         expires_at_ms INTEGER NOT NULL,
         revoked_at_ms INTEGER,
@@ -523,6 +526,9 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
     const columns = db.query<{ name: string }, []>("PRAGMA table_info(pool_delegations)").all();
     if (!columns.some((column) => column.name === "endpoint")) {
       db.exec("ALTER TABLE pool_delegations ADD COLUMN endpoint TEXT");
+    }
+    if (!columns.some((column) => column.name === "hard_ttl_ms")) {
+      db.exec("ALTER TABLE pool_delegations ADD COLUMN hard_ttl_ms INTEGER NOT NULL DEFAULT 86400000");
     }
   };
 
@@ -558,6 +564,7 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
       readonly parentLeaseId?: string | undefined;
       readonly slidingTtlSeconds?: number | undefined;
       readonly parentTtlSeconds?: number | undefined;
+      readonly hardTtlMs?: number | undefined;
       readonly nowMs?: number | undefined;
     }): Effect.Effect<MintedDelegation, Fault> => using((db) => db.transaction(() => {
       assertInput(
@@ -573,8 +580,12 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
         `slidingTtlSeconds must be ${MIN_DELEGATION_SLIDING_TTL_SECONDS}..${MAX_DELEGATION_SLIDING_TTL_SECONDS}.`,
       );
       const nowMs = input.nowMs ?? Date.now();
-      const hardSeconds = Math.max(input.parentTtlSeconds ?? 0, DEFAULT_DELEGATION_HARD_CEILING_SECONDS);
-      const hardExpiresAtMs = nowMs + hardSeconds * 1000;
+      const hardTtlMs = input.hardTtlMs ?? DEFAULT_HARD_TTL_MS;
+      assertInput(
+        Number.isInteger(hardTtlMs) && hardTtlMs >= 60_000 && hardTtlMs <= 86_400 * 30 * 1000,
+        "hardTtlMs must be an integer between 60000 and 2592000000.",
+      );
+      const hardExpiresAtMs = nowMs + hardTtlMs;
       const expiresAtMs = Math.min(hardExpiresAtMs, nowMs + slidingTtlSeconds * 1000);
       const delegationId = mintDelegationId();
       const rawToken = mintDelegationToken();
@@ -585,9 +596,9 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
       db.query(`
         INSERT INTO pool_delegations (
           delegation_id, token_hash, parent_agent_id, parent_lease_id, owner_id,
-          max_vms, allowed_envs_json, sliding_ttl_seconds, hard_expires_at_ms,
+          max_vms, allowed_envs_json, sliding_ttl_seconds, hard_ttl_ms, hard_expires_at_ms,
           expires_at_ms, revoked_at_ms, last_renewed_at_ms, created_at, endpoint
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
       `).run(
         delegationId,
         tokenHash,
@@ -597,6 +608,7 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
         input.maxVms,
         JSON.stringify(input.allowedEnvs),
         slidingTtlSeconds,
+        hardTtlMs,
         hardExpiresAtMs,
         expiresAtMs,
         nowMs,
@@ -660,6 +672,7 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
       readonly parentAgentId?: string | undefined;
       readonly parentLeaseId?: string | undefined;
       readonly extendHardCeilingSeconds?: number | undefined;
+      readonly extendMs?: number | undefined;
       readonly allowExpiredIfNotRevoked?: boolean | undefined;
       readonly nowMs?: number | undefined;
     }): Effect.Effect<ReadonlyArray<PoolDelegationRecord>, Fault> => using((db) => db.transaction(() => {
@@ -686,9 +699,14 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
       ).all(...params);
       const updated: PoolDelegationRecord[] = [];
       for (const row of rows) {
-        const nextHardMs = input.extendHardCeilingSeconds !== undefined
-          ? Math.max(row.hard_expires_at_ms, nowMs + input.extendHardCeilingSeconds * 1000)
-          : row.hard_expires_at_ms;
+        const storedHardTtlMs = Number.isInteger(row.hard_ttl_ms) && row.hard_ttl_ms >= 60_000
+          ? row.hard_ttl_ms
+          : DEFAULT_HARD_TTL_MS;
+        const extendByMs = input.extendMs
+          ?? (input.extendHardCeilingSeconds !== undefined
+            ? input.extendHardCeilingSeconds * 1000
+            : storedHardTtlMs);
+        const nextHardMs = Math.max(row.hard_expires_at_ms, nowMs + extendByMs);
         const nextExpiresAtMs = Math.min(nextHardMs, nowMs + row.sliding_ttl_seconds * 1000);
         db.query(
           "UPDATE pool_delegations SET hard_expires_at_ms = ?, expires_at_ms = ?, last_renewed_at_ms = ? WHERE delegation_id = ?",
@@ -841,6 +859,14 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
         db.query("DELETE FROM pool_delegation_reservations WHERE reservation_id = ?").run(reservationId);
       }).immediate()),
   };
+}
+
+/** Mint a delegation. `hardTtlMs` defaults to 24h and is replayed by `renewForParent`. */
+export function createPoolDelegation(
+  store: PoolDelegationStore,
+  input: Parameters<PoolDelegationStore["mint"]>[0],
+) {
+  return store.mint(input);
 }
 
 export function buildDelegationEndpointHealScript(ephemeralRoot: string, endpoint: string): string {
@@ -1378,7 +1404,24 @@ export function handlePoolRpcRequest<R = never>(
           error: { code: renewRes.failure.code, message: renewRes.failure.message },
         } satisfies PoolRpcResponse;
       }
-      return { ok: true, data: renewRes.success } satisfies PoolRpcResponse;
+      if (delegation.parentAgentId) {
+        recordLifecycleEventBestEffort(deps.stateDir, {
+          eventType: "lease_renew",
+          createdAtMs: nowMs,
+          agentId: delegation.parentAgentId,
+          delegationId: delegation.delegationId,
+          details: { via: "delegated-rpc" },
+        });
+      }
+      const renewed = renewRes.success;
+      const renewedRecord = renewed !== null && typeof renewed === "object" ? renewed as Record<string, unknown> : {};
+      return {
+        ok: true,
+        data: {
+          ...renewedRecord,
+          hardExpiresAt: new Date(delegation.hardExpiresAtMs).toISOString(),
+        },
+      } satisfies PoolRpcResponse;
     }
 
     if (method === "complete") {
@@ -1520,6 +1563,15 @@ export function handlePoolRpcRequest<R = never>(
             ...(acqRes.failure.details !== undefined ? { details: acqRes.failure.details } : {}),
           },
         } satisfies PoolRpcResponse;
+      }
+      if (delegation.parentAgentId) {
+        recordLifecycleEventBestEffort(deps.stateDir, {
+          eventType: "lease_acquire",
+          createdAtMs: nowMs,
+          agentId: delegation.parentAgentId,
+          delegationId: delegation.delegationId,
+          details: { via: "delegated-rpc" },
+        });
       }
       return { ok: true, data: acqRes.success } satisfies PoolRpcResponse;
     }
@@ -1807,6 +1859,7 @@ export function startReversePoolBridge(input: {
   readonly delegationId: string;
   readonly vmHost: string;
   readonly sshUser: string;
+  readonly agentId?: string | undefined;
   readonly timeoutMs?: number | undefined;
   readonly sshBin?: string | undefined;
 }): Effect.Effect<{ readonly endpoint: string; readonly bridgePid: number }, Fault> {
@@ -1854,6 +1907,7 @@ export function startReversePoolBridge(input: {
             recordLifecycleEventBestEffort(input.stateDir, {
               eventType: "bridge_spawn",
               delegationId: input.delegationId,
+              ...(input.agentId ? { agentId: input.agentId } : {}),
               details: {
                 endpoint: parsed.endpoint,
                 bridgePid: parsed.bridgePid ?? child.pid ?? 0,
