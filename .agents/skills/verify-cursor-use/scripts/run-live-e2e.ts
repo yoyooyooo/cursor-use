@@ -378,11 +378,23 @@ function failCase(id: LiveE2eCase["id"], started: number, error: unknown, assert
   };
 }
 
+export function unwrapVmExecResult(res: CliResult): CliResult {
+  const innerStdout = typeof res.data?.stdout === "string" ? res.data.stdout : res.stdout;
+  const innerStderr = typeof res.data?.stderr === "string" ? res.data.stderr : res.stderr;
+  const innerExit = typeof res.data?.exitCode === "number" ? res.data.exitCode : res.exitCode;
+  return {
+    ...res,
+    exitCode: res.exitCode !== 0 ? res.exitCode : innerExit,
+    stdout: innerStdout,
+    stderr: innerStderr,
+  };
+}
+
 function vmExec(session: Session, script: string, timeoutMs = 60_000, allowNonZero = false): CliResult {
   const args = ["vm", "exec", "--name", session.vmName];
   if (allowNonZero) args.push("--allow-non-zero");
   args.push("--cmd", script);
-  return session.cu(args, timeoutMs);
+  return unwrapVmExecResult(session.cu(args, timeoutMs));
 }
 
 function safeProbeUrl(value: string | undefined): string {
@@ -904,7 +916,7 @@ function cleanupSession(session: Session): void {
     }
   }
   try { session.cu(["vm", "unpin", "--name", session.vmName], 60_000); } catch { /* best-effort */ }
-  try { session.cu(["vm", "down", "--name", session.vmName, "--allow-dirty"], 180_000); } catch { /* best-effort */ }
+  try { session.cu(["vm", "down", "--name", session.vmName, "--allow-dirty", "--archive"], 180_000); } catch { /* best-effort */ }
 }
 
 export async function runLiveE2e(input: {
