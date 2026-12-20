@@ -195,3 +195,11 @@ artifacts download 必须显式给 --output，父目录必须已存在。默认�
 `cursor-use quota` 在本地状态库维护双低成本额度条（`bar1` 与 `bar2`）断路器冷却态与跨进程共享令牌桶（默认 `240 req/min`、`4,800 req/hr`）；显式指定 `--tier cheap` / `--tier tiny`（或 `@cheap` / `@tiny`）时严禁越级回退至高价 `@worker` 模型，额度耗尽时返回 `QUOTA_EXHAUSTED`（静态模型冲突则返回不可重试的 `TIER_ESCALATION_BLOCKED`）。所有 `stderr` 错误统一携带 `schema: "v1"`、`error.retryable` 与 `hints`（可恢复场景按需附带可选字段 `nextCommand` 与 `pollAfterSec`）。
 
 agents result 省略 --run-id 时选择 latestRunId，并标为 latest-observed；它不代表首轮。artifact 和 git 信息属于 Agent，不能冒称某个 Run 的独立产物或提交。`emptyResult` 在 `result` 为 null 或空白文本时为 true；`ok:true` 且 `FINISHED` 并不表示任务已被接受。最终业务验收仍由调用方根据要求完成。
+
+## 0.9.0 扩展契约
+
+- 远端控制面转发：支持 `--host ssh://[user@]host[:port]`、`CURSOR_USE_HOST` 与 `config.json` 的 `host` 字段，优先级为 `--local > --host > CURSOR_USE_HOST > config.host > 本地`。转发时自动流式透传 `--prompt-file`，并对 `job submit --push` / `job pull --out` 使用临时中转目录并在结束时清理。
+- 热池委托 RPC：`cursor-use pool serve` 通过 stdio JSON-RPC 提供受限热池接口；配合 `--delegate-pool <N>`（可选 `--delegate-envs`、`--delegate-endpoint`）为父任务签发 `CURSOR_USE_POOL_TOKEN` 与 `CURSOR_USE_POOL_ENDPOINT`。SQLite `pool_delegations` 仅存哈希值不存原始 `cupd_` 令牌，支持滑动续期、跨租户拒绝（`POOL_DELEGATION_FORBIDDEN`）、配额上限拒绝（`POOL_DELEGATION_QUOTA_EXCEEDED`）与父任务释放级联回收。
+- 脏工作树守卫与持久化暂存：`vm down --archive` 检测未提交修改与未推送提交（含无远端 `git init` 仓库）并抛出 `VM_DIRTY_WORKTREE`；传入 `--save-bundle <dir>` 可导出可克隆的 `.bundle`、补丁与未提交文件归档。`job.ts` 将暂存目录持久化至 `$HOME/.cursor-use-jobs/$JOB_ID/stage`，打包失败时保留原文件并在 `job_result.json` 记录 `hasBundle: false` 与 `bundleError`。
+- 三系统 Windows 快速失败：识别 `parsedConfiguration.platform: "windows"`（`inboundSsh: false`）后，`pool acquire`、`vm ssh`、`vm exec`、`vm push` 与 `job submit --push` 确定性返回 `UNSUPPORTED` 与 `nextCommand`。瞬态 `GET` `NETWORK_ERROR` 自动重试 2 次，`POST` 零重试。
+- 人性化时长与分节 Skill：时长参数支持 `30m`、`2h`、`23h30m`、`3d` 与整数秒；`config.json` 支持 `quota.pools` 自定义分池规则；`cursor-use skill --section <vm-pool|jobs-artifacts|envs-models|recovery|all>` 按需输出精简手册（主文件 `SKILL.md <= 8000` 字节）。

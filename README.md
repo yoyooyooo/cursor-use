@@ -43,7 +43,10 @@ Cursor Cloud Agents already run in the cloud. A terminal still needs a way to:
 - Full Cloud Environment & secret lifecycle (`envs list/show/create/update/delete/history/builds/rebuild` and zero-argv `envs secrets list/set/delete`), PR targeting (`--pr`, mainline-guarded `--push-to-ref`), and role-based `modelRoles` (`@worker`, `@reviewer`, `@flash`, `:high`)
 - Per-run (`runs stream`) and cross-run (`agents stream`) SSE event streaming with bounded reconnects and `--after-event` / `--cursor` resume
 - Usage, cost `stats`, artifact listing, and artifact downloads that check size and SHA-256
-- A built-in CLI skill (`cursor-use skill` / `cursor-use skill --install`) locked to the installed binary version
+- Remote control-plane forwarding (`--host ssh://[user@]host[:port]`, `--local`, `CURSOR_USE_HOST`, `config.host`) with `--prompt-file` stdin streaming and auto-cleaned relay staging for `job submit --push` and `job pull --out`
+- Delegated warm-pool RPC (`cursor-use pool serve` + parent-bound `--delegate-pool <N>`) issuing scoped `CURSOR_USE_POOL_TOKEN` leases (zero raw tokens in SQLite, sliding auto-renewal, quota/tenant isolation, and cascade revocation on parent release)
+- Dirty-worktree & remote-less commit safety gate (`VM_DIRTY_WORKTREE` + `--save-bundle <dir>`), 3-OS Windows fast-fail (`UNSUPPORTED` + `nextCommand`), human durations (`30m`, `2h`, `23h30m`, `3d`), and custom `config.json` `quota.pools` circuit breakers
+- A built-in CLI skill (`cursor-use skill` / `cursor-use skill --section <vm-pool|jobs-artifacts|envs-models|recovery|all>` / `cursor-use skill --install`) locked to the installed binary version
 
 ## How it works
 
@@ -169,6 +172,7 @@ cursor-use skill --install --dest ~/.agents/skills --json
 - [CLI contract](docs/protocols/cli.md)
 - [Request recovery](docs/runbook/request-recovery.md)
 - [Documentation map](docs/README.md)
+- [Wire-Twin verification harness](.agents/skills/verify-cursor-use/SKILL.md)
 - [Changelog](CHANGELOG.md) | [中文变更记录](CHANGELOG.zh-CN.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)

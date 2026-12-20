@@ -6,6 +6,15 @@
 
 ## Unreleased
 
+## 0.9.0 - 2026-12-19
+
+- 新增远端控制面转发（`--host ssh://[user@]host[:port]`、`--local`、`CURSOR_USE_HOST`、`config.host`），支持 `--prompt-file` 标准输入流式传输、`job submit --push` 与 `job pull --out` 中转暂存与强清理。
+- 新增 `cursor-use pool serve` stdio JSON-RPC 服务与父任务绑定 `--delegate-pool <N>`（`--delegate-envs`、`--delegate-endpoint`），使受托云任务仅通过 `CURSOR_USE_POOL_TOKEN` 与 `CURSOR_USE_POOL_ENDPOINT` 申请/释放配额内子 VM，SQLite 不落盘原始 `cupd_` 令牌，支持滑动续期、跨租户隔离（`POOL_DELEGATION_FORBIDDEN` / `POOL_DELEGATION_QUOTA_EXCEEDED`）与父任务释放级联回收。
+- 新增 `vm down --archive` 脏工作树与无远端未推送提交守卫（`VM_DIRTY_WORKTREE`）及 `--save-bundle <dir>`（导出可克隆 `.bundle`、补丁与未提交文件归档），并将任务暂存路径持久化为 `$HOME/.cursor-use-jobs/$JOB_ID/stage` 防止打包失败丢数据。
+- 新增三系统 Windows 环境识别（`parsedConfiguration.platform: "windows"`、`inboundSsh: false`），对 `pool acquire`、`vm ssh/exec/push`、`job submit --push` 确定性快速失败并返回 `UNSUPPORTED` + `nextCommand`；同时对瞬态 `GET` `NETWORK_ERROR` 自动重试 2 次（`POST` 零重试）。
+- 新增人性化时长解析（`30m`、`2h`、`23h30m`、`3d`）、自定义 `config.json` `quota.pools` 分池及 `followUp`/`steer`/`jobResume` 额度断路器拦截，并将 `cursor-use skill` 精简为按需加载的 `--section <vm-pool|jobs-artifacts|envs-models|recovery|all>`（`SKILL.md <= 8000` 字节）。
+- 新增仓库内离线 Pstack Wire-Twin 验证技能（`.agents/skills/verify-cursor-use` 与 `test/verify-skill.test.ts`），零付费 API 调用覆盖 8 项端到端场景。
+
 ## 0.8.0 - 2026-12-19
 
 - 新增 `cursor-use quota`（`--reset`、`--bar bar1|bar2|all`、`--trip`、`--cooldown`）、双低成本额度条 SQLite 断路器（`bar1` 自家 `composer-*` 池与 `bar2` 非自家低成本 `haiku`/`luna`/`flash`/`mini` 池）、`--tier cheap|tiny|auto` 非越级硬护栏（严禁向高价 `@worker` 编码模型越级回退，耗尽时快速返回 `QUOTA_EXHAUSTED`），以及跨进程共享 SQLite 滑动窗口令牌桶（默认 `240 req/min`、`4,800 req/hr`）。

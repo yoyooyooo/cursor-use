@@ -36,7 +36,10 @@ Cursor Cloud Agents 已经在云端跑。终端这边还缺一套办法：
 - 完整云环境与密钥生命周期管理（`envs list/show/create/update/delete/history/builds/rebuild` 及零命令行明文泄露的 `envs secrets list/set/delete`）、PR 靶向（`--pr` 与主干保护 `--push-to-ref`）及角色别名 `modelRoles`（`@worker`、`@reviewer`、`@flash`、`:high`）
 - 单轮 `runs stream` 与跨轮 `agents stream` SSE 事件流，支持断线重连与 `--after-event` / `--cursor` 续读
 - 用量、`stats` 算力统计、产物列表，以及按大小和 SHA-256 校验的下载
-- 编译期内嵌于 CLI 与单文件二进制的同版 Agent Skill（`cursor-use skill` / `cursor-use skill --install`）
+- 远端控制面转发（`--host ssh://[user@]host[:port]`、`--local`、`CURSOR_USE_HOST`、`config.host`），支持 `--prompt-file` 标准输入流式传输与 `job submit --push` / `job pull --out` 自动清理中转暂存
+- 热池委托 RPC（`cursor-use pool serve` + 父任务绑定 `--delegate-pool <N>`），通过 `CURSOR_USE_POOL_TOKEN` 实现零原始令牌落盘、滑动续期、跨租户隔离与父任务释放级联回收
+- 脏工作树与无远端提交保护（`VM_DIRTY_WORKTREE` + `--save-bundle <dir>`）、三系统 Windows 快速失败（`UNSUPPORTED` + `nextCommand`）、人性化时长（`30m`、`2h`、`23h30m`、`3d`）及自定义 `quota.pools` 额度断路器
+- 编译期内嵌于 CLI 与单文件二进制的同版 Agent Skill（`cursor-use skill` / `cursor-use skill --section <vm-pool|jobs-artifacts|envs-models|recovery|all>` / `cursor-use skill --install`）
 
 ## 工作原理
 

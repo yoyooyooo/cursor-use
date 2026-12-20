@@ -6,6 +6,15 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.9.0 - 2026-12-19
+
+- Add remote control-plane forwarding (`--host ssh://[user@]host[:port]`, `--local`, `CURSOR_USE_HOST`, `config.host`) with `--prompt-file` stdin streaming, automatic relay staging for `job submit --push` and `job pull --out`, and guaranteed relay cleanup.
+- Add `cursor-use pool serve` JSON-RPC over stdio and parent-bound `--delegate-pool <N>` (`--delegate-envs`, `--delegate-endpoint`) so delegated cloud jobs acquire/release bounded child VMs via `CURSOR_USE_POOL_TOKEN` + `CURSOR_USE_POOL_ENDPOINT` with zero raw `cupd_` tokens in SQLite, sliding auto-renewal, cross-tenant isolation (`POOL_DELEGATION_FORBIDDEN` / `POOL_DELEGATION_QUOTA_EXCEEDED`), and parent-release cascade revocation.
+- Add dirty-worktree and remote-less unpushed-commit protection on `vm down --archive` (`VM_DIRTY_WORKTREE`) with `--save-bundle <dir>` exporting a clonable `.bundle` plus uncommitted tarball and patch, and persistent `$HOME/.cursor-use-jobs/$JOB_ID/stage` zero-data-loss job staging.
+- Add 3-OS Windows environment support (`parsedConfiguration.platform: "windows"`, `inboundSsh: false`) with deterministic `UNSUPPORTED` + `nextCommand` fast-fail on SSH/pool commands (`pool acquire`, `vm ssh/exec/push`, `job submit --push`), plus bounded transient `GET` `NETWORK_ERROR` retries (`2` retries, `0` on `POST`).
+- Add compound human duration parsing (`30m`, `2h`, `23h30m`, `3d`), custom `config.json` `quota.pools` classification with circuit-breaker checks on `followUp`/`steer`/`jobResume`, and token-slimmed progressive `cursor-use skill --section <vm-pool|jobs-artifacts|envs-models|recovery|all>` (`SKILL.md <= 8000` bytes).
+- Add repo-local offline Pstack Wire-Twin verification harness (`.agents/skills/verify-cursor-use`, `test/verify-skill.test.ts`) proving 8 end-to-end scenarios against local HTTP, S3, SQLite, git, and fake-SSH twins.
+
 ## 0.8.0 - 2026-12-19
 
 - Add `cursor-use quota` (`--reset`, `--bar bar1|bar2|all`, `--trip`, `--cooldown`), dual low-cost quota-bar SQLite circuit breakers (`bar1` proprietary `composer-*` vs. `bar2` non-proprietary low-cost `haiku`/`luna`/`flash`/`mini`), `--tier cheap|tiny|auto` strict non-escalation guard (never falling back to high-cost `@worker` coding models; emits `QUOTA_EXHAUSTED`), and a cross-process shared SQLite sliding-window Cloud API token bucket (`240 req/min`, `4,800 req/hr`).
