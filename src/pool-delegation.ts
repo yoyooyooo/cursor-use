@@ -645,7 +645,7 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
         ).get();
         if (hasLeasesTbl) {
           const row = db.query<{ cnt: number }, [string, number]>(
-            "SELECT COUNT(*) AS cnt FROM pool_leases WHERE owner_id = ? AND state = 'ACTIVE' AND expires_at_ms > ?",
+            "SELECT COUNT(*) AS cnt FROM pool_leases WHERE owner_id = ? AND released_at_ms IS NULL AND expires_at_ms > ?",
           ).get(input.ownerId, nowMs);
           sqlActive = row?.cnt ?? 0;
         }
@@ -1091,7 +1091,7 @@ export function handlePoolRpcRequest<R = never>(
       if (activeRes._tag === "Failure") {
         return { ok: false, error: { code: activeRes.failure.code, message: activeRes.failure.message } } satisfies PoolRpcResponse;
       }
-      const rsvRes = yield* Effect.result(store.reserveQuota({
+      const rsvRes = yield* Effect.result(dlgStore.reserveQuota({
         delegationId: delegation.delegationId,
         ownerId: delegation.ownerId,
         maxVms: delegation.maxVms,
@@ -1124,7 +1124,7 @@ export function handlePoolRpcRequest<R = never>(
           keepSimulator: params.keepSimulator === true,
           requestId: typeof params.requestId === "string" ? params.requestId : undefined,
         }).pipe(
-          Effect.ensuring(Effect.ignore(store.releaseQuotaReservation(reservationId))),
+          Effect.ensuring(Effect.ignore(dlgStore.releaseQuotaReservation(reservationId))),
         ),
       );
       if (acqRes._tag === "Failure") {
