@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+## 0.9.2 - 2026-12-20
+
+- 云端 VM 内委托池心跳守护进程改用 `close_fds=True, start_new_session=True`（及 `3>&-..9>&-` POSIX 兜底）完全关闭继承描述符并在 SSH `-R` 反向桥中显式禁用 `ControlMaster`，避免 Tailscale SSH 会话因后台进程持有额外描述符而等待超时。
+- 修复 Windows `job submit` 工作负载脚本对 PowerShell 5.1 只读自动变量 `$HOME` 的赋值错误（改为仅在缺失时补充 `$env:HOME`）。
+
 ## 0.9.1 - 2026-12-20
 
 - 为 `vm up --delegate-pool` 与 `pool acquire --delegate-pool` 默认启用零密钥 SSH `-R` 回环反向 RPC 桥接（`--delegate-endpoint reverse`，通过 `tcp://127.0.0.1:<port>` 承载 `cursor-use.pool.rpc.v1` 并在 `revokeForParent` 时自动回收桥接守护进程），无需向云端 VM 开放指向控制面主机的入站 SSH 权限。

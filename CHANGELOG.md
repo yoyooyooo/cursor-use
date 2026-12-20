@@ -6,6 +6,11 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.9.2 - 2026-12-20
+
+- Detach the in-VM delegated pool heartbeat daemon with `close_fds=True, start_new_session=True` (and `3>&-..9>&-` POSIX fallback) plus `ControlMaster=no` on SSH `-R` bridge tunnels so Tailscale SSH sessions return immediately without holding inherited session descriptors open.
+- Avoid assigning to PowerShell 5.1's read-only automatic `$HOME` variable inside Windows `job submit` workloads (`if (-not $env:HOME) { $env:HOME = ... }`).
+
 ## 0.9.1 - 2026-12-20
 
 - Add zero-key SSH `-R` reverse loopback RPC bridging (`--delegate-endpoint reverse`, automatic default for `vm up --delegate-pool` and `pool acquire --delegate-pool`, speaking `cursor-use.pool.rpc.v1` over `tcp://127.0.0.1:<port>`) with automatic daemon teardown on `revokeForParent` so delegated parent VMs operate without inbound SSH access to the control-plane hub.

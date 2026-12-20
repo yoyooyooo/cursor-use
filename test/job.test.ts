@@ -417,6 +417,8 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
     expect(ps1).toContain("'''@ ; Write-Output \"escaped-here-end\"'");
     expect(ps1).toContain('if ($StagedSources.Count -gt 0)');
     expect(ps1).not.toContain('""""$WorkScript""""');
+    expect(ps1).not.toContain("$HOME = ");
+    expect(ps1).toContain("if (-not $env:HOME)");
 
     const prompt = buildWindowsSingleTurnJobPrompt(ps1);
     expect(prompt).toContain("```powershell");
