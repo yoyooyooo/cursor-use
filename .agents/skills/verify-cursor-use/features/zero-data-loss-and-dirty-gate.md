@@ -24,7 +24,7 @@ The refusal is the success condition for the gate. Adding `--allow-dirty` to mak
 
 Offline: `twin-02-job-persistent-staging-zero-data-loss` runs the generated entrypoint with a `>1 MiB` artifact and a fake `cursor-use` / `python3` that fail the bundle step. `twin-03-dirty-worktree-gate-and-save-bundle` uses real `git` in a temp repository with one unpushed commit and a dirty file.
 
-There is no live case. `run-live-e2e.ts` does not archive a VM and does not push a repository. Do not treat `E2E-D`'s `--allow-dirty` cleanup as a proof of the gate. That flag is only there so teardown of the harness VM cannot be blocked by an unrelated dirty tree.
+There is no live case. `run-live-e2e.ts` does not push a repository, and its teardown passes `--allow-dirty --archive`. Do not treat `cleanupSession`'s `--allow-dirty` teardown as a proof of the gate. That flag is only there so teardown of the harness VM cannot be blocked by an unrelated dirty tree.
 
 ## Gotchas
 
