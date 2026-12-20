@@ -138,26 +138,39 @@ export function runTask(input: RunTaskInput) {
       };
     }
 
-    const launched = yield* launch(effectiveLaunch);
-    const receipt = launched.receipt;
-    const agentId = receipt.agentId;
-    const runId = receipt.runId;
-    const revokeRunDelegation = () =>
+    const revokeRunDelegation = (knownAgentId?: string) =>
       delegationInfo
         ? Effect.gen(function* () {
             const [poolMod, vmMod] = yield* Effect.promise(() =>
               Promise.all([import("./pool.ts"), import("./vm.ts")]),
             );
             yield* poolMod.cascadeRevokeDelegationsForParent({
-              parentAgentId: agentId,
+              delegationId: delegationInfo.delegationId,
+              parentAgentId: knownAgentId,
               parentLeaseId: input.launch.requestId,
               stateDir: defaultStateDir(),
             }).pipe(Effect.provide(vmMod.VmTransportLive));
           })
         : Effect.void;
 
+    const launched = yield* launch(effectiveLaunch).pipe(
+      Effect.onError(() => Effect.ignore(revokeRunDelegation())),
+    );
+    const receipt = launched.receipt;
+    const agentId = receipt.agentId;
+    const runId = receipt.runId;
+    if (delegationInfo && agentId) {
+      yield* Effect.ignore(
+        makePoolDelegationStore(defaultStateDir()).bindParent({
+          delegationId: delegationInfo.delegationId,
+          parentAgentId: agentId,
+          parentLeaseId: input.launch.requestId,
+        }),
+      );
+    }
+
     if (!runId) {
-      yield* revokeRunDelegation();
+      yield* revokeRunDelegation(agentId);
       return yield* Effect.fail(new Fault({
         code: "OUTCOME_UNKNOWN",
         message: "Launch receipt has no confirmed runId yet; reconcile before waiting.",
@@ -169,7 +182,7 @@ export function runTask(input: RunTaskInput) {
       Effect.gen(function* () {
         yield* waitRun(agentId, runId, input.timeoutSeconds ?? 900, input.intervalSeconds ?? 5);
       }),
-      revokeRunDelegation(),
+      revokeRunDelegation(agentId),
     );
     const summary = yield* agentResult(agentId, runId);
     if (!input.allowEmptyResult && summary.emptyResult) {
