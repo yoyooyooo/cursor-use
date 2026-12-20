@@ -26,8 +26,8 @@ import {
   type DelegationPublicInfo,
   type ValidatedDelegationSpec,
 } from "./pool-delegation.ts";
-// Static import: a bun --compile binary cannot resolve dynamic import("./pool.ts") from /$bunfs.
-import { poolComplete } from "./pool.ts";
+// Static imports: a bun --compile binary cannot resolve a runtime relative import of pool.ts from /$bunfs.
+import { cascadeRevokeDelegationsForParent, poolComplete } from "./pool.ts";
 import { recordLifecycleEventBestEffort } from "./trace.ts";
 
 export const VM_LEASE_JSON_PATH = "/tmp/cursor-use-lease.json";
@@ -4025,8 +4025,7 @@ export function vmDown(options: VmDownOptions) {
         () => [] as const,
       );
       if (activeForParent.length > 0) {
-        const poolMod = yield* Effect.promise(() => import("./pool.ts"));
-        const cascaded = yield* poolMod.cascadeRevokeDelegationsForParent({
+        const cascaded = yield* cascadeRevokeDelegationsForParent({
           parentAgentId: target.agentId,
           stateDir: dlgStateDir,
         });

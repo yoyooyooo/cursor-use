@@ -18,7 +18,9 @@ import {
   validateDelegatePoolOptions,
   type DelegationPublicInfo,
 } from "./pool-delegation.ts";
+import { cascadeRevokeDelegationsForParent } from "./pool.ts";
 import { defaultStateDir } from "./quota.ts";
+import { VmTransportLive } from "./vm.ts";
 
 export type RunTaskInput = {
   readonly launch: LaunchInput;
@@ -141,15 +143,12 @@ export function runTask(input: RunTaskInput) {
     const revokeRunDelegation = (knownAgentId?: string) =>
       delegationInfo
         ? Effect.gen(function* () {
-            const [poolMod, vmMod] = yield* Effect.promise(() =>
-              Promise.all([import("./pool.ts"), import("./vm.ts")]),
-            );
-            yield* poolMod.cascadeRevokeDelegationsForParent({
+            yield* cascadeRevokeDelegationsForParent({
               delegationId: delegationInfo.delegationId,
               parentAgentId: knownAgentId,
               parentLeaseId: input.launch.requestId,
               stateDir: defaultStateDir(),
-            }).pipe(Effect.provide(vmMod.VmTransportLive));
+            }).pipe(Effect.provide(VmTransportLive));
           })
         : Effect.void;
 
