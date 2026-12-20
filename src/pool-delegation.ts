@@ -783,8 +783,11 @@ export function buildPoolDelegationInjectScript(options: {
       "done",
       "__CU_HB_EOF__",
       'chmod 0700 "$HB_SCRIPT"',
-      'nohup "$HB_SCRIPT" "$ENV_FILE" >/dev/null 2>&1 < /dev/null &',
-      'printf \'%s\\n\' "$!" > "$HB_PID_FILE"',
+      'if command -v python3 >/dev/null 2>&1; then',
+      '  python3 -c \'import subprocess, sys; p = subprocess.Popen([sys.argv[1], sys.argv[2]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True); print(p.pid)\' "$HB_SCRIPT" "$ENV_FILE" > "$HB_PID_FILE"',
+      "else",
+      '  (nohup "$HB_SCRIPT" "$ENV_FILE" </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- & printf \'%s\\n\' "$!" > "$HB_PID_FILE")',
+      "fi",
       'chmod 0600 "$HB_PID_FILE"',
     );
   }
@@ -1652,6 +1655,8 @@ export function servePoolReverseBridge<R = never>(
             const sshArgs = [
               "-T",
               "-o", "BatchMode=yes",
+              "-o", "ControlMaster=no",
+              "-o", "ControlPath=none",
               "-o", "ExitOnForwardFailure=yes",
               "-o", "ConnectTimeout=10",
               "-o", "ServerAliveInterval=20",

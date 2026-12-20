@@ -146,6 +146,7 @@ describe("pool-delegation (AH-1693 Slice B)", () => {
     expect(script).toContain("chmod 0600");
     expect(script).toContain("CURSOR_USE_POOL_TOKEN");
     expect(script).toContain("CURSOR_USE_POOL_ENDPOINT");
+    expect(script).toContain("close_fds=True, start_new_session=True");
     expect(script).not.toContain("CURSOR_API_KEY");
   });
 

@@ -916,7 +916,7 @@ export function buildWindowsSingleTurnEntrypointScript(input: EntrypointBuildInp
     '$ErrorActionPreference = "Stop"',
     '$ProgressPreference = "SilentlyContinue"',
     'Remove-Item Env:\\CURSOR_API_KEY -ErrorAction SilentlyContinue',
-    '$HOME = if ($env:USERPROFILE) { $env:USERPROFILE } else { [Environment]::GetFolderPath("UserProfile") }',
+    'if (-not $env:HOME) { $env:HOME = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME } }',
     '$CURSOR_JOB_ID = $env:CURSOR_JOB_ID',
     '$CURSOR_JOB_EPOCH = $env:CURSOR_JOB_EPOCH',
     '$CURSOR_JOB_MAX_EPOCHS = $env:CURSOR_JOB_MAX_EPOCHS',
