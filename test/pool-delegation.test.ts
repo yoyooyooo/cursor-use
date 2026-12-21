@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { Effect, Layer } from "effect";
+import { Clock, Effect, Layer } from "effect";
 import { ArtifactDownloader } from "../src/modules/artifacts/download.ts";
 import { CursorApi } from "../src/platform/cursor-api.ts";
 import {
@@ -529,7 +529,7 @@ describe("pool-delegation (AH-1693 Slice B)", () => {
       ...deps,
       acquire: (opts) =>
         Effect.gen(function* () {
-          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 40)));
+          yield* Effect.sleep("40 millis");
           slowAcquireCount += opts.max ?? opts.min;
           return {
             schema: "v1" as const,
@@ -638,10 +638,14 @@ sleep 30
       }).pipe(Effect.provide(layers)),
     );
 
-    const deadline = Date.now() + 8_000;
-    while (!existsSync(readyFile) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 40));
-    }
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const deadline = (yield* Clock.currentTimeMillis) + 8_000;
+        while (!existsSync(readyFile) && (yield* Clock.currentTimeMillis) < deadline) {
+          yield* Effect.sleep("40 millis");
+        }
+      }),
+    );
     expect(existsSync(readyFile)).toBe(true);
     const readyMeta = JSON.parse(readFileSync(readyFile, "utf8")) as { ok: boolean; localPort: number; endpoint: string };
     expect(readyMeta.ok).toBe(true);

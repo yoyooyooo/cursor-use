@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { Context, Effect, Layer, Option, Schema } from "effect";
+import { currentIsoTimestamp } from "../kernel/clock.ts";
 import { Fault } from "../kernel/errors.ts";
 import { resolveDefaultStateDir, resolveStateDbTarget, StateDb, type StateDbService } from "./sqlite.ts";
 
@@ -168,33 +169,40 @@ export function makeReceiptStore(target: string | StateDbService = resolveDefaul
       return existing;
     }).immediate()),
     get: (id) => using((db) => get(db, id)),
-    claim: (id) => using((db) => db.transaction(() => {
-      const receipt = get(db, id);
-      if (receipt.state !== "prepared") return false;
-      save(db, { ...receipt, state: "dispatching", updatedAt: new Date().toISOString() });
-      return true;
-    }).immediate()),
-    update: (id, patch) => using((db) => db.transaction(() => {
-      const current = get(db, id);
-      // A late timeout or a weaker observation cannot erase an accepted submission.
-      if (current.state === "submitted") {
-        if (patch.agentId && patch.agentId !== current.agentId) {
-          throw new Fault({ code: "RECEIPT_CONFLICT", message: "A submitted receipt cannot change its agent ID." });
-        }
-        if (patch.state !== "submitted") return current;
-        const rank = (attribution: Receipt["runAttribution"]) => attribution === "latest-observed" ? 1 : attribution === "operator-selected" ? 2 : 3;
-        if (patch.runAttribution && rank(patch.runAttribution) < rank(current.runAttribution)) return current;
-        if (current.runId && patch.runId && current.runId !== patch.runId) {
-          if (rank(current.runAttribution) === 3) throw new Fault({ code: "RECEIPT_CONFLICT", message: "A confirmed run cannot be replaced by a different run." });
-          if (rank(patch.runAttribution) <= rank(current.runAttribution)) return current;
-        }
-      }
-      return save(db, { ...current, ...patch, updatedAt: new Date().toISOString() });
-    }).immediate()),
-    recordTelemetryByAgent: (agentId, runId, patch) => using((db) => db.transaction(() => {
-      const rows = db.query<{ data: string }, []>("SELECT data FROM receipts WHERE state = 'submitted' ORDER BY rowid DESC").all();
-      let updatedCount = 0;
-      const now = new Date().toISOString();
+    claim: (id) =>
+      Effect.flatMap(currentIsoTimestamp, (nowIso) =>
+        using((db) => db.transaction(() => {
+          const receipt = get(db, id);
+          if (receipt.state !== "prepared") return false;
+          save(db, { ...receipt, state: "dispatching", updatedAt: nowIso });
+          return true;
+        }).immediate()),
+      ),
+    update: (id, patch) =>
+      Effect.flatMap(currentIsoTimestamp, (nowIso) =>
+        using((db) => db.transaction(() => {
+          const current = get(db, id);
+          // A late timeout or a weaker observation cannot erase an accepted submission.
+          if (current.state === "submitted") {
+            if (patch.agentId && patch.agentId !== current.agentId) {
+              throw new Fault({ code: "RECEIPT_CONFLICT", message: "A submitted receipt cannot change its agent ID." });
+            }
+            if (patch.state !== "submitted") return current;
+            const rank = (attribution: Receipt["runAttribution"]) => attribution === "latest-observed" ? 1 : attribution === "operator-selected" ? 2 : 3;
+            if (patch.runAttribution && rank(patch.runAttribution) < rank(current.runAttribution)) return current;
+            if (current.runId && patch.runId && current.runId !== patch.runId) {
+              if (rank(current.runAttribution) === 3) throw new Fault({ code: "RECEIPT_CONFLICT", message: "A confirmed run cannot be replaced by a different run." });
+              if (rank(patch.runAttribution) <= rank(current.runAttribution)) return current;
+            }
+          }
+          return save(db, { ...current, ...patch, updatedAt: nowIso });
+        }).immediate()),
+      ),
+    recordTelemetryByAgent: (agentId, runId, patch) =>
+      Effect.flatMap(currentIsoTimestamp, (now) =>
+        using((db) => db.transaction(() => {
+          const rows = db.query<{ data: string }, []>("SELECT data FROM receipts WHERE state = 'submitted' ORDER BY rowid DESC").all();
+          let updatedCount = 0;
       for (const row of rows) {
         const current = parse(row);
         if (current.agentId !== agentId) continue;
@@ -216,11 +224,13 @@ export function makeReceiptStore(target: string | StateDbService = resolveDefaul
         updatedCount++;
       }
       return updatedCount;
-    }).immediate()),
-    recordVmByAgent: (agentId, vm) => using((db) => db.transaction(() => {
-      const rows = db.query<{ data: string }, []>("SELECT data FROM receipts WHERE state = 'submitted' ORDER BY rowid DESC").all();
-      let updatedCount = 0;
-      const now = new Date().toISOString();
+        }).immediate()),
+      ),
+    recordVmByAgent: (agentId, vm) =>
+      Effect.flatMap(currentIsoTimestamp, (now) =>
+        using((db) => db.transaction(() => {
+          const rows = db.query<{ data: string }, []>("SELECT data FROM receipts WHERE state = 'submitted' ORDER BY rowid DESC").all();
+          let updatedCount = 0;
       for (const row of rows) {
         const current = parse(row);
         if (current.agentId !== agentId) continue;
@@ -244,24 +254,27 @@ export function makeReceiptStore(target: string | StateDbService = resolveDefaul
         updatedCount++;
       }
       return updatedCount;
-    }).immediate()),
+        }).immediate()),
+      ),
     list: () => using((db) => db.query<{ data: string }, []>("SELECT data FROM receipts ORDER BY rowid DESC").all().map(parse)),
-    upsertPin: (pin) => using((db) => db.transaction(() => {
-      if (pin.status === "active" && pin.vmName) {
-        const now = new Date().toISOString();
-        for (const existing of queryPins(db, true)) {
-          if (existing.vmName === pin.vmName && existing.agentId !== pin.agentId) {
-            writePin(db, {
-              ...existing,
-              status: "unpinned",
-              unpinReason: "superseded-by-name",
-              updatedAt: now,
-            });
+    upsertPin: (pin) =>
+      Effect.flatMap(currentIsoTimestamp, (now) =>
+        using((db) => db.transaction(() => {
+          if (pin.status === "active" && pin.vmName) {
+            for (const existing of queryPins(db, true)) {
+              if (existing.vmName === pin.vmName && existing.agentId !== pin.agentId) {
+                writePin(db, {
+                  ...existing,
+                  status: "unpinned",
+                  unpinReason: "superseded-by-name",
+                  updatedAt: now,
+                });
+              }
+            }
           }
-        }
-      }
-      return writePin(db, pin);
-    }).immediate()),
+          return writePin(db, pin);
+        }).immediate()),
+      ),
     getPin: (agentId) => using((db) => {
       const row = db.query<{ data: string }, [string]>("SELECT data FROM vm_pins WHERE agent_id = ?").get(agentId);
       return row ? parsePin(row) : undefined;
@@ -270,8 +283,9 @@ export function makeReceiptStore(target: string | StateDbService = resolveDefaul
     listActivePinnedVmIds: () => using((db) =>
       db.query<{ agent_id: string }, []>("SELECT agent_id FROM vm_pins WHERE status = 'active' ORDER BY rowid ASC").all().map((row) => row.agent_id),
     ),
-    unpin: (selector) => using((db) => db.transaction(() => {
-      const now = new Date().toISOString();
+    unpin: (selector) =>
+      Effect.flatMap(currentIsoTimestamp, (now) =>
+        using((db) => db.transaction(() => {
       const targetStatus = selector.status ?? "unpinned";
       return queryPins(db, true)
         .filter((pin) => {
@@ -289,7 +303,8 @@ export function makeReceiptStore(target: string | StateDbService = resolveDefaul
           updatedAt: now,
           ...(selector.reason ? { unpinReason: selector.reason } : {}),
         }));
-    }).immediate()),
+        }).immediate()),
+      ),
   };
 }
 

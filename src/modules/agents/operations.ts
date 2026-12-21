@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Clock, Effect, Option, Schema } from "effect";
 import { CursorApi, type Method } from "../../platform/cursor-api.ts";
+import { currentIsoTimestamp, formatIsoTimestamp, liveClockMillisSync } from "../../kernel/clock.ts";
 import { assertInput, Fault, FOLLOW_UP_BUSY_NEXT_STEP, updateFault, validate, validateAgentId, validateRunId } from "../../kernel/errors.ts";
 import { ReceiptStore, type Receipt, type ReceiptUsage } from "../../platform/receipts.ts";
 import * as S from "../../kernel/schemas.ts";
@@ -65,8 +66,18 @@ const agentPath = (id: string) => `/v1/agents/${encodeURIComponent(id)}`;
 const runPath = (agentId: string, runId: string) => `${agentPath(agentId)}/runs/${encodeURIComponent(runId)}`;
 
 export const whoami = () => request("GET", "/v1/me", S.Me);
-export const models = () => request("GET", "/v1/models", S.Models).pipe(Effect.map(data => ({ ...data, source: "authoritative", observedAt: new Date().toISOString(), complete: true })));
-export const repositories = () => request("GET", "/v1/repositories", S.Repositories).pipe(Effect.map(data => ({ ...data, source: "authoritative", observedAt: new Date().toISOString(), complete: true })));
+export const models = () =>
+  Effect.gen(function* () {
+    const data = yield* request("GET", "/v1/models", S.Models);
+    const observedAt = yield* currentIsoTimestamp;
+    return { ...data, source: "authoritative", observedAt, complete: true };
+  });
+export const repositories = () =>
+  Effect.gen(function* () {
+    const data = yield* request("GET", "/v1/repositories", S.Repositories);
+    const observedAt = yield* currentIsoTimestamp;
+    return { ...data, source: "authoritative", observedAt, complete: true };
+  });
 
 export const capabilities = {
   provider: "Cursor Cloud Agents v1",
@@ -189,7 +200,8 @@ function collectPages<A extends { id: string }>(
       if (next && seen.has(next)) return yield* Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: "Cursor repeated a pagination cursor.", details: { pages, nextCursor: next } }));
       if (next) seen.add(next);
     } while (options.all && next && pages < maxPages);
-    return { items: [...items.values()], ...(next ? { nextCursor: next } : {}), pages, hasMore: Boolean(next), complete: !cursor && !next, truncated: Boolean(options.all && next), snapshot: false, source: "authoritative", observedAt: new Date().toISOString() };
+    const observedAt = yield* currentIsoTimestamp;
+    return { items: [...items.values()], ...(next ? { nextCursor: next } : {}), pages, hasMore: Boolean(next), complete: !cursor && !next, truncated: Boolean(options.all && next), snapshot: false, source: "authoritative", observedAt };
   });
 }
 
@@ -234,10 +246,11 @@ function newReceipt(input: {
   baselineRunId?: string | undefined;
   expectedRepos?: Receipt["expectedRepos"];
   scratch?: boolean | undefined;
+  nowIso?: string | undefined;
 }): Receipt {
   const requestId = input.requestId ?? randomUUID();
   assertInput(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(requestId), "Request ID must be 1-128 simple identifier characters.");
-  const now = new Date().toISOString();
+  const now = input.nowIso ?? formatIsoTimestamp(liveClockMillisSync());
   return {
     requestId,
     operation: input.operation,
@@ -381,6 +394,7 @@ export const launch = Effect.fn("agents.launch")(function* (input: LaunchInput) 
       ? { ...body, modelSelection: { requested: initialPlan.requested, candidates: initialPlan.candidates } }
       : body;
     const me = yield* whoami();
+    const nowIso = yield* currentIsoTimestamp;
     const candidate = yield* validate(() => newReceipt({
       requestId: input.requestId,
       operation: "launch",
@@ -391,6 +405,7 @@ export const launch = Effect.fn("agents.launch")(function* (input: LaunchInput) 
       environmentName: input.env,
       scratch: input.scratch,
       expectedRepos: body.repos as Receipt["expectedRepos"],
+      nowIso,
     }));
     const existing = yield* existingReceipt(candidate);
     if (existing && existing.state !== "prepared") return yield* reconcileReceipt(existing);
@@ -460,7 +475,7 @@ export const launch = Effect.fn("agents.launch")(function* (input: LaunchInput) 
             agentId: `bc-${randomUUID()}`,
           });
         }
-        const attemptStartedMs = Date.now();
+        const attemptStartedMs = yield* Clock.currentTimeMillis;
         const outcome = yield* Effect.result(attemptChoice(currentChoice, receipt));
         if (outcome._tag === "Success") {
           chosenModelId = outcome.success.resolvedModelId;
@@ -666,7 +681,8 @@ export const followUp = Effect.fn("agents.followUp")(function* (input: FollowUpI
     const quotaOpt = yield* Effect.serviceOption(QuotaStore);
     const body = { prompt: { text: input.prompt }, ...(input.mode ? { mode: input.mode } : {}) };
     const me = yield* whoami();
-    const candidate = yield* validate(() => newReceipt({ requestId: input.requestId, operation: "follow-up", account: String(me.userId), agentId: input.agentId, fingerprintPayload: body }));
+    const nowIso = yield* currentIsoTimestamp;
+    const candidate = yield* validate(() => newReceipt({ requestId: input.requestId, operation: "follow-up", account: String(me.userId), agentId: input.agentId, fingerprintPayload: body, nowIso }));
     const existing = yield* existingReceipt(candidate);
     if (existing && existing.state !== "prepared") return yield* reconcileReceipt(existing);
     yield* checkQuotaCircuitBreaker(quotaOpt, "follow-up");
@@ -699,12 +715,14 @@ export const steer = Effect.fn("agents.steer")(function* (input: SteerInput) {
     const quotaOpt = yield* Effect.serviceOption(QuotaStore);
     const body = { prompt: { text: input.prompt }, delivery: "steer" as const };
     const me = yield* whoami();
+    const nowIso = yield* currentIsoTimestamp;
     const candidate = yield* validate(() => newReceipt({
       requestId: input.requestId,
       operation: "steer",
       account: String(me.userId),
       agentId: input.agentId,
       fingerprintPayload: body,
+      nowIso,
     }));
     const existing = yield* existingReceipt(candidate);
     if (existing && existing.state !== "prepared") return yield* reconcileReceipt(existing);
@@ -975,7 +993,7 @@ export function stats(options: StatsOptions = {}) {
       assertInput(Number.isInteger(days) && days >= 1 && days <= 3650, "days must be an integer between 1 and 3650.");
       assertInput(Number.isInteger(limit) && limit >= 1 && limit <= 100, "limit must be an integer between 1 and 100.");
     });
-    const cutoffMs = Date.now() - days * 86_400_000;
+    const cutoffMs = (yield* Clock.currentTimeMillis) - days * 86_400_000;
     const store = yield* ReceiptStore;
     const allReceipts = yield* store.list();
     const windowReceipts = allReceipts.filter((r) => {

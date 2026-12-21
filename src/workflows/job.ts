@@ -13,6 +13,12 @@ import { join, relative, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { Clock, Context, Effect, Layer, Option, Schema } from "effect";
 import {
+  currentEpochSeconds,
+  currentIsoTimestamp,
+  liveClockEpochSecondsSync,
+  liveClockMillisSync,
+} from "../kernel/clock.ts";
+import {
   buildDelegationEnvSnippetForPrompt,
   resolvePoolDelegationStore,
   validateDelegatePoolOptions,
@@ -151,8 +157,8 @@ export function parseDurationSeconds(raw: string | number | undefined, flagName 
   return seconds;
 }
 
-export function mintJobId(): string {
-  return `job_${Date.now().toString(36)}${randomBytes(4).toString("hex")}`;
+export function mintJobId(nowMs = liveClockMillisSync()): string {
+  return `job_${nowMs.toString(36)}${randomBytes(4).toString("hex")}`;
 }
 
 export function mintEpochFence(epoch: number): string {
@@ -284,8 +290,10 @@ export function makeJobStore(target: string | StateDbService = defaultStateDir()
       return decodeRow(row);
     }),
 
-    update: (jobId, patch, allowedFrom) => using((db) => db.transaction(() => {
-      const row = db.query<JobRow, [string]>("SELECT * FROM jobs WHERE job_id = ?").get(jobId);
+    update: (jobId, patch, allowedFrom) =>
+      Effect.flatMap(currentIsoTimestamp, (nowIso) =>
+        using((db) => db.transaction(() => {
+          const row = db.query<JobRow, [string]>("SELECT * FROM jobs WHERE job_id = ?").get(jobId);
       if (!row) throw new Fault({ code: "JOB_NOT_FOUND", message: `Job "${jobId}" was not found in local ledger.` });
       const current = decodeRow(row);
       if (allowedFrom && !allowedFrom.includes(current.state)) {
@@ -303,7 +311,7 @@ export function makeJobStore(target: string | StateDbService = defaultStateDir()
           details: { jobId, from: current.state, to: nextState },
         });
       }
-      const updatedAt = patch.updatedAt ?? new Date().toISOString();
+      const updatedAt = patch.updatedAt ?? nowIso;
       const hasExplicitErrorKey = Object.prototype.hasOwnProperty.call(patch, "error");
       const nextError = hasExplicitErrorKey
         ? (patch.error !== undefined ? redact(patch.error) : undefined)
@@ -335,7 +343,8 @@ export function makeJobStore(target: string | StateDbService = defaultStateDir()
         jobId,
       );
       return merged;
-    }).immediate()),
+        }).immediate()),
+      ),
 
     list: (options = {}) => using((db) => {
       const limit = options.limit ?? 50;
@@ -355,7 +364,10 @@ export const JobStoreLive: Layer.Layer<JobStore> = Layer.effect(
   }),
 );
 
-function packInlinePushDirectory(srcDir: string): { readonly base64TarGz: string; readonly rawBytes: number } | null {
+function packInlinePushDirectory(
+  srcDir: string,
+  nowEpoch = liveClockEpochSecondsSync(),
+): { readonly base64TarGz: string; readonly rawBytes: number } | null {
   const target = resolve(srcDir);
   const info = lstatSync(target);
   assertInput(!info.isSymbolicLink() && info.isDirectory(), "--push must point to a regular directory, not a file or symlink.");
@@ -387,7 +399,7 @@ function packInlinePushDirectory(srcDir: string): { readonly base64TarGz: string
 
   const blocks: Uint8Array[] = [];
   const enc = new TextEncoder();
-  const nowOct = Math.floor(Date.now() / 1000).toString(8).padStart(11, "0");
+  const nowOct = Math.max(0, Math.trunc(nowEpoch)).toString(8).padStart(11, "0");
   const writeOct = (buf: Uint8Array, off: number, len: number, val: number) => {
     const s = Math.max(0, Math.trunc(val)).toString(8).padStart(len - 1, "0");
     for (let i = 0; i < len - 1 && i < s.length; i++) buf[off + i] = s.charCodeAt(i);
@@ -1229,6 +1241,8 @@ export const jobSubmit = Effect.fn("job.submit")(function* (options: JobSubmitOp
     const jobStore = yield* JobStore;
 
     const userCfg = tryLoadUserConfigSync();
+    const submitNowMs = yield* Clock.currentTimeMillis;
+    const submitNowEpoch = yield* currentEpochSeconds;
     let resolvedEnvPlatform: string | undefined;
     let resolvedInboundSsh: boolean | undefined;
     if (options.env) {
@@ -1263,7 +1277,7 @@ export const jobSubmit = Effect.fn("job.submit")(function* (options: JobSubmitOp
         || (effectiveJobPlatform === "windows" && /^[A-Za-z]:[\\/]/.test(artifactsDir))
       ) && !artifactsDir.includes("..");
       assertInput(isValidRemoteArt, "--artifacts must be an absolute normalized remote path.");
-      const pushPack = options.pushDir !== undefined ? packInlinePushDirectory(options.pushDir) : undefined;
+      const pushPack = options.pushDir !== undefined ? packInlinePushDirectory(options.pushDir, submitNowEpoch) : undefined;
       return { drainAfterSeconds, chunkMb, maxEpochs, tier, artifactsDir, pushPack };
     });
 
@@ -1322,7 +1336,7 @@ export const jobSubmit = Effect.fn("job.submit")(function* (options: JobSubmitOp
       }
     }
 
-    const jobId = preExistingSubmitted?.jobId ?? mintJobId();
+    const jobId = preExistingSubmitted?.jobId ?? mintJobId(submitNowMs);
     const bundleName = validateBundleName(preExistingSubmitted?.bundleName ?? options.bundleName ?? `${jobId}-bundle`);
     const epochFence = preExistingSubmitted?.epochFence ?? mintEpochFence(1);
     const requestId = options.requestId ?? `req_${jobId}`;

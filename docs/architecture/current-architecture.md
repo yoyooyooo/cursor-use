@@ -79,6 +79,7 @@ cursor-use/
       subprocess.ts
       trace.ts
     kernel/
+      clock.ts
       duration.ts
       errors.ts
       markdown.d.ts

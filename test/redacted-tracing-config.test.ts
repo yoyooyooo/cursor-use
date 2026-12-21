@@ -3,11 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { Effect, Option, Redacted, Tracer } from "effect";
+import { TestClock } from "effect/testing";
 import { makeRuntimeTestLayer } from "../src/host/layers.ts";
 import { redact } from "../src/kernel/errors.ts";
 import * as operations from "../src/modules/agents/operations.ts";
 import { PoolDelegationStoreTag } from "../src/modules/bridge/delegation.ts";
-import { poolStatus } from "../src/modules/pool/service.ts";
+import { PoolStore, poolStatus } from "../src/modules/pool/service.ts";
 import { installCallerKeyOnVm, mintCallerKey, vmUp, type VmTransport } from "../src/modules/vm/service.ts";
 import {
   ENV_DEFAULT_QUOTA_COOLDOWN_SECONDS,
@@ -17,6 +18,7 @@ import {
   makeEnvConfigLayer,
 } from "../src/platform/env-config.ts";
 import { QuotaStore } from "../src/platform/quota.ts";
+import { ReceiptStore } from "../src/platform/receipts.ts";
 import { StateDb } from "../src/platform/sqlite.ts";
 import { TraceStore, traceEvents } from "../src/platform/trace.ts";
 import { runTask } from "../src/workflows/run-task.ts";
@@ -350,5 +352,124 @@ describe("Wave 3C: Config + Redacted secret isolation, Effect.fn tracing spans, 
     } finally {
       rmSync(pullDir, { recursive: true, force: true });
     }
+  });
+
+  test("TestClock virtual time deterministically drives PoolStore, PoolDelegationStore, QuotaStore, ReceiptStore, and TraceStore without explicit nowMs overrides (AH-1720)", async () => {
+    const initialMs = 1_900_000_000_000;
+    const runtimeLayer = makeRuntimeTestLayer();
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(initialMs);
+        const dlgStore = yield* PoolDelegationStoreTag;
+        const poolStore = yield* PoolStore;
+        const quotaStore = yield* QuotaStore;
+        const receiptStore = yield* ReceiptStore;
+        const traceStore = yield* TraceStore;
+
+        const minted = yield* dlgStore.mint({
+          endpoint: "reverse",
+          maxVms: 2,
+          allowedEnvs: ["linux-env"],
+          slidingTtlSeconds: 600,
+        });
+        expect(minted.info.expiresAt).toBe(new Date(initialMs + 600_000).toISOString());
+        expect(yield* dlgStore.isDelegationLive(minted.info.delegationId)).toBe(true);
+
+        yield* poolStore.registerColdSlotLease({
+          slot: {
+            slotId: "slot-vclock01",
+            agentId: "bc-vclock-01",
+            vmName: "vclock-01",
+            envName: "linux-env",
+            platform: "linux",
+            hibernateSemantics: "ram_and_disk",
+            state: "LEASED",
+            host: "100.64.0.91",
+            sshUser: "ubuntu",
+            ephemeralRoot: "/dev/shm/cursor-slot",
+            reposRoot: "/home/ubuntu/repos",
+            syncDriver: "rsync",
+            updatedAt: new Date(initialMs).toISOString(),
+          },
+          requestId: "req-vclock-lease-1",
+          ownerId: minted.ownerId,
+          priority: "normal",
+          ttlSeconds: 600,
+          keepWarmSeconds: 300,
+          descriptor: {
+            schema: "cursor-use.pool.descriptor.v1",
+            slotId: "slot-vclock01",
+            agentId: "bc-vclock-01",
+            requestId: "req-vclock-lease-1",
+            envName: "linux-env",
+            platform: "linux",
+            hibernateSemantics: "ram_and_disk",
+            sshUser: "ubuntu",
+            tailscaleHost: "100.64.0.91",
+            host: "100.64.0.91",
+            ephemeralRoot: "/dev/shm/cursor-slot",
+            reposRoot: "/home/ubuntu/repos",
+            expiresAt: new Date(initialMs + 600_000).toISOString(),
+            leaseExpiresAt: new Date(initialMs + 600_000).toISOString(),
+            syncDriver: "rsync",
+            selfCompute: false,
+            preempted: false,
+          },
+        });
+        expect(yield* poolStore.listActiveLeases()).toHaveLength(1);
+
+        const tripped = yield* quotaStore.tripBar({ bar: "bar1", cooldownSeconds: 600, errorCode: "HTTP_429" });
+        expect(tripped.bars.bar1.status).toBe("tripped");
+        expect(tripped.bars.bar1.cooldownRemainingSec).toBe(600);
+
+        const evtId = yield* traceStore.record({ eventType: "lease_acquire", agentId: "bc-vclock-01" });
+        expect(evtId).toBeGreaterThan(0);
+        const events = yield* traceStore.query({ selector: "bc-vclock-01" });
+        expect(events[0]?.createdAtMs).toBe(initialMs);
+
+        const prepared = yield* receiptStore.prepare({
+          requestId: "req-vclock-rcpt-1",
+          operation: "launch",
+          account: "acct-vclock",
+          fingerprint: "fp-vclock",
+          agentId: "bc-vclock-01",
+          state: "prepared",
+          createdAt: new Date(initialMs).toISOString(),
+          updatedAt: new Date(initialMs).toISOString(),
+          target: "https://github.com/example/repo",
+        });
+        expect(prepared.state).toBe("prepared");
+
+        // Advance +5m -> slide delegation TTL to T+15m without explicit nowMs
+        yield* TestClock.adjust("5 minutes");
+        const slid = yield* dlgStore.authenticateAndSlide(minted.token);
+        expect(slid.expiresAtMs).toBe(initialMs + 300_000 + 600_000);
+        const confirmed = yield* receiptStore.update("req-vclock-rcpt-1", {
+          state: "submitted",
+          agentId: "bc-vclock-01",
+        });
+        expect(confirmed.updatedAt).toBe(new Date(initialMs + 300_000).toISOString());
+
+        // Advance another +6m (now T+11m): 10m pool lease & 10m quota bar expire, while slid delegation stays live
+        yield* TestClock.adjust("6 minutes");
+        expect(yield* poolStore.listActiveLeases()).toHaveLength(0);
+        const slotsAfterReap = yield* poolStore.listSlots();
+        expect(slotsAfterReap[0]?.state).toBe("HOT_IDLE");
+        const healedQuota = yield* quotaStore.inspect();
+        expect(healedQuota.bars.bar1.status).toBe("healthy");
+        expect(healedQuota.bars.bar1.cooldownRemainingSec).toBe(0);
+        expect(yield* dlgStore.isDelegationLive(minted.info.delegationId)).toBe(true);
+
+        // Advance another +5m (now T+16m): slid delegation expires deterministically
+        yield* TestClock.adjust("5 minutes");
+        expect(yield* dlgStore.isDelegationLive(minted.info.delegationId)).toBe(false);
+        const expiredAuth = yield* Effect.result(dlgStore.authenticateAndSlide(minted.token));
+        expect(expiredAuth._tag).toBe("Failure");
+        if (expiredAuth._tag === "Failure") {
+          expect(expiredAuth.failure.code).toBe("POOL_DELEGATION_EXPIRED");
+        }
+      }).pipe(Effect.provide(TestClock.layer()), Effect.provide(runtimeLayer)),
+    );
   });
 });

@@ -41,11 +41,11 @@ function layerOf(relPath: string): { readonly name: string; readonly rank: numbe
   return { name: top, rank };
 }
 
+const COMMENT_OR_STRING_RE =
+  /\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|\x22(?:\\.|[^\x22\\])*\x22|\x27(?:\\.|[^\x27\\])*\x27|\x60(?:\\.|[^\x60\\])*\x60/g;
+
 function stripCommentsAndQuotedStrings(code: string): string {
-  return code
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/\/\/.*$/gm, " ")
-    .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, '""');
+  return code.replace(COMMENT_OR_STRING_RE, (match) => (match.startsWith("/") ? " " : '""'));
 }
 
 function resolveInternalTarget(fromFile: string, spec: string, fileSet: ReadonlySet<string>): string | undefined {
@@ -165,5 +165,61 @@ describe("five-layer unidirectional architecture & zero-cycle DAG", () => {
     }
 
     expect(cycles).toEqual([]);
+  });
+
+  test("zero raw timers across repository TypeScript files and zero raw wall-clock reads inside src/", () => {
+    const allTsRoots = ["src", "test", "scripts", ".agents"]
+      .map((sub) => join(repoRoot, sub))
+      .filter((dir) => {
+        try {
+          return statSync(dir).isDirectory();
+        } catch {
+          return false;
+        }
+      });
+    const allTsFiles = allTsRoots.flatMap((dir) => collectTsFiles(dir));
+    expect(allTsFiles.length).toBeGreaterThanOrEqual(45);
+
+    const forbiddenTimerPatterns: ReadonlyArray<{ readonly label: string; readonly re: RegExp }> = [
+      {
+        label: "raw global timer (setTimeout/setInterval/clearTimeout/clearInterval)",
+        re: new RegExp("\\b(?:setTimeout|setInterval|clearTimeout|clearInterval)\\b"),
+      },
+      {
+        label: "raw Bun.sleep/Bun.sleepSync",
+        re: new RegExp("\\bBun\\.sleep(?:Sync)?\\b"),
+      },
+      {
+        label: "raw socket/stream .setTimeout()",
+        re: new RegExp("\\.setTimeout\\s*\\("),
+      },
+    ];
+    const forbiddenSrcWallClockPatterns: ReadonlyArray<{ readonly label: string; readonly re: RegExp }> = [
+      { label: "raw Date.now()", re: new RegExp("\\bDate\\.now\\s*\\(") },
+      { label: "zero-arg new Date()", re: new RegExp("\\bnew\\s+Date\\s*\\(\\s*\\)") },
+    ];
+
+    const timerViolations: string[] = [];
+    const wallClockViolations: string[] = [];
+
+    for (const file of allTsFiles) {
+      const content = readFileSync(join(repoRoot, file), "utf8").replace(/^#!.*\r?\n/, "");
+      const stripped = stripCommentsAndQuotedStrings(content);
+      for (const rule of forbiddenTimerPatterns) {
+        if (rule.re.test(stripped)) {
+          timerViolations.push(`${file}: ${rule.label}`);
+        }
+      }
+      if (file.startsWith("src/")) {
+        for (const rule of forbiddenSrcWallClockPatterns) {
+          if (rule.re.test(stripped)) {
+            wallClockViolations.push(`${file}: ${rule.label}`);
+          }
+        }
+      }
+    }
+
+    expect(timerViolations).toEqual([]);
+    expect(wallClockViolations).toEqual([]);
   });
 });

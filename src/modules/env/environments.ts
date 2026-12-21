@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { Clock, Effect, Schema } from "effect";
 import { tryLoadUserConfigSync, type EnvironmentConfig, type UserConfig } from "../../platform/config.ts";
 import { CursorApi, type Method } from "../../platform/cursor-api.ts";
+import { currentIsoTimestamp } from "../../kernel/clock.ts";
 import { assertInput, Fault, redact, updateFault } from "../../kernel/errors.ts";
 import { validateRepository } from "./launch-input.ts";
 import * as S from "../../kernel/schemas.ts";
@@ -147,7 +148,7 @@ function collectPages<A extends { id: string }>(
       truncated: Boolean(options.all && next),
       snapshot: false,
       source: "authoritative" as const,
-      observedAt: new Date().toISOString(),
+      observedAt: yield* currentIsoTimestamp,
     };
   });
 }

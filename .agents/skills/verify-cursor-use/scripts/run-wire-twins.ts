@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { Effect, Layer, Redacted } from "effect";
+import { Clock, Effect, Layer, Redacted } from "effect";
 import { ArtifactDownloader } from "../../../../src/modules/artifacts/download.ts";
 import { parseSshHostUrl, parseUserConfig } from "../../../../src/platform/config.ts";
 import { CursorApi, makeCursorApi } from "../../../../src/platform/cursor-api.ts";
@@ -1449,13 +1449,17 @@ echo $!
   return pid;
 }
 
-function waitForFile(path: string, timeoutMs: number): boolean {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return true;
-    Bun.sleepSync(20);
-  }
-  return false;
+function waitForFile(path: string, timeoutMs: number): Promise<boolean> {
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const deadline = (yield* Clock.currentTimeMillis) + timeoutMs;
+      while ((yield* Clock.currentTimeMillis) < deadline) {
+        if (existsSync(path)) return true;
+        yield* Effect.sleep("20 millis");
+      }
+      return false;
+    }),
+  );
 }
 
 async function runTwin10RolloverGuardAndBridgeHeal(): Promise<Record<string, boolean | number | string>> {
@@ -1522,8 +1526,8 @@ exit 0
     const raceScript = join(sandbox, "hb-race.sh");
     writeFileSync(raceScript, `${relocateLeasePaths(heartbeat, raceExpires, raceJson)}\n`, { mode: 0o700 });
     pids.push(startHeartbeat(sandbox, raceScript, envPath, binDir, "race", ephem));
-    assertCondition(waitForFile(join(sandbox, "stub-race"), 2_000), "race heartbeat never called cursor-use");
-    Bun.sleepSync(150);
+    assertCondition(await waitForFile(join(sandbox, "stub-race"), 2_000), "race heartbeat never called cursor-use");
+    await Effect.runPromise(Effect.sleep("150 millis"));
     assertCondition(readFileSync(raceExpires, "utf8").trim() === "100", "heartbeat mv updated the lease file during rollover-in-progress");
     try { process.kill(pids[pids.length - 1]!, "SIGKILL"); } catch { /* already exited */ }
 
@@ -1535,16 +1539,19 @@ exit 0
     writeFileSync(openScript, `${relocateLeasePaths(heartbeat, openExpires, openJson)}\n`, { mode: 0o700 });
     try { rmSync(join(ephem, "rollover-in-progress"), { force: true }); } catch { /* absent */ }
     pids.push(startHeartbeat(sandbox, openScript, envPath, binDir, "open", ephem));
-    const openDeadline = Date.now() + 2_000;
-    let advanced = false;
-    while (Date.now() < openDeadline) {
-      const cur = Number.parseInt(readFileSync(openExpires, "utf8").trim(), 10);
-      if (Number.isInteger(cur) && cur > 100) {
-        advanced = true;
-        break;
-      }
-      Bun.sleepSync(20);
-    }
+    const advanced = await Effect.runPromise(
+      Effect.gen(function* () {
+        const openDeadline = (yield* Clock.currentTimeMillis) + 2_000;
+        while ((yield* Clock.currentTimeMillis) < openDeadline) {
+          const cur = Number.parseInt(readFileSync(openExpires, "utf8").trim(), 10);
+          if (Number.isInteger(cur) && cur > 100) {
+            return true;
+          }
+          yield* Effect.sleep("20 millis");
+        }
+        return false;
+      }),
+    );
     assertCondition(advanced, "heartbeat did not stamp the lease file when rollover was idle");
 
     const deadBridge = await isReverseBridgeHealthy({
