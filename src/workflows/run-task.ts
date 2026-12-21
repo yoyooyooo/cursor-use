@@ -14,12 +14,11 @@ import {
 } from "../modules/agents/operations.ts";
 import {
   buildDelegationEnvSnippetForPrompt,
-  makePoolDelegationStore,
+  resolvePoolDelegationStore,
   validateDelegatePoolOptions,
   type DelegationPublicInfo,
 } from "../modules/bridge/delegation.ts";
 import { cascadeRevokeDelegationsForParent } from "../modules/pool/service.ts";
-import { defaultStateDir } from "../platform/quota.ts";
 import { VmTransportLive } from "../modules/vm/service.ts";
 
 export type RunTaskInput = {
@@ -68,7 +67,7 @@ export function runTask(input: RunTaskInput) {
         delegateEndpoint: input.delegateEndpoint,
         defaultEnv: input.launch.env,
       }));
-      const dlgStore = makePoolDelegationStore(defaultStateDir());
+      const dlgStore = yield* resolvePoolDelegationStore();
       const minted = yield* dlgStore.mint({
         endpoint: dlgSpec.endpoint,
         maxVms: dlgSpec.maxVms,
@@ -88,11 +87,12 @@ export function runTask(input: RunTaskInput) {
     const revokeRunDelegation = (knownAgentId?: string) =>
       delegationInfo
         ? Effect.gen(function* () {
+            const dlgStore = yield* resolvePoolDelegationStore();
             yield* cascadeRevokeDelegationsForParent({
               delegationId: delegationInfo.delegationId,
               parentAgentId: knownAgentId,
               parentLeaseId: input.launch.requestId,
-              stateDir: defaultStateDir(),
+              ...(dlgStore.stateDir ? { stateDir: dlgStore.stateDir } : {}),
             }).pipe(Effect.provide(VmTransportLive));
           })
         : Effect.void;
@@ -104,8 +104,9 @@ export function runTask(input: RunTaskInput) {
     const agentId = receipt.agentId;
     const runId = receipt.runId;
     if (delegationInfo && agentId) {
+      const dlgStore = yield* resolvePoolDelegationStore();
       yield* Effect.ignore(
-        makePoolDelegationStore(defaultStateDir()).bindParent({
+        dlgStore.bindParent({
           delegationId: delegationInfo.delegationId,
           parentAgentId: agentId,
           parentLeaseId: input.launch.requestId,

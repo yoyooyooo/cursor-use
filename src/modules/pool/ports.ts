@@ -186,7 +186,7 @@ export class PoolStore extends Context.Service<PoolStore, {
   readonly rollbackFailedAcquireLeases: (items: ReadonlyArray<{
     readonly leaseId: string;
     readonly restoreState: PoolSlotState;
-  }>, nowMs?: number) => Effect.Effect<number, Fault>;
+  }>, nowMs?: number, unpreemptLeaseIds?: ReadonlyArray<string>) => Effect.Effect<number, Fault>;
   readonly releaseLeases: (input: {
     readonly slotId?: string | undefined;
     readonly agentId?: string | undefined;

@@ -2,13 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
-import { Clock, Context, Deferred, Effect, Fiber, Layer, Option, Stdio, Stream } from "effect";
+import { Clock, Context, Deferred, Effect, Fiber, Layer, Option, Semaphore, Stdio, Stream } from "effect";
 import { ArtifactDownloader, downloadArtifact, prepareArtifactsRoot, resolveSafeArtifactOutput, type DownloadOptions, type DownloadReceipt } from "../artifacts/download.ts";
 import { loadUserConfig, SSH_USER_RE, tryLoadUserConfigSync, validateSshUser, validateTailscaleTag, type UserConfig } from "../../platform/config.ts";
 import { resolveEnvironmentCapabilities } from "../env/environments.ts";
 import { CursorApi } from "../../platform/cursor-api.ts";
 import { assertInput, Fault, validateAgentId } from "../../kernel/errors.ts";
 import * as operations from "../agents/operations.ts";
+import { resolveIdGen } from "../../platform/id-gen.ts";
 import { ReceiptStore, type Receipt, type ReceiptVm, type VmPin } from "../../platform/receipts.ts";
 import { defaultStateDir } from "../../platform/quota.ts";
 import { runInteractiveCommand, runScopedCommand } from "../../platform/subprocess.ts";
@@ -18,15 +19,15 @@ import {
   buildPoolDelegationInjectScript,
   isDelegationProxyEnvActive,
   isReverseBridgeHealthy,
-  makePoolDelegationStore,
   readReverseBridgeMetadata,
+  resolvePoolDelegationStore,
   startReversePoolBridge,
   stopReversePoolBridge,
   validateDelegatePoolOptions,
   type DelegationPublicInfo,
   type ValidatedDelegationSpec,
 } from "../bridge/delegation.ts";
-import { recordLifecycleEventBestEffort } from "../../platform/trace.ts";
+import { emitLifecycleEventBestEffort } from "../../platform/trace.ts";
 
 export const VM_LEASE_JSON_PATH = "/tmp/cursor-use-lease.json";
 export const VM_LEASE_EXPIRES_PATH = "/tmp/cursor-use-lease.expires";
@@ -2744,7 +2745,7 @@ export function vmUp(options: VmUpLaunchOptions) {
         }));
       }
       const dlgStateDir = options.__delegationStateDir ?? defaultStateDir();
-      const dlgStore = makePoolDelegationStore(dlgStateDir);
+      const dlgStore = yield* resolvePoolDelegationStore(options.__delegationStateDir);
       let delegationInfo: DelegationPublicInfo | undefined;
       if (options.delegatePool !== undefined && aid) {
         const spec: ValidatedDelegationSpec = yield* operations.validate(() => {
@@ -2893,16 +2894,19 @@ export function vmUp(options: VmUpLaunchOptions) {
               activeKeyId: mintedKey.keyId,
               expiresAt: mintedKey.expiresAt,
             });
-            recordLifecycleEventBestEffort(dlgStateDir, {
-              eventType: "caller_key_rotate",
-              agentId: pinInfo.agentId,
-              delegationId: minted.info.delegationId,
-              details: {
-                phase: "initial_mint",
-                newKeyId: mintedKey.keyId,
-                expiresAt: mintedKey.expiresAt,
+            yield* emitLifecycleEventBestEffort(
+              {
+                eventType: "caller_key_rotate",
+                agentId: pinInfo.agentId,
+                delegationId: minted.info.delegationId,
+                details: {
+                  phase: "initial_mint",
+                  newKeyId: mintedKey.keyId,
+                  expiresAt: mintedKey.expiresAt,
+                },
               },
-            });
+              options.__delegationStateDir,
+            );
           }
         } else if (options.callerKeyLabel) {
           yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
@@ -3335,7 +3339,7 @@ export function runDirtyWorktreeGate(options: {
       return { dirtyRepos, savedBundles: [] };
     }
 
-    recordLifecycleEventBestEffort(undefined, {
+    yield* emitLifecycleEventBestEffort({
       eventType: "dirty_blocked",
       details: {
         vmId: options.vmId,
@@ -4056,8 +4060,7 @@ export function vmDownCore<RHook = never>(options: VmDownOptions, hooks: VmDownL
     let revokedDelegationIds: ReadonlyArray<string> = [];
     let cascadeReleasedChildCount = 0;
     if (target.agentId) {
-      const dlgStateDir = defaultStateDir();
-      const dlgStore = makePoolDelegationStore(dlgStateDir);
+      const dlgStore = yield* resolvePoolDelegationStore();
       const activeForParent = yield* Effect.orElseSucceed(
         dlgStore.listActiveForParent({ parentAgentId: target.agentId }),
         () => [] as const,
@@ -4065,7 +4068,7 @@ export function vmDownCore<RHook = never>(options: VmDownOptions, hooks: VmDownL
       if (activeForParent.length > 0) {
         const cascaded = yield* hooks.cascadeRevokeParent({
           parentAgentId: target.agentId,
-          stateDir: dlgStateDir,
+          stateDir: dlgStore.stateDir ?? defaultStateDir(),
         });
         revokedDelegationIds = cascaded.revokedDelegationIds;
         cascadeReleasedChildCount = cascaded.releasedChildCount;
@@ -4671,28 +4674,31 @@ function probeDelegatedWorkloadPid(
 
 function cascadeReapDelegatedMaster<RHook = never>(input: {
   readonly pin: VmPin;
-  readonly stateDir: string;
+  readonly stateDir?: string | undefined;
   readonly pid?: number | undefined;
   readonly completeDelegation: VmReconcileLifecycleHooks<RHook>["completeDelegation"];
 }) {
   return Effect.gen(function* () {
-    const dlgStore = makePoolDelegationStore(input.stateDir);
+    const dlgStore = yield* resolvePoolDelegationStore(input.stateDir);
     const delegations = yield* Effect.orElseSucceed(
       dlgStore.listActiveForParent({ parentAgentId: input.pin.agentId, includeExpired: true }),
       () => [],
     );
     for (const delegation of delegations) {
-      stopReversePoolBridge(input.stateDir, delegation.delegationId);
+      stopReversePoolBridge(dlgStore.stateDir, delegation.delegationId);
     }
     if (delegations.length === 0) {
       revokePinCallerKeys(input.pin);
       const store = yield* ReceiptStore;
       yield* Effect.ignore(store.unpin({ agentId: input.pin.agentId, reason: "workload-complete" }));
-      recordLifecycleEventBestEffort(input.stateDir, {
-        eventType: "cascade_reap",
-        agentId: input.pin.agentId,
-        details: { reason: "workload-pid-dead", ...(input.pid !== undefined ? { pid: input.pid } : {}), releasedChildCount: 0 },
-      });
+      yield* emitLifecycleEventBestEffort(
+        {
+          eventType: "cascade_reap",
+          agentId: input.pin.agentId,
+          details: { reason: "workload-pid-dead", ...(input.pid !== undefined ? { pid: input.pid } : {}), releasedChildCount: 0 },
+        },
+        dlgStore.stateDir,
+      );
       return;
     }
     for (const delegation of delegations) {
@@ -4701,7 +4707,7 @@ function cascadeReapDelegatedMaster<RHook = never>(input: {
         ownerId: delegation.ownerId,
         parentAgentId: input.pin.agentId,
         ...(input.pid !== undefined ? { pid: input.pid } : {}),
-        stateDir: input.stateDir,
+        stateDir: dlgStore.stateDir ?? defaultStateDir(),
       }));
     }
   });
@@ -4711,12 +4717,13 @@ function maintainPinnedDelegation(input: {
   readonly pin: VmPin;
   readonly action: VmReconcileAction;
   readonly nowEpoch: number;
-  readonly stateDir: string;
+  readonly stateDir?: string | undefined;
   readonly transport: typeof VmTransport.Service;
   readonly bridgeLauncher?: VmReconcileOptions["__bridgeLauncher"];
 }) {
   return Effect.gen(function* () {
-    const dlgStore = makePoolDelegationStore(input.stateDir);
+    const dlgStore = yield* resolvePoolDelegationStore(input.stateDir);
+    const effectiveStateDir = dlgStore.stateDir ?? defaultStateDir();
     yield* Effect.ignore(dlgStore.renewForParent({
       parentAgentId: input.pin.agentId,
       allowExpiredIfNotRevoked: true,
@@ -4732,13 +4739,16 @@ function maintainPinnedDelegation(input: {
         || endpoint.startsWith("tcp://127.0.0.1:")
         || endpoint.startsWith("tcp://localhost:");
       if (!healable || !input.pin.host || !input.pin.sshUser) continue;
-      const meta = readReverseBridgeMetadata(input.stateDir, delegation.delegationId);
+      if (!dlgStore.stateDir && !input.bridgeLauncher) continue;
+      const meta = dlgStore.stateDir
+        ? readReverseBridgeMetadata(dlgStore.stateDir, delegation.delegationId)
+        : undefined;
       const healthy = yield* Effect.promise(() => isReverseBridgeHealthy(meta));
       if (healthy) continue;
-      stopReversePoolBridge(input.stateDir, delegation.delegationId);
+      stopReversePoolBridge(dlgStore.stateDir, delegation.delegationId);
       const launcher = input.bridgeLauncher ?? ((spec) => startReversePoolBridge(spec));
       const healed = yield* Effect.result(launcher({
-        stateDir: input.stateDir,
+        stateDir: effectiveStateDir,
         delegationId: delegation.delegationId,
         vmHost: input.pin.host,
         sshUser: input.pin.sshUser,
@@ -4754,13 +4764,16 @@ function maintainPinnedDelegation(input: {
         connectTimeoutSeconds: 5,
         timeoutSeconds: 15,
       }));
-      recordLifecycleEventBestEffort(input.stateDir, {
-        eventType: "bridge_heal",
-        agentId: input.pin.agentId,
-        vmName: input.pin.vmName,
-        delegationId: delegation.delegationId,
-        details: { endpoint: healed.success.endpoint, previousEndpoint: endpoint },
-      });
+      yield* emitLifecycleEventBestEffort(
+        {
+          eventType: "bridge_heal",
+          agentId: input.pin.agentId,
+          vmName: input.pin.vmName,
+          delegationId: delegation.delegationId,
+          details: { endpoint: healed.success.endpoint, previousEndpoint: endpoint },
+        },
+        dlgStore.stateDir,
+      );
     }
     yield* Effect.ignore(rotatePinnedCallerKey(input));
   });
@@ -4930,8 +4943,13 @@ export function vmReconcileCore<RHook = never>(options: VmReconcileOptions = {},
     const transport = yield* VmTransport;
     const pollIntervalMs = options.rolloverPollIntervalMs ?? 1_000;
     const pollTimeoutMs = options.rolloverPollTimeoutMs ?? 15_000;
+    const reconcileGate = yield* Semaphore.make(concurrency);
 
-    const pinOutcomes = yield* Effect.forEach(livePins, (pin) => Effect.gen(function* () {
+    const pinOutcomes = yield* Effect.forEach(
+      livePins,
+      (pin) =>
+        reconcileGate.withPermits(1)(
+          Effect.gen(function* () {
       const vm = discovered.items.find(
         (candidate) =>
           candidate.agentId === pin.agentId
@@ -5012,7 +5030,7 @@ export function vmReconcileCore<RHook = never>(options: VmReconcileOptions = {},
 
       const reconcileOne: Effect.Effect<VmReconcileItem, Fault, CursorApi | ReceiptStore | VmTransport | ArtifactDownloader | RHook> = Effect.gen(function* () {
         if (!options.dryRun && (sshVm?.host || pin.host)) {
-          const dlgStore = makePoolDelegationStore(defaultStateDir());
+          const dlgStore = yield* resolvePoolDelegationStore();
           const delegations = yield* Effect.orElseSucceed(
             dlgStore.listActiveForParent({ parentAgentId: pin.agentId, includeExpired: true }),
             () => [],
@@ -5028,7 +5046,7 @@ export function vmReconcileCore<RHook = never>(options: VmReconcileOptions = {},
               if (watched.state === "dead") {
                 yield* cascadeReapDelegatedMaster({
                   pin: { ...pin, host: sshVm.host, sshUser },
-                  stateDir: defaultStateDir(),
+                  stateDir: dlgStore.stateDir,
                   ...(watched.pid !== undefined ? { pid: watched.pid } : {}),
                   completeDelegation: hooks.completeDelegation,
                 });
@@ -5077,7 +5095,16 @@ export function vmReconcileCore<RHook = never>(options: VmReconcileOptions = {},
         if (sshVm && !phantomLease && sshVm.runAgeSeconds !== undefined && sshVm.runAgeSeconds >= rolloverAfter) {
           if (options.dryRun) return makeDryRunItem();
           const rolloverEphem = pin.delegationEphemeralRoot ?? "/dev/shm/cursor-slot";
-          recordLifecycleEventBestEffort(defaultStateDir(), {
+          const clearRolloverInProgress = Effect.ignore(
+            transport.sshExec({
+              host: sshVm.host,
+              user: sshUser,
+              connectTimeoutSeconds,
+              timeoutSeconds: 8,
+              remoteCommand: `rm -f ${shellQuote(`${rolloverEphem}/rollover-in-progress`)}`,
+            }),
+          );
+          yield* emitLifecycleEventBestEffort({
             eventType: "rollover_start",
             agentId: pin.agentId,
             vmName,
@@ -5102,7 +5129,7 @@ export function vmReconcileCore<RHook = never>(options: VmReconcileOptions = {},
             }, sshUser)}`,
           });
           if (releaseExec.exitCode !== 0) {
-            recordLifecycleEventBestEffort(defaultStateDir(), {
+            yield* emitLifecycleEventBestEffort({
               eventType: "rollover_fail",
               agentId: pin.agentId,
               vmName,
@@ -5114,100 +5141,118 @@ export function vmReconcileCore<RHook = never>(options: VmReconcileOptions = {},
             }));
           }
 
-          const pollDeadline = (yield* Clock.currentTimeMillis) + pollTimeoutMs;
-          let stillBusy = true;
-          let activeRunId = sshVm.runId ?? cachedReceipt?.vm?.leaseRunId;
-          while (true) {
-            const agent = yield* operations.getAgent(pin.agentId);
-            if (agent.status === "ARCHIVED") {
-              yield* operations.unarchiveAgent(pin.agentId);
-            }
-            if (!activeRunId && agent.latestRunId) activeRunId = agent.latestRunId;
-            const runOpt = agent.latestRunId
-              ? yield* Effect.option(operations.getRun(pin.agentId, agent.latestRunId))
-              : undefined;
-            stillBusy = agent.status === "RUNNING"
-              || Boolean(runOpt?._tag === "Some" && operations.activeRunStatuses.has(runOpt.value.status));
-            if (!stillBusy || (yield* Clock.currentTimeMillis) >= pollDeadline) break;
-            yield* Effect.sleep(pollIntervalMs);
-          }
-          if (stillBusy && activeRunId) {
-            yield* Effect.ignore(operations.cancelRun(pin.agentId, activeRunId));
-          }
+          return yield* Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              const recordInterrupted = Effect.gen(function* () {
+                yield* clearRolloverInProgress;
+                yield* emitLifecycleEventBestEffort({
+                  eventType: "rollover_fail",
+                  agentId: pin.agentId,
+                  vmName,
+                  details: { stage: "interrupted", host: sshVm.host },
+                });
+              });
 
-          const nextRolloverCount = (pin.rolloverCount ?? 0) + 1;
-          const rolloverRequestId = `vm-rollover-${pin.agentId}-${nowEpoch}-${nextRolloverCount}`;
-          const rolloverPrompt = buildVmLeasePrompt({
-            ttlSeconds: pin.ttlSeconds,
-            nonce: randomUUID(),
-            requestId: rolloverRequestId,
-            agentId: pin.agentId,
-            environmentName,
-            target: targetDesc,
-            vmName,
-            labels,
-          });
-          const followed = yield* operations.followUp({
-            agentId: pin.agentId,
-            requestId: rolloverRequestId,
-            prompt: rolloverPrompt,
-            wait: true,
-            timeoutSeconds: 30,
-            intervalSeconds: 1,
-          });
-          const newLeaseRunId = followed.receipt.runId;
-          const stamped = yield* stampAndRecordVmLease({
-            host: sshVm.host,
-            sshUser,
-            connectTimeoutSeconds,
-            ttlSeconds: pin.ttlSeconds,
-            agentId: pin.agentId,
-            runId: newLeaseRunId,
-            requestId: rolloverRequestId,
-            environmentName,
-            target: targetDesc,
-            vmName,
-            labels,
-          });
-          if (!stamped.reachable) {
-            recordLifecycleEventBestEffort(defaultStateDir(), {
-              eventType: "rollover_fail",
-              agentId: pin.agentId,
-              vmName,
-              details: { stage: "restamp", host: sshVm.host },
-            });
-            return yield* Effect.fail(new Fault({
-              code: "VM_SSH_ERROR",
-              message: `Rollover SSH lease re-stamp failed on ${sshVm.host}.`,
-            }));
-          }
-          yield* Effect.ignore(transport.sshExec({
-            host: sshVm.host,
-            user: sshUser,
-            connectTimeoutSeconds,
-            timeoutSeconds: 8,
-            remoteCommand: `rm -f ${shellQuote(`${rolloverEphem}/rollover-in-progress`)}`,
-          }));
-          yield* savePinProgress("rolled-over", {
-            host: sshVm.host,
-            rolloverCount: nextRolloverCount,
-          });
-          recordLifecycleEventBestEffort(defaultStateDir(), {
-            eventType: "rollover_done",
-            agentId: pin.agentId,
-            vmName,
-            requestId: rolloverRequestId,
-            details: { leaseRunId: newLeaseRunId, expiresAtEpoch: stamped.expiresAtEpoch, rolloverCount: nextRolloverCount },
-          });
-          return {
-            agentId: pin.agentId,
-            ...(vmName ? { vmName } : {}),
-            action: "rolled-over",
-            freezeStage: "LOCKED",
-            runAgeSeconds: 0,
-            expiresAtEpoch: stamped.expiresAtEpoch,
-            ...(newLeaseRunId ? { leaseRunId: newLeaseRunId } : {}),
-          };
+              yield* restore(
+                Effect.gen(function* () {
+                  const pollDeadline = (yield* Clock.currentTimeMillis) + pollTimeoutMs;
+                  let stillBusy = true;
+                  let activeRunId = sshVm.runId ?? cachedReceipt?.vm?.leaseRunId;
+                  while (true) {
+                    const agent = yield* operations.getAgent(pin.agentId);
+                    if (agent.status === "ARCHIVED") {
+                      yield* operations.unarchiveAgent(pin.agentId);
+                    }
+                    if (!activeRunId && agent.latestRunId) activeRunId = agent.latestRunId;
+                    const runOpt = agent.latestRunId
+                      ? yield* Effect.option(operations.getRun(pin.agentId, agent.latestRunId))
+                      : undefined;
+                    stillBusy = agent.status === "RUNNING"
+                      || Boolean(runOpt?._tag === "Some" && operations.activeRunStatuses.has(runOpt.value.status));
+                    if (!stillBusy || (yield* Clock.currentTimeMillis) >= pollDeadline) break;
+                    yield* Effect.sleep(pollIntervalMs);
+                  }
+                  if (stillBusy && activeRunId) {
+                    yield* Effect.ignore(operations.cancelRun(pin.agentId, activeRunId));
+                  }
+                }),
+              ).pipe(Effect.onInterrupt(() => recordInterrupted));
+
+              const idGen = yield* resolveIdGen;
+              const nonce = yield* idGen.nextUuid;
+              const nextRolloverCount = (pin.rolloverCount ?? 0) + 1;
+              const rolloverRequestId = `vm-rollover-${pin.agentId}-${nowEpoch}-${nextRolloverCount}`;
+              const rolloverPrompt = buildVmLeasePrompt({
+                ttlSeconds: pin.ttlSeconds,
+                nonce,
+                requestId: rolloverRequestId,
+                agentId: pin.agentId,
+                environmentName,
+                target: targetDesc,
+                vmName,
+                labels,
+              });
+              const followed = yield* restore(
+                operations.followUp({
+                  agentId: pin.agentId,
+                  requestId: rolloverRequestId,
+                  prompt: rolloverPrompt,
+                  wait: true,
+                  timeoutSeconds: 30,
+                  intervalSeconds: 1,
+                }),
+              ).pipe(Effect.onInterrupt(() => recordInterrupted));
+
+              const newLeaseRunId = followed.receipt.runId;
+              const stamped = yield* stampAndRecordVmLease({
+                host: sshVm.host,
+                sshUser,
+                connectTimeoutSeconds,
+                ttlSeconds: pin.ttlSeconds,
+                agentId: pin.agentId,
+                runId: newLeaseRunId,
+                requestId: rolloverRequestId,
+                environmentName,
+                target: targetDesc,
+                vmName,
+                labels,
+              });
+              if (!stamped.reachable) {
+                yield* clearRolloverInProgress;
+                yield* emitLifecycleEventBestEffort({
+                  eventType: "rollover_fail",
+                  agentId: pin.agentId,
+                  vmName,
+                  details: { stage: "restamp", host: sshVm.host },
+                });
+                return yield* Effect.fail(new Fault({
+                  code: "VM_SSH_ERROR",
+                  message: `Rollover SSH lease re-stamp failed on ${sshVm.host}.`,
+                }));
+              }
+              yield* clearRolloverInProgress;
+              yield* savePinProgress("rolled-over", {
+                host: sshVm.host,
+                rolloverCount: nextRolloverCount,
+              });
+              yield* emitLifecycleEventBestEffort({
+                eventType: "rollover_done",
+                agentId: pin.agentId,
+                vmName,
+                requestId: rolloverRequestId,
+                details: { leaseRunId: newLeaseRunId, expiresAtEpoch: stamped.expiresAtEpoch, rolloverCount: nextRolloverCount },
+              });
+              return {
+                agentId: pin.agentId,
+                ...(vmName ? { vmName } : {}),
+                action: "rolled-over" as const,
+                freezeStage: "LOCKED" as const,
+                runAgeSeconds: 0,
+                expiresAtEpoch: stamped.expiresAtEpoch,
+                ...(newLeaseRunId ? { leaseRunId: newLeaseRunId } : {}),
+              } satisfies VmReconcileItem;
+            }),
+          );
         }
 
         // Step 5: 0-token SSH hot-extension when lease TTL is below threshold or stage is LEASE_EXPIRING.
@@ -5348,10 +5393,28 @@ export function vmReconcileCore<RHook = never>(options: VmReconcileOptions = {},
           error: outcome.failure.message,
         } satisfies VmReconcileItem;
       }
-      return outcome.success;
-    }), { concurrency });
+      const item = outcome.success;
+      if (
+        !options.dryRun
+        && (item.action === "healthy" || item.action === "extended" || item.action === "rolled-over" || item.action === "woken")
+      ) {
+        const refreshedPin = (yield* Effect.orElseSucceed(store.getPin(item.agentId), () => undefined)) ?? pin;
+        yield* Effect.ignore(
+          maintainPinnedDelegation({
+            pin: refreshedPin,
+            action: item.action,
+            nowEpoch,
+            transport,
+            bridgeLauncher: options.__bridgeLauncher,
+          }),
+        );
+      }
+      return item;
+          }),
+        ),
+      { concurrency: "unbounded" },
+    );
 
-    const dlgStoreForReconcile = !options.dryRun ? makePoolDelegationStore(defaultStateDir()) : undefined;
     for (const item of pinOutcomes) {
       if (item.action === "failed") {
         summary.failedCount++;
@@ -5360,23 +5423,6 @@ export function vmReconcileCore<RHook = never>(options: VmReconcileOptions = {},
         if (item.action === "extended") summary.extendedCount++;
         else if (item.action === "rolled-over") summary.rolledOverCount++;
         else if (item.action === "woken") summary.wokenCount++;
-        if (
-          dlgStoreForReconcile
-          && (item.action === "healthy" || item.action === "extended" || item.action === "rolled-over" || item.action === "woken")
-        ) {
-          const pin = livePins.find((candidate) => candidate.agentId === item.agentId)
-            ?? (yield* Effect.orElseSucceed(store.getPin(item.agentId), () => undefined));
-          if (pin) {
-            yield* Effect.ignore(maintainPinnedDelegation({
-              pin,
-              action: item.action,
-              nowEpoch,
-              stateDir: defaultStateDir(),
-              transport,
-              bridgeLauncher: options.__bridgeLauncher,
-            }));
-          }
-        }
       }
       items.push(item);
     }

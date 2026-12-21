@@ -1,15 +1,9 @@
 import { BunRuntime, BunServices } from "@effect/platform-bun";
-import { Effect } from "effect";
+import { Effect, Layer } from "effect";
 import { cli } from "./cli.ts";
-import { CursorApiLive } from "../platform/cursor-api.ts";
-import { ReceiptStoreLive } from "../platform/receipts.ts";
-import { ArtifactDownloaderLive } from "../modules/artifacts/download.ts";
 import { Fault, formatErrorEnvelope } from "../kernel/errors.ts";
-import { JobStoreLive } from "../workflows/job.ts";
-import { PoolStoreLive } from "../modules/pool/service.ts";
-import { QuotaStoreLive } from "../platform/quota.ts";
+import { RuntimeLiveLayer } from "./layers.ts";
 import { forwardToRemoteHost, resolveForwardDecision } from "./remote-host.ts";
-import { VmTransportLive } from "../modules/vm/service.ts";
 
 const rawArgv = process.argv.slice(2);
 let forwarded = false;
@@ -36,14 +30,7 @@ try {
 
 if (!forwarded) {
   cli.pipe(
-    Effect.provide(BunServices.layer),
-    Effect.provide(CursorApiLive),
-    Effect.provide(ReceiptStoreLive),
-    Effect.provide(QuotaStoreLive),
-    Effect.provide(JobStoreLive),
-    Effect.provide(PoolStoreLive),
-    Effect.provide(ArtifactDownloaderLive),
-    Effect.provide(VmTransportLive),
+    Effect.provide(Layer.merge(BunServices.layer, RuntimeLiveLayer)),
     BunRuntime.runMain({ disableErrorReporting: true }),
   );
 }

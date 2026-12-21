@@ -1,9 +1,7 @@
-import { Database } from "bun:sqlite";
-import { chmodSync, mkdirSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { Context, Effect, Layer, Schedule, Schema } from "effect";
+import type { Database } from "bun:sqlite";
+import { Context, Effect, Layer, Option, Schema } from "effect";
 import { Fault } from "../kernel/errors.ts";
+import { resolveDefaultStateDir, resolveStateDbTarget, StateDb, type StateDbService } from "./sqlite.ts";
 
 export const ReceiptUsageSchema = Schema.Struct({
   inputTokens: Schema.optional(Schema.Number),
@@ -124,31 +122,19 @@ export class ReceiptStore extends Context.Service<ReceiptStore, {
   readonly unpin: (selector: VmUnpinSelector) => Effect.Effect<ReadonlyArray<VmPin>, Fault>;
 }>()("cursor-use/ReceiptStore") {}
 
-export function makeReceiptStore(directory: string): typeof ReceiptStore.Service {
-  const databasePath = join(directory, "state.sqlite");
-  const storageFault = (error: unknown) => {
-    if (error instanceof Fault) return error;
-    const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "UNKNOWN";
-    return new Fault({ code: code.startsWith("SQLITE_BUSY") || code === "SQLITE_LOCKED" ? "LOCAL_STORE_BUSY" : "LOCAL_STORE_ERROR", message: "Unable to read or update cursor-use state.", details: { storageCode: code } });
-  };
-  const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> => Effect.acquireUseRelease(
-    Effect.try({
-      try: () => {
-        mkdirSync(directory, { recursive: true, mode: 0o700 });
-        const db = new Database(databasePath, { create: true });
-        try {
-          chmodSync(databasePath, 0o600);
-          db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
-          db.exec("CREATE TABLE IF NOT EXISTS receipts (request_id TEXT PRIMARY KEY, account TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL);");
-          db.exec("CREATE TABLE IF NOT EXISTS vm_pins (agent_id TEXT PRIMARY KEY, vm_name TEXT, status TEXT NOT NULL, data TEXT NOT NULL);");
-          return db;
-        } catch (error) { db.close(); throw error; }
-      },
-      catch: storageFault,
-    }),
-    (db) => Effect.try({ try: () => body(db), catch: storageFault }),
-    (db) => Effect.sync(() => db.close()),
-  ).pipe(Effect.retry({ times: 4, while: (error) => error.code === "LOCAL_STORE_BUSY", schedule: Schedule.spaced("50 millis") }));
+function ensureReceiptsSchema(db: Database): void {
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS receipts (request_id TEXT PRIMARY KEY, account TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL);",
+  );
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS vm_pins (agent_id TEXT PRIMARY KEY, vm_name TEXT, status TEXT NOT NULL, data TEXT NOT NULL);",
+  );
+}
+
+export function makeReceiptStore(target: string | StateDbService = resolveDefaultStateDir()): typeof ReceiptStore.Service {
+  const stateDb = resolveStateDbTarget(target);
+  const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> =>
+    stateDb.using("Unable to read or update cursor-use state.", "receipts_v1", ensureReceiptsSchema, body);
   const parse = (row: { data: string }) => Schema.decodeUnknownSync(ReceiptSchema)(JSON.parse(row.data));
   const parsePin = (row: { data: string }) => Schema.decodeUnknownSync(VmPinSchema)(JSON.parse(row.data));
   const queryPins = (db: Database, activeOnly?: boolean) =>
@@ -307,6 +293,10 @@ export function makeReceiptStore(directory: string): typeof ReceiptStore.Service
   };
 }
 
-export const ReceiptStoreLive = Layer.sync(ReceiptStore, () => makeReceiptStore(
-  process.env.CURSOR_USE_STATE_DIR ?? join(homedir(), ".local", "state", "cursor-use"),
-));
+export const ReceiptStoreLive: Layer.Layer<ReceiptStore> = Layer.effect(
+  ReceiptStore,
+  Effect.gen(function* () {
+    const dbOpt = yield* Effect.serviceOption(StateDb);
+    return makeReceiptStore(Option.isSome(dbOpt) ? dbOpt.value : resolveDefaultStateDir());
+  }),
+);

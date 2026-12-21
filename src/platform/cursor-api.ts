@@ -1,4 +1,4 @@
-import { Cause, Clock, Context, Duration, Effect, Layer, Schedule, Schema, Stream } from "effect";
+import { Cause, Clock, Context, Duration, Effect, Layer, Option, Schedule, Schema, Stream } from "effect";
 import { Fault } from "../kernel/errors.ts";
 import { tryLoadQuotaConfigSync } from "./config.ts";
 import { cursorEvents, type WireEvent } from "./cursor-events.ts";
@@ -11,8 +11,8 @@ import {
   type Method,
   readBoundedResponseText,
 } from "./http-boundary.ts";
-import { defaultStateDir, makeQuotaStore } from "./quota.ts";
-import { recordLifecycleEventBestEffort } from "./trace.ts";
+import { defaultStateDir, makeQuotaStore, QuotaStore } from "./quota.ts";
+import { emitLifecycleEventBestEffort, type LifecycleEventInput } from "./trace.ts";
 export type { Method } from "./http-boundary.ts";
 
 export class CursorApi extends Context.Service<CursorApi, {
@@ -60,6 +60,7 @@ function makeCursorRetrySchedule(
   path: string,
   body: unknown,
   retryBaseDelayMs: number,
+  onTelemetry: (event: LifecycleEventInput) => Effect.Effect<void>,
 ): Schedule.Schedule<number, Fault> {
   return Schedule.fromStepWithMetadata(
     Effect.sync(() => {
@@ -87,13 +88,13 @@ function makeCursorRetrySchedule(
           delayMs = computeNetworkRetryDelayMs(networkRetries, retryBaseDelayMs);
           networkRetries += 1;
         } else if (rateRetry) {
-          recordLifecycleEventBestEffort(undefined, {
-            eventType: "api_retry_429",
-            details: { method, path, attempt: attemptIndex, retryAfterSeconds: retryAfter },
-          });
           delayMs = retryAfter !== undefined
             ? Math.max(250, retryAfter * 1000)
             : Math.min(8_000, 500 * 2 ** attemptIndex);
+          return onTelemetry({
+            eventType: "api_retry_429",
+            details: { method, path, attempt: attemptIndex, retryAfterSeconds: retryAfter },
+          }).pipe(Effect.as([attemptIndex, Duration.millis(delayMs)] as [number, Duration.Duration]));
         } else {
           delayMs = 250 * 2 ** attemptIndex;
         }
@@ -154,7 +155,9 @@ export function makeCursorApi(options: CursorApiOptions): typeof CursorApi.Servi
   return {
     request: (method, path, body) =>
       executeOnce(method, path, body).pipe(
-        Effect.retry(makeCursorRetrySchedule(method, path, body, retryBaseDelayMs)),
+        Effect.retry(
+          makeCursorRetrySchedule(method, path, body, retryBaseDelayMs, (ev) => emitLifecycleEventBestEffort(ev)),
+        ),
       ),
     events: (path, lastEventId) =>
       options.beforeRequest
@@ -167,10 +170,16 @@ export function makeCursorApi(options: CursorApiOptions): typeof CursorApi.Servi
   };
 }
 
-export const CursorApiLive = Layer.sync(CursorApi, () => {
-  const quota = makeQuotaStore(defaultStateDir(), tryLoadQuotaConfigSync());
-  return makeCursorApi({
-    apiKey: process.env.CURSOR_API_KEY,
-    beforeRequest: (method, path) => quota.acquireRateSlot(method, path).pipe(Effect.asVoid),
-  });
-});
+export const CursorApiLive: Layer.Layer<CursorApi> = Layer.effect(
+  CursorApi,
+  Effect.gen(function* () {
+    const quotaOpt = yield* Effect.serviceOption(QuotaStore);
+    const quota = Option.isSome(quotaOpt)
+      ? quotaOpt.value
+      : makeQuotaStore(defaultStateDir(), tryLoadQuotaConfigSync());
+    return makeCursorApi({
+      apiKey: process.env.CURSOR_API_KEY,
+      beforeRequest: (method, path) => quota.acquireRateSlot(method, path).pipe(Effect.asVoid),
+    });
+  }),
+);

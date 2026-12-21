@@ -2,8 +2,9 @@ import { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { Effect } from "effect";
+import { Context, Effect, Layer, Option } from "effect";
 import { Fault } from "../kernel/errors.ts";
+import { resolveStateDbTarget, StateDb, type StateDbService } from "./sqlite.ts";
 
 export const LIFECYCLE_RETENTION_MS = 30 * 86_400_000;
 
@@ -51,6 +52,19 @@ export type LifecycleEventRecord = {
   readonly requestId?: string | undefined;
   readonly details: unknown;
 };
+
+export interface TraceStoreService {
+  readonly stateDir?: string | undefined;
+  readonly record: (event: LifecycleEventInput) => Effect.Effect<number, Fault>;
+  readonly recordBestEffort: (event: LifecycleEventInput) => Effect.Effect<void>;
+  readonly query: (input: {
+    readonly selector: string;
+    readonly limit?: number | undefined;
+    readonly eventType?: string | undefined;
+  }) => Effect.Effect<ReadonlyArray<LifecycleEventRecord>, Fault>;
+}
+
+export class TraceStore extends Context.Service<TraceStore, TraceStoreService>()("cursor-use/TraceStore") {}
 
 const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/crsr_[A-Za-z0-9_-]+/g, "[REDACTED]"],
@@ -162,29 +176,98 @@ function rowToEvent(row: EventRow): LifecycleEventRecord {
   };
 }
 
+function insertLifecycleEventOnDb(db: Database, event: LifecycleEventInput): number {
+  const createdAtMs = event.createdAtMs ?? Date.now();
+  const detailsJson = redactLifecycleText(JSON.stringify(redactLifecycleValue(event.details ?? {})));
+  db.query("DELETE FROM lifecycle_events WHERE created_at_ms < ?").run(createdAtMs - LIFECYCLE_RETENTION_MS);
+  const result = db.query(`
+    INSERT INTO lifecycle_events (
+      created_at_ms, event_type, agent_id, vm_name, slot_id, lease_id, job_id, delegation_id, request_id, details_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    createdAtMs,
+    redactLifecycleText(event.eventType),
+    event.agentId ? redactLifecycleText(event.agentId) : null,
+    event.vmName ? redactLifecycleText(event.vmName) : null,
+    event.slotId ? redactLifecycleText(event.slotId) : null,
+    event.leaseId ? redactLifecycleText(event.leaseId) : null,
+    event.jobId ? redactLifecycleText(event.jobId) : null,
+    event.delegationId ? redactLifecycleText(event.delegationId) : null,
+    event.requestId ? redactLifecycleText(event.requestId) : null,
+    detailsJson,
+  );
+  return Number(result.lastInsertRowid);
+}
+
+function queryLifecycleEventsOnDb(
+  db: Database,
+  input: {
+    readonly selector: string;
+    readonly limit?: number | undefined;
+    readonly eventType?: string | undefined;
+  },
+): LifecycleEventRecord[] {
+  const selector = input.selector.trim();
+  if (!selector) {
+    throw new Fault({ code: "INVALID_INPUT", message: "trace requires a non-empty selector." });
+  }
+  const limit = input.limit ?? 200;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 5_000) {
+    throw new Fault({ code: "INVALID_INPUT", message: "--limit must be an integer between 1 and 5000." });
+  }
+  const clauses = [
+    "(agent_id = ? OR vm_name = ? OR job_id = ? OR delegation_id = ? OR request_id = ? OR slot_id = ? OR lease_id = ?)",
+  ];
+  const params: Array<string | number> = [selector, selector, selector, selector, selector, selector, selector];
+  if (input.eventType && input.eventType.trim().length > 0) {
+    clauses.push("event_type = ?");
+    params.push(input.eventType.trim());
+  }
+  params.push(limit);
+  return db.query<EventRow, Array<string | number>>(`
+    SELECT event_id, created_at_ms, event_type, agent_id, vm_name, slot_id, lease_id, job_id, delegation_id, request_id, details_json
+    FROM lifecycle_events
+    WHERE ${clauses.join(" AND ")}
+    ORDER BY created_at_ms ASC, event_id ASC
+    LIMIT ?
+  `).all(...params).map(rowToEvent);
+}
+
+export function makeTraceStore(target?: string | StateDbService | undefined): TraceStoreService {
+  const stateDb = resolveStateDbTarget(target);
+  const record = (event: LifecycleEventInput): Effect.Effect<number, Fault> =>
+    stateDb.writeTx(
+      "Unable to append cursor-use lifecycle trace.",
+      "trace_v1",
+      ensureLifecycleSchema,
+      (db) => insertLifecycleEventOnDb(db, event),
+    );
+  return {
+    stateDir: stateDb.stateDir,
+    record,
+    recordBestEffort: (event) => Effect.ignore(record(event)),
+    query: (input) =>
+      stateDb.using(
+        "Unable to read cursor-use lifecycle trace.",
+        "trace_v1",
+        ensureLifecycleSchema,
+        (db) => queryLifecycleEventsOnDb(db, input),
+      ),
+  };
+}
+
+export const TraceStoreLive: Layer.Layer<TraceStore> = Layer.effect(
+  TraceStore,
+  Effect.gen(function* () {
+    const dbOpt = yield* Effect.serviceOption(StateDb);
+    return makeTraceStore(Option.isSome(dbOpt) ? dbOpt.value : resolveTraceStateDir());
+  }),
+);
+
 function insertLifecycleEvent(stateDir: string, event: LifecycleEventInput): number {
   const db = openTraceDb(stateDir);
   try {
-    const createdAtMs = event.createdAtMs ?? Date.now();
-    const detailsJson = redactLifecycleText(JSON.stringify(redactLifecycleValue(event.details ?? {})));
-    db.query("DELETE FROM lifecycle_events WHERE created_at_ms < ?").run(createdAtMs - LIFECYCLE_RETENTION_MS);
-    const result = db.query(`
-      INSERT INTO lifecycle_events (
-        created_at_ms, event_type, agent_id, vm_name, slot_id, lease_id, job_id, delegation_id, request_id, details_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      createdAtMs,
-      redactLifecycleText(event.eventType),
-      event.agentId ? redactLifecycleText(event.agentId) : null,
-      event.vmName ? redactLifecycleText(event.vmName) : null,
-      event.slotId ? redactLifecycleText(event.slotId) : null,
-      event.leaseId ? redactLifecycleText(event.leaseId) : null,
-      event.jobId ? redactLifecycleText(event.jobId) : null,
-      event.delegationId ? redactLifecycleText(event.delegationId) : null,
-      event.requestId ? redactLifecycleText(event.requestId) : null,
-      detailsJson,
-    );
-    return Number(result.lastInsertRowid);
+    return db.transaction(() => insertLifecycleEventOnDb(db, event)).immediate();
   } finally {
     db.close();
   }
@@ -200,6 +283,23 @@ export function recordLifecycleEventBestEffort(
   } catch {
     // append-only telemetry is best-effort
   }
+}
+
+export function emitLifecycleEventBestEffort(
+  event: LifecycleEventInput,
+  fallbackStateDir?: string | undefined,
+): Effect.Effect<void> {
+  return Effect.gen(function* () {
+    const traceOpt = yield* Effect.serviceOption(TraceStore);
+    if (Option.isSome(traceOpt)) {
+      const activeDir = traceOpt.value.stateDir;
+      if (activeDir === undefined || fallbackStateDir === undefined || activeDir === fallbackStateDir) {
+        yield* traceOpt.value.recordBestEffort(event);
+        return;
+      }
+    }
+    yield* makeTraceStore(fallbackStateDir).recordBestEffort(event);
+  });
 }
 
 export function queryLifecycleEvents(input: {
@@ -218,22 +318,7 @@ export function queryLifecycleEvents(input: {
   }
   const db = openTraceDb(resolveTraceStateDir(input.stateDir));
   try {
-    const clauses = [
-      "(agent_id = ? OR vm_name = ? OR job_id = ? OR delegation_id = ? OR request_id = ? OR slot_id = ? OR lease_id = ?)",
-    ];
-    const params: Array<string | number> = [selector, selector, selector, selector, selector, selector, selector];
-    if (input.eventType && input.eventType.trim().length > 0) {
-      clauses.push("event_type = ?");
-      params.push(input.eventType.trim());
-    }
-    params.push(limit);
-    return db.query<EventRow, Array<string | number>>(`
-      SELECT event_id, created_at_ms, event_type, agent_id, vm_name, slot_id, lease_id, job_id, delegation_id, request_id, details_json
-      FROM lifecycle_events
-      WHERE ${clauses.join(" AND ")}
-      ORDER BY created_at_ms ASC, event_id ASC
-      LIMIT ?
-    `).all(...params).map(rowToEvent);
+    return queryLifecycleEventsOnDb(db, input);
   } finally {
     db.close();
   }
@@ -245,13 +330,13 @@ export function traceEvents(input: {
   readonly eventType?: string | undefined;
   readonly stateDir?: string | undefined;
 }): Effect.Effect<{ readonly schema: "v1"; readonly selector: string; readonly events: ReadonlyArray<LifecycleEventRecord> }, Fault> {
-  return Effect.try({
-    try: () => {
-      const events = queryLifecycleEvents(input);
+  return Effect.gen(function* () {
+    const traceOpt = yield* Effect.serviceOption(TraceStore);
+    if (input.stateDir === undefined && Option.isSome(traceOpt)) {
+      const events = yield* traceOpt.value.query(input);
       return { schema: "v1" as const, selector: input.selector.trim(), events };
-    },
-    catch: (error) => error instanceof Fault
-      ? error
-      : new Fault({ code: "LOCAL_STORE_ERROR", message: "Unable to read cursor-use lifecycle trace." }),
+    }
+    const events = yield* makeTraceStore(input.stateDir).query(input);
+    return { schema: "v1" as const, selector: input.selector.trim(), events };
   });
 }
