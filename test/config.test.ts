@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect } from "effect";
-import { loadUserConfig, parseUserConfig, userConfigPath } from "../src/config.ts";
+import { loadUserConfig, parseUserConfig, userConfigPath } from "../src/platform/config.ts";
 
 test("user config parses v1 selected model variant and wait limits", () => {
   const config = parseUserConfig(JSON.stringify({

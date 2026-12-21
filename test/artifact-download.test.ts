@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFile
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Deferred, Effect, Fiber } from "effect";
-import { makeArtifactDownloader, validateArtifactUrl } from "../src/artifact-download.ts";
+import { makeArtifactDownloader, validateArtifactUrl } from "../src/modules/artifacts/download.ts";
 
 const signed = "https://cloud-agent-artifacts.s3.us-east-1.amazonaws.com/proof?X-Amz-Signature=test-only";
 const target = () => join(mkdtempSync(join(tmpdir(), "cursor-use-download-")), "proof.txt");

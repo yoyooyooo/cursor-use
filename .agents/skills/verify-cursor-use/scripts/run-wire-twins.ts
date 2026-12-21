@@ -18,18 +18,18 @@ import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { Effect, Layer } from "effect";
-import { ArtifactDownloader } from "../../../../src/artifact-download.ts";
-import { parseSshHostUrl, parseUserConfig } from "../../../../src/config.ts";
-import { CursorApi, makeCursorApi } from "../../../../src/cursor-api.ts";
-import { Fault } from "../../../../src/errors.ts";
+import { ArtifactDownloader } from "../../../../src/modules/artifacts/download.ts";
+import { parseSshHostUrl, parseUserConfig } from "../../../../src/platform/config.ts";
+import { CursorApi, makeCursorApi } from "../../../../src/platform/cursor-api.ts";
+import { Fault } from "../../../../src/kernel/errors.ts";
 import {
   buildSingleTurnEntrypointScript,
   jobResume,
   jobSubmit,
   JobStore,
   makeJobStore,
-} from "../../../../src/job.ts";
-import * as operations from "../../../../src/operations.ts";
+} from "../../../../src/workflows/job.ts";
+import * as operations from "../../../../src/modules/agents/operations.ts";
 import {
   buildDelegationEndpointHealScript,
   buildPoolDelegationInjectScript,
@@ -37,7 +37,7 @@ import {
   makePoolDelegationStore,
   servePoolStdio,
   sha256Hex,
-} from "../../../../src/pool-delegation.ts";
+} from "../../../../src/modules/bridge/delegation.ts";
 import {
   assertZeroKeyDescriptor,
   buildPoolServeDeps,
@@ -50,19 +50,19 @@ import {
   poolStatus,
   PoolStore,
   type PoolSlotRecord,
-} from "../../../../src/pool.ts";
+} from "../../../../src/modules/pool/service.ts";
 import {
   classifyQuotaPool,
   makeQuotaStore,
   QuotaStore,
-} from "../../../../src/quota.ts";
-import { makeReceiptStore, ReceiptStore, type Receipt } from "../../../../src/receipts.ts";
-import { queryLifecycleEvents, recordLifecycleEventBestEffort } from "../../../../src/trace.ts";
+} from "../../../../src/platform/quota.ts";
+import { makeReceiptStore, ReceiptStore, type Receipt } from "../../../../src/platform/receipts.ts";
+import { queryLifecycleEvents, recordLifecycleEventBestEffort } from "../../../../src/platform/trace.ts";
 import {
   forwardToRemoteHost,
   resolveForwardDecision,
-} from "../../../../src/remote-host.ts";
-import { vmClusterDown } from "../../../../src/vm-cluster.ts";
+} from "../../../../src/host/remote-host.ts";
+import { vmClusterDown } from "../../../../src/workflows/vm-cluster.ts";
 import {
   buildDirtyWorktreeAuditCommand,
   runDirtyWorktreeGate,
@@ -72,7 +72,7 @@ import {
   vmSsh,
   vmSync,
   VmTransport,
-} from "../../../../src/vm.ts";
+} from "../../../../src/modules/vm/service.ts";
 
 export interface WireTwinResult {
   readonly id: string;

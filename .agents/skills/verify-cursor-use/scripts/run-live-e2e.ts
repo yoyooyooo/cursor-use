@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseSshHostUrl, userConfigPath } from "../../../../src/config.ts";
+import { parseSshHostUrl, userConfigPath } from "../../../../src/platform/config.ts";
 
 export interface LiveE2eCase {
   readonly id: "E2E-A" | "E2E-B" | "E2E-C" | "E2E-D" | "E2E-E";

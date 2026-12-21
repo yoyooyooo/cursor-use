@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { Effect, Layer } from "effect";
-import { ArtifactDownloader } from "../src/artifact-download.ts";
-import { CursorApi } from "../src/cursor-api.ts";
+import { ArtifactDownloader } from "../src/modules/artifacts/download.ts";
+import { CursorApi } from "../src/platform/cursor-api.ts";
 import {
   buildPoolDelegationInjectScript,
   createPoolDelegation,
@@ -18,7 +18,7 @@ import {
   servePoolStdio,
   sha256Hex,
   validateDelegatePoolOptions,
-} from "../src/pool-delegation.ts";
+} from "../src/modules/bridge/delegation.ts";
 import {
   buildPoolServeDeps,
   cascadeRevokeDelegationsForParent,
@@ -28,9 +28,9 @@ import {
   poolStatus,
   PoolStore,
   type PoolSlotRecord,
-} from "../src/pool.ts";
-import { makeReceiptStore, ReceiptStore } from "../src/receipts.ts";
-import { VmTransport } from "../src/vm.ts";
+} from "../src/modules/pool/service.ts";
+import { makeReceiptStore, ReceiptStore } from "../src/platform/receipts.ts";
+import { VmTransport } from "../src/modules/vm/service.ts";
 
 const tempDirs: string[] = [];
 function makeTmpStateDir(): string {
@@ -554,7 +554,7 @@ describe("pool-delegation (AH-1693 Slice B)", () => {
   });
 
   test("loopback TCP endpoint validation, reverse bridge daemon lifecycle, and revokeForParent bridge teardown", async () => {
-    const { callDelegatedPoolRpc, servePoolReverseBridge, validatePoolDelegationEndpoint } = await import("../src/pool-delegation.ts");
+    const { callDelegatedPoolRpc, servePoolReverseBridge, validatePoolDelegationEndpoint } = await import("../src/modules/bridge/delegation.ts");
     const { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
     const { createConnection } = await import("node:net");
     const { join } = await import("node:path");

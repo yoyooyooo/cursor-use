@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Context, Effect, Layer, Schedule, Schema } from "effect";
-import { Fault } from "./errors.ts";
+import { Fault } from "../kernel/errors.ts";
 
 export const ReceiptUsageSchema = Schema.Struct({
   inputTokens: Schema.optional(Schema.Number),

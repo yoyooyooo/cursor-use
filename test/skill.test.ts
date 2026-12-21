@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect } from "effect";
@@ -10,7 +10,7 @@ import {
   resolveBundledSkillPath,
   SKILL_MARKER_FILENAME,
   uninstallBundledSkill,
-} from "../src/skill.ts";
+} from "../src/modules/skill/service.ts";
 
 test("the shipped skill has parseable discovery metadata", async () => {
   const text = await Bun.file(new URL("../skills/cursor-use/SKILL.md", import.meta.url)).text();
@@ -195,5 +195,52 @@ test("standalone bun build --compile binary embeds SKILL.md and materializes a r
     expect(readFileSync(parsed.data.path, "utf8")).toBe(getEmbeddedSkill().content);
   } finally {
     rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("both src/main.ts and bundled dist/main.js resolve package-tree skill path without falling back to cache", () => {
+  const repoRoot = realpathSync(new URL("../", import.meta.url).pathname);
+  const sandboxHome = realpathSync(mkdtempSync(join(tmpdir(), "cu-skill-pkgtree-")));
+  try {
+    const stagedPkg = join(sandboxHome, "pkg");
+    mkdirSync(join(stagedPkg, "dist"), { recursive: true });
+    cpSync(join(repoRoot, "skills"), join(stagedPkg, "skills"), { recursive: true });
+    const buildRes = Bun.spawnSync([
+      process.execPath,
+      "build",
+      join(repoRoot, "src/main.ts"),
+      "--target=bun",
+      "--outdir",
+      join(stagedPkg, "dist"),
+    ], {
+      cwd: repoRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(buildRes.exitCode).toBe(0);
+
+    const cases = [
+      { entry: join(repoRoot, "src/main.ts"), expectedRoot: repoRoot },
+      { entry: join(stagedPkg, "dist/main.js"), expectedRoot: stagedPkg },
+    ] as const;
+    for (const { entry, expectedRoot } of cases) {
+      const run = Bun.spawnSync([process.execPath, entry, "skill", "--path", "--json"], {
+        cwd: sandboxHome,
+        env: { HOME: sandboxHome, PATH: "/usr/bin:/bin", NO_COLOR: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(run.exitCode).toBe(0);
+      const parsed = JSON.parse(new TextDecoder().decode(run.stdout)) as {
+        ok: boolean;
+        data: { path: string; referencesDir: string; source: string };
+      };
+      expect(parsed.ok).toBe(true);
+      expect(parsed.data.source).toBe("package-tree");
+      expect(parsed.data.path).toBe(join(expectedRoot, "skills/cursor-use/SKILL.md"));
+      expect(parsed.data.referencesDir).toBe(join(expectedRoot, "skills/cursor-use/references"));
+    }
+  } finally {
+    rmSync(sandboxHome, { recursive: true, force: true });
   }
 });

@@ -1,4 +1,4 @@
-import { Fault, redact } from "./errors.ts";
+import { Fault, redact } from "../kernel/errors.ts";
 
 export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 export type ClientOptions = {

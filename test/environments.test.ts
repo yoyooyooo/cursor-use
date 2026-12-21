@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Effect, Stream } from "effect";
-import { CursorApi } from "../src/cursor-api.ts";
-import { Fault } from "../src/errors.ts";
+import { CursorApi } from "../src/platform/cursor-api.ts";
+import { Fault } from "../src/kernel/errors.ts";
 import {
   createEnvironment,
   deleteEnvironment,
@@ -17,7 +17,7 @@ import {
   setEnvironmentSecret,
   showEnvironment,
   updateEnvironment,
-} from "../src/environments.ts";
+} from "../src/modules/env/environments.ts";
 
 function makeEnvFixture() {
   const calls: Array<{ method: string; path: string; body?: unknown }> = [];

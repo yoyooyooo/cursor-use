@@ -1,6 +1,6 @@
 import { Context, Effect, Layer, Stream } from "effect";
 import { tryLoadQuotaConfigSync } from "./config.ts";
-import { Fault } from "./errors.ts";
+import { Fault } from "../kernel/errors.ts";
 import { httpFailure, networkFailure, openCursorResponse, readResponseText, type Method, type ClientOptions } from "./http-boundary.ts";
 import { cursorEvents, type WireEvent } from "./cursor-events.ts";
 import { defaultStateDir, makeQuotaStore } from "./quota.ts";

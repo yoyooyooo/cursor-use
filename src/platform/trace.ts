@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Effect } from "effect";
-import { Fault } from "./errors.ts";
+import { Fault } from "../kernel/errors.ts";
 
 export const LIFECYCLE_RETENTION_MS = 30 * 86_400_000;
 

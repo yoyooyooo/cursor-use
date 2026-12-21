@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { Clock, Effect, Schema } from "effect";
-import { tryLoadUserConfigSync, type EnvironmentConfig, type UserConfig } from "./config.ts";
-import { CursorApi, type Method } from "./cursor-api.ts";
-import { assertInput, Fault, redact, updateFault } from "./errors.ts";
+import { tryLoadUserConfigSync, type EnvironmentConfig, type UserConfig } from "../../platform/config.ts";
+import { CursorApi, type Method } from "../../platform/cursor-api.ts";
+import { assertInput, Fault, redact, updateFault } from "../../kernel/errors.ts";
 import { validateRepository } from "./launch-input.ts";
-import * as S from "./schemas.ts";
+import * as S from "../../kernel/schemas.ts";
 
 export type EnvironmentPlatform = "linux" | "macos" | "windows";
 export type ResolvedEnvironmentCapabilities = {

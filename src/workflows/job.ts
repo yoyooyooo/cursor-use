@@ -19,8 +19,8 @@ import {
   makePoolDelegationStore,
   validateDelegatePoolOptions,
   type DelegationPublicInfo,
-} from "./pool-delegation.ts";
-import { cascadeRevokeDelegationsForParent } from "./pool.ts";
+} from "../modules/bridge/delegation.ts";
+import { cascadeRevokeDelegationsForParent } from "../modules/pool/service.ts";
 import {
   bundlePull,
   DEFAULT_ARTIFACTS_DIR,
@@ -30,16 +30,17 @@ import {
   DEFAULT_BUNDLE_PULL_RETRIES,
   DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS,
   validateBundleName,
-} from "./artifact-bundle.ts";
-import { ArtifactDownloader, downloadArtifact, type DownloadOptions } from "./artifact-download.ts";
-import { loadUserConfig, tryLoadUserConfigSync } from "./config.ts";
-import { resolveEnvironmentCapabilities } from "./environments.ts";
-import { CursorApi } from "./cursor-api.ts";
-import { assertInput, Fault, redact } from "./errors.ts";
-import * as operations from "./operations.ts";
-import { defaultStateDir, QuotaStore } from "./quota.ts";
+} from "../modules/artifacts/bundle.ts";
+import { ArtifactDownloader, downloadArtifact, type DownloadOptions } from "../modules/artifacts/download.ts";
+import { loadUserConfig, tryLoadUserConfigSync } from "../platform/config.ts";
+import { resolveEnvironmentCapabilities } from "../modules/env/environments.ts";
+import { CursorApi } from "../platform/cursor-api.ts";
+import { assertInput, Fault, redact } from "../kernel/errors.ts";
+import * as operations from "../modules/agents/operations.ts";
+import { defaultStateDir, QuotaStore } from "../platform/quota.ts";
 import { prepareArtifactsRoot, resolveSafeArtifactOutput } from "./run-task.ts";
-import { shellQuote, vmDown, vmSync, vmUp } from "./vm.ts";
+import { shellQuote, vmSync, vmUp } from "../modules/vm/service.ts";
+import { vmDown } from "./vm-lifecycle.ts";
 
 export const JOB_STATES = [
   "submitted",

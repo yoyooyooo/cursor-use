@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Fault, updateFault } from "../src/errors.ts";
+import { Fault, updateFault } from "../src/kernel/errors.ts";
 
 test("adding recovery details preserves non-enumerable messages and provider diagnostics", () => {
   const original = new Fault({ code: "PROVIDER_ERROR", message: "provider failed", providerCode: "upstream_error", retryAfterSeconds: 3, providerRequestId: "trace-1", status: 503 });

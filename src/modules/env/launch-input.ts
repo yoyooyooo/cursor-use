@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { assertInput, Fault } from "./errors.ts";
+import { assertInput, Fault } from "../../kernel/errors.ts";
 import {
   parseModelSpec,
   planModelSelection,
@@ -7,7 +7,7 @@ import {
   type ModelSelectionPlan,
   type ResolvedCandidate,
   type ThinkingLevel,
-} from "./model-roles.ts";
+} from "../../kernel/model-roles.ts";
 import {
   allowedBarsForTier,
   classifyModelQuotaBar,
@@ -15,7 +15,7 @@ import {
   DEFAULT_TINY_TIER_SPECS,
   inferLowCostTier,
   type LowCostTier,
-} from "./quota.ts";
+} from "../../platform/quota.ts";
 
 export type RepositoryInput = {
   url: string;

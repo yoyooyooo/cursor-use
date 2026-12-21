@@ -1,12 +1,13 @@
+import { vmDown } from "./vm-lifecycle.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Clock, Effect } from "effect";
-import type { DownloadOptions } from "./artifact-download.ts";
-import { loadUserConfig } from "./config.ts";
-import { assertInput, Fault } from "./errors.ts";
-import * as operations from "./operations.ts";
-import { ReceiptStore, type Receipt, type VmPin } from "./receipts.ts";
+import type { DownloadOptions } from "../modules/artifacts/download.ts";
+import { loadUserConfig } from "../platform/config.ts";
+import { assertInput, Fault } from "../kernel/errors.ts";
+import * as operations from "../modules/agents/operations.ts";
+import { ReceiptStore, type Receipt, type VmPin } from "../platform/receipts.ts";
 import {
   activeReceiptsByAgent,
   listVms,
@@ -15,14 +16,13 @@ import {
   resolveVmDefaults,
   resolveVmExecStdin,
   shellQuote,
-  vmDown,
   vmPin,
   VmTransport,
   vmUp,
   withSlidingLeaseRenewal,
   type DiscoveredVm,
   type ResolvedVmTarget,
-} from "./vm.ts";
+} from "../modules/vm/service.ts";
 
 const CLUSTER_PREFIX_RE = /^[a-z0-9](?:[a-z0-9._-]{0,46}[a-z0-9])?$/;
 

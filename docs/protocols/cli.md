@@ -1,6 +1,6 @@
 # CLI 契约
 
-适用于 cursor-use `0.7.x`。实现与参数由 [src/cli.ts](../../src/cli.ts) 和 `--help` 提供，业务行为由[产品范围](../product/scope.md)与[领域模型](../ssot/domain-model.md)约束。此处只描述已经实现的命令；早期真实验收见[0.2 证据](../evidence/2026-09-19-cloud-v02.md)。
+适用于 cursor-use `0.9.x`。实现与参数由 [src/host/cli.ts](../../src/host/cli.ts) 和 `--help` 提供，业务行为由[产品范围](../product/scope.md)与[领域模型](../ssot/domain-model.md)约束。此处只描述已经实现的命令；早期真实验收见[0.2 证据](../evidence/2026-09-19-cloud-v02.md)。
 
 ## 调用与输出
 

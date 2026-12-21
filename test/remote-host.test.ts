@@ -2,10 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseSshHostUrl, parseUserConfig } from "../src/config.ts";
-import { parseDurationSeconds } from "../src/duration.ts";
-import { forwardToRemoteHost, resolveForwardDecision } from "../src/remote-host.ts";
-import { getEmbeddedSkill, installBundledSkill } from "../src/skill.ts";
+import { parseSshHostUrl, parseUserConfig } from "../src/platform/config.ts";
+import { parseDurationSeconds } from "../src/kernel/duration.ts";
+import { forwardToRemoteHost, resolveForwardDecision } from "../src/host/remote-host.ts";
+import { getEmbeddedSkill, installBundledSkill } from "../src/modules/skill/service.ts";
 
 describe("human duration parser", () => {
   test("parses compound human durations and plain integer seconds", () => {

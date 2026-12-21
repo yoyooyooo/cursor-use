@@ -2,8 +2,8 @@ import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Effect, Schema } from "effect";
-import { Fault, assertInput } from "./errors.ts";
-import { THINKING_LEVELS, validateModelRolesConfig } from "./model-roles.ts";
+import { Fault, assertInput } from "../kernel/errors.ts";
+import { THINKING_LEVELS, validateModelRolesConfig } from "../kernel/model-roles.ts";
 
 const ConfigModelParam = Schema.Struct({ id: Schema.String, value: Schema.String });
 const ConfigModel = Schema.Struct({

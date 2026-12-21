@@ -1,13 +1,13 @@
 import { Cause, Effect, Exit, FileSystem, Option, Schema } from "effect";
 import { Argument, CliConfig, CliOutput, Command, Flag, GlobalFlag } from "effect/cli";
-import { name, version } from "../package.json";
-import { assertInput, Fault, formatErrorEnvelope } from "./errors.ts";
+import { name, version } from "../../package.json";
+import { assertInput, Fault, formatErrorEnvelope } from "../kernel/errors.ts";
 import { respond, writeJson, writeText } from "./output.ts";
-import { ReceiptStore } from "./receipts.ts";
-import * as operations from "./operations.ts";
-import { previewRunTask, runTask } from "./run-task.ts";
-import { resolveAfterEvent, streamAgent, streamRun } from "./run-stream.ts";
-import { downloadArtifact } from "./artifact-download.ts";
+import { ReceiptStore } from "../platform/receipts.ts";
+import * as operations from "../modules/agents/operations.ts";
+import { previewRunTask, runTask } from "../workflows/run-task.ts";
+import { resolveAfterEvent, streamAgent, streamRun } from "../modules/agents/run-stream.ts";
+import { downloadArtifact } from "../modules/artifacts/download.ts";
 import {
   bundlePull,
   bundlePush,
@@ -17,17 +17,18 @@ import {
   DEFAULT_BUNDLE_PULL_MAX_BYTES,
   DEFAULT_BUNDLE_PULL_RETRIES,
   DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS,
-} from "./artifact-bundle.ts";
-import * as jobOps from "./job.ts";
-import * as poolOps from "./pool.ts";
-import { QuotaStore, type QuotaBarId } from "./quota.ts";
-import { ModelParam } from "./schemas.ts";
-import { loadUserConfig } from "./config.ts";
-import { parseOptionalDurationSeconds } from "./duration.ts";
-import * as vmOps from "./vm.ts";
-import * as vmClusterOps from "./vm-cluster.ts";
-import { getEmbeddedSkill, installBundledSkill, resolveBundledSkillPath, uninstallBundledSkill } from "./skill.ts";
-import { traceEvents } from "./trace.ts";
+} from "../modules/artifacts/bundle.ts";
+import * as jobOps from "../workflows/job.ts";
+import * as poolOps from "../modules/pool/service.ts";
+import { QuotaStore, type QuotaBarId } from "../platform/quota.ts";
+import { ModelParam } from "../kernel/schemas.ts";
+import { loadUserConfig } from "../platform/config.ts";
+import { parseOptionalDurationSeconds } from "../kernel/duration.ts";
+import * as vmOps from "../modules/vm/service.ts";
+import { vmDown, vmReconcile } from "../workflows/vm-lifecycle.ts";
+import * as vmClusterOps from "../workflows/vm-cluster.ts";
+import { getEmbeddedSkill, installBundledSkill, resolveBundledSkillPath, uninstallBundledSkill } from "../modules/skill/service.ts";
+import { traceEvents } from "../platform/trace.ts";
 
 const optionalString = (name: string) => Flag.String(name).pipe(Flag.optional);
 const booleanFlag = (name: string) => Flag.Boolean(name).pipe(Flag.withDefault(false));
@@ -1309,7 +1310,7 @@ const vmCommand = Command.make("vm").pipe(
         ["--out", optional(args.out)],
       ]));
       const waitTimeoutSeconds = yield* operations.validate(() => parseDur(args.waitTimeout, "--wait-timeout", 1, 3600));
-      return yield* vmOps.vmDown({
+      return yield* vmDown({
         name: optional(args.name),
         agentId: optional(args.agentId),
         requestId: optional(args.requestId),
@@ -1373,7 +1374,7 @@ const vmCommand = Command.make("vm").pipe(
     }, (args) => respond(Effect.gen(function* () {
       const rolloverAfterSeconds = yield* operations.validate(() => parseDur(args.rolloverAfter, "--rollover-after", 60, 85_800));
       const extendBelowSeconds = yield* operations.validate(() => parseDur(args.extendBelow, "--extend-below", 60, 86_400));
-      return yield* vmOps.vmReconcile({
+      return yield* vmReconcile({
         name: optional(args.name),
         agentId: optional(args.agentId),
         rolloverAfterSeconds,

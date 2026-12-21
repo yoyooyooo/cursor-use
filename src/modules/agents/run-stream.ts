@@ -1,7 +1,7 @@
 import { Effect, Stream } from "effect";
-import { CursorApi } from "./cursor-api.ts";
-import type { WireEvent } from "./cursor-events.ts";
-import { Fault, assertInput, updateFault, validateAgentId, validateRunId } from "./errors.ts";
+import { CursorApi } from "../../platform/cursor-api.ts";
+import type { WireEvent } from "../../platform/cursor-events.ts";
+import { Fault, assertInput, updateFault, validateAgentId, validateRunId } from "../../kernel/errors.ts";
 import { getRun, validate } from "./operations.ts";
 
 export type StreamOptions = { afterEvent?: string | undefined; timeoutSeconds?: number | undefined; reconnects?: number | undefined };

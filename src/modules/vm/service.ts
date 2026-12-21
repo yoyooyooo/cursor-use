@@ -3,15 +3,14 @@ import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, 
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { Clock, Context, Deferred, Effect, Fiber, Layer, Stream } from "effect";
-import { ArtifactDownloader, downloadArtifact, type DownloadOptions, type DownloadReceipt } from "./artifact-download.ts";
-import { loadUserConfig, SSH_USER_RE, tryLoadUserConfigSync, validateSshUser, validateTailscaleTag, type UserConfig } from "./config.ts";
-import { resolveEnvironmentCapabilities } from "./environments.ts";
-import { CursorApi } from "./cursor-api.ts";
-import { assertInput, Fault, validateAgentId } from "./errors.ts";
-import * as operations from "./operations.ts";
-import { ReceiptStore, type Receipt, type ReceiptVm, type VmPin } from "./receipts.ts";
-import { prepareArtifactsRoot, resolveSafeArtifactOutput } from "./run-task.ts";
-import { defaultStateDir } from "./quota.ts";
+import { ArtifactDownloader, downloadArtifact, prepareArtifactsRoot, resolveSafeArtifactOutput, type DownloadOptions, type DownloadReceipt } from "../artifacts/download.ts";
+import { loadUserConfig, SSH_USER_RE, tryLoadUserConfigSync, validateSshUser, validateTailscaleTag, type UserConfig } from "../../platform/config.ts";
+import { resolveEnvironmentCapabilities } from "../env/environments.ts";
+import { CursorApi } from "../../platform/cursor-api.ts";
+import { assertInput, Fault, validateAgentId } from "../../kernel/errors.ts";
+import * as operations from "../agents/operations.ts";
+import { ReceiptStore, type Receipt, type ReceiptVm, type VmPin } from "../../platform/receipts.ts";
+import { defaultStateDir } from "../../platform/quota.ts";
 import {
   assertDelegatedLinuxMaster,
   buildDelegationEndpointHealScript,
@@ -25,10 +24,8 @@ import {
   validateDelegatePoolOptions,
   type DelegationPublicInfo,
   type ValidatedDelegationSpec,
-} from "./pool-delegation.ts";
-// Static imports: a bun --compile binary cannot resolve a runtime relative import of pool.ts from /$bunfs.
-import { cascadeRevokeDelegationsForParent, poolComplete } from "./pool.ts";
-import { recordLifecycleEventBestEffort } from "./trace.ts";
+} from "../bridge/delegation.ts";
+import { recordLifecycleEventBestEffort } from "../../platform/trace.ts";
 
 export const VM_LEASE_JSON_PATH = "/tmp/cursor-use-lease.json";
 export const VM_LEASE_EXPIRES_PATH = "/tmp/cursor-use-lease.expires";
@@ -3899,7 +3896,27 @@ export type VmDownOptions = {
   readonly preResolvedTarget?: ResolvedVmTarget | undefined;
 };
 
-export function vmDown(options: VmDownOptions) {
+export type VmDownLifecycleHooks<RHook = never> = {
+  readonly cascadeRevokeParent: (input: {
+    readonly parentAgentId: string;
+    readonly stateDir: string;
+  }) => Effect.Effect<{
+    readonly revokedDelegationIds: ReadonlyArray<string>;
+    readonly releasedChildCount: number;
+  }, Fault, RHook>;
+};
+
+export type VmReconcileLifecycleHooks<RHook = never> = {
+  readonly completeDelegation: (input: {
+    readonly delegationId: string;
+    readonly ownerId: string;
+    readonly parentAgentId: string;
+    readonly pid?: number | undefined;
+    readonly stateDir: string;
+  }) => Effect.Effect<unknown, Fault, RHook>;
+};
+
+export function vmDownCore<RHook = never>(options: VmDownOptions, hooks: VmDownLifecycleHooks<RHook>) {
   return Effect.gen(function* () {
     const config = yield* loadUserConfig();
     const { sshUser, sshUsers, explicitSshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
@@ -4097,7 +4114,7 @@ export function vmDown(options: VmDownOptions) {
         () => [] as const,
       );
       if (activeForParent.length > 0) {
-        const cascaded = yield* cascadeRevokeDelegationsForParent({
+        const cascaded = yield* hooks.cascadeRevokeParent({
           parentAgentId: target.agentId,
           stateDir: dlgStateDir,
         });
@@ -4703,10 +4720,11 @@ function probeDelegatedWorkloadPid(
   });
 }
 
-function cascadeReapDelegatedMaster(input: {
+function cascadeReapDelegatedMaster<RHook = never>(input: {
   readonly pin: VmPin;
   readonly stateDir: string;
   readonly pid?: number | undefined;
+  readonly completeDelegation: VmReconcileLifecycleHooks<RHook>["completeDelegation"];
 }) {
   return Effect.gen(function* () {
     const dlgStore = makePoolDelegationStore(input.stateDir);
@@ -4729,13 +4747,12 @@ function cascadeReapDelegatedMaster(input: {
       return;
     }
     for (const delegation of delegations) {
-      yield* Effect.ignore(poolComplete({
+      yield* Effect.ignore(input.completeDelegation({
         delegationId: delegation.delegationId,
         ownerId: delegation.ownerId,
         parentAgentId: input.pin.agentId,
         ...(input.pid !== undefined ? { pid: input.pid } : {}),
         stateDir: input.stateDir,
-        __bypassDelegationProxy: true,
       }));
     }
   });
@@ -4858,7 +4875,7 @@ function rotatePinnedCallerKey(input: {
   });
 }
 
-export function vmReconcile(options: VmReconcileOptions = {}) {
+export function vmReconcileCore<RHook = never>(options: VmReconcileOptions = {}, hooks: VmReconcileLifecycleHooks<RHook>) {
   return Effect.gen(function* () {
     const filterName = options.name !== undefined ? yield* validateVmName(options.name) : undefined;
     const concurrency = options.concurrency ?? 5;
@@ -5044,7 +5061,7 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
           } satisfies VmReconcileItem;
         });
 
-      const reconcileOne: Effect.Effect<VmReconcileItem, Fault, CursorApi | ReceiptStore | VmTransport | ArtifactDownloader> = Effect.gen(function* () {
+      const reconcileOne: Effect.Effect<VmReconcileItem, Fault, CursorApi | ReceiptStore | VmTransport | ArtifactDownloader | RHook> = Effect.gen(function* () {
         if (!options.dryRun && (sshVm?.host || pin.host)) {
           const dlgStore = makePoolDelegationStore(defaultStateDir());
           const delegations = yield* Effect.orElseSucceed(
@@ -5064,6 +5081,7 @@ export function vmReconcile(options: VmReconcileOptions = {}) {
                   pin: { ...pin, host: sshVm.host, sshUser },
                   stateDir: defaultStateDir(),
                   ...(watched.pid !== undefined ? { pid: watched.pid } : {}),
+                  completeDelegation: hooks.completeDelegation,
                 });
                 return {
                   agentId: pin.agentId,

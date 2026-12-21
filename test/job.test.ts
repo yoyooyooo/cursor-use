@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BunServices } from "@effect/platform-bun";
 import { Effect, Layer, Stream } from "effect";
-import { ArtifactDownloader, makeArtifactDownloader } from "../src/artifact-download.ts";
-import { CursorApi } from "../src/cursor-api.ts";
-import { Fault } from "../src/errors.ts";
+import { ArtifactDownloader, makeArtifactDownloader } from "../src/modules/artifacts/download.ts";
+import { CursorApi } from "../src/platform/cursor-api.ts";
+import { Fault } from "../src/kernel/errors.ts";
 import {
   buildSingleTurnEntrypointScript,
   buildSingleTurnJobPrompt,
@@ -20,10 +20,10 @@ import {
   makeJobStore,
   mintEpochFence,
   parseDurationSeconds,
-} from "../src/job.ts";
-import { makeQuotaStore, QuotaStore } from "../src/quota.ts";
-import { makeReceiptStore, ReceiptStore } from "../src/receipts.ts";
-import { VmTransport } from "../src/vm.ts";
+} from "../src/workflows/job.ts";
+import { makeQuotaStore, QuotaStore } from "../src/platform/quota.ts";
+import { makeReceiptStore, ReceiptStore } from "../src/platform/receipts.ts";
+import { VmTransport } from "../src/modules/vm/service.ts";
 
 describe("AH-1678 single-turn Exit-0 detached job runner", () => {
   test("parseDurationSeconds and FSM transition table enforce bounded invariants", () => {
@@ -395,7 +395,7 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
   });
 
   test("Windows jobSubmit defaults to C:/opt/cursor/artifacts and emits plain PowerShell 5.1 without bash.exe or Base64", async () => {
-    const { buildWindowsSingleTurnEntrypointScript, buildWindowsSingleTurnJobPrompt, DEFAULT_WINDOWS_ARTIFACTS_DIR } = await import("../src/job.ts");
+    const { buildWindowsSingleTurnEntrypointScript, buildWindowsSingleTurnJobPrompt, DEFAULT_WINDOWS_ARTIFACTS_DIR } = await import("../src/workflows/job.ts");
     expect(DEFAULT_WINDOWS_ARTIFACTS_DIR).toBe("C:/opt/cursor/artifacts");
     const ps1 = buildWindowsSingleTurnEntrypointScript({
       jobId: "job_winplain001",

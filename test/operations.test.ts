@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Fiber, Stream } from "effect";
 import { TestClock } from "effect/testing";
-import { ArtifactDownloader } from "../src/artifact-download.ts";
-import { CursorApi, type Method } from "../src/cursor-api.ts";
-import { Fault, FOLLOW_UP_BUSY_NEXT_STEP } from "../src/errors.ts";
-import { makeQuotaStore, QuotaStore } from "../src/quota.ts";
+import { ArtifactDownloader } from "../src/modules/artifacts/download.ts";
+import { CursorApi, type Method } from "../src/platform/cursor-api.ts";
+import { Fault, FOLLOW_UP_BUSY_NEXT_STEP } from "../src/kernel/errors.ts";
+import { makeQuotaStore, QuotaStore } from "../src/platform/quota.ts";
 import {
   agentResult,
   archiveAgent,
@@ -28,9 +28,9 @@ import {
   steer,
   unarchiveAgent,
   waitRun,
-} from "../src/operations.ts";
-import { makeReceiptStore, ReceiptStore, type Receipt } from "../src/receipts.ts";
-import { runTask } from "../src/run-task.ts";
+} from "../src/modules/agents/operations.ts";
+import { makeReceiptStore, ReceiptStore, type Receipt } from "../src/platform/receipts.ts";
+import { runTask } from "../src/workflows/run-task.ts";
 
 type Call = { method: Method; path: string; body?: unknown };
 

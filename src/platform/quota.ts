@@ -4,9 +4,9 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { Context, Effect, Layer, Schedule } from "effect";
 import { tryLoadQuotaConfigSync, type QuotaPoolConfig, type UserConfig } from "./config.ts";
-import { assertInput, Fault } from "./errors.ts";
+import { assertInput, Fault } from "../kernel/errors.ts";
 import { recordLifecycleEventBestEffort } from "./trace.ts";
-import type { ModelSelectionPlan, ResolvedCandidate } from "./model-roles.ts";
+import type { ModelSelectionPlan, ResolvedCandidate } from "../kernel/model-roles.ts";
 
 export const QUOTA_BAR_IDS = ["bar1", "bar2"] as const;
 export type QuotaBarId = (typeof QUOTA_BAR_IDS)[number];

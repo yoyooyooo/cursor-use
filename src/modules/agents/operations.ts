@@ -1,25 +1,25 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Clock, Effect, Option, Schema } from "effect";
-import { CursorApi, type Method } from "./cursor-api.ts";
-import { assertInput, Fault, FOLLOW_UP_BUSY_NEXT_STEP, updateFault, validateAgentId, validateRunId } from "./errors.ts";
-import { ReceiptStore, type Receipt, type ReceiptUsage } from "./receipts.ts";
-import * as S from "./schemas.ts";
-import { PoolStore } from "./pool.ts";
-import { resolveModelsAgainstCatalog, type ResolvedModelChoice } from "./model-roles.ts";
+import { CursorApi, type Method } from "../../platform/cursor-api.ts";
+import { assertInput, Fault, FOLLOW_UP_BUSY_NEXT_STEP, updateFault, validate, validateAgentId, validateRunId } from "../../kernel/errors.ts";
+import { ReceiptStore, type Receipt, type ReceiptUsage } from "../../platform/receipts.ts";
+import * as S from "../../kernel/schemas.ts";
+import { PoolStore } from "../pool/ports.ts";
+import { resolveModelsAgainstCatalog, type ResolvedModelChoice } from "../../kernel/model-roles.ts";
 import {
   classifyModelQuotaBar,
   filterPlanForLowCostTier,
   isQuotaExhaustionError,
   QuotaStore,
-} from "./quota.ts";
+} from "../../platform/quota.ts";
 import {
   parsePullRequestUrl,
   resolveLaunchPlan,
   validatePrompt,
   validateRepository,
   type LaunchInput,
-} from "./launch-input.ts";
-export { launchBody, previewLaunch, resolveLaunchPlan, type LaunchInput } from "./launch-input.ts";
+} from "../env/launch-input.ts";
+export { launchBody, previewLaunch, resolveLaunchPlan, type LaunchInput } from "../env/launch-input.ts";
 export {
   createEnvironment,
   deleteEnvironment,
@@ -46,14 +46,12 @@ export {
   type ResolvedEnvironmentCapabilities,
   type SetEnvironmentSecretInput,
   type UpdateEnvironmentInput,
-} from "./environments.ts";
+} from "../env/environments.ts";
 
 export const activeRunStatuses = new Set(["CREATING", "RUNNING", "WAITING_FOR_BACKGROUND_WORK"]);
 export const terminalRunStatuses = new Set(["FINISHED", "ERROR", "CANCELLED", "EXPIRED"]);
 
-export function validate<A>(thunk: () => A): Effect.Effect<A, Fault> {
-  return Effect.try({ try: thunk, catch: (error) => error instanceof Fault ? error : new Fault({ code: "INVALID_INPUT", message: "Invalid command input." }) });
-}
+export { validate };
 
 function request<A>(method: Method, path: string, schema: Schema.Codec<A>, body?: unknown) {
   return Effect.gen(function* () {
