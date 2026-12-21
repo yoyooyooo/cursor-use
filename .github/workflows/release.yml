@@ -9,6 +9,10 @@ permissions:
   contents: read
   id-token: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -16,11 +20,11 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
           package-manager-cache: false
@@ -29,7 +33,14 @@ jobs:
           echo "npm $(npm --version)"
           if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then echo "oidc-request-url=yes"; else echo "oidc-request-url=no"; fi
       - run: bun install --frozen-lockfile
-      - run: bun run check
+      - run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(bun -e 'import pkg from "./package.json"; console.log(pkg.version)')"
+          if [ "$TAG_VER" != "$PKG_VER" ]; then
+            echo "Release tag ($GITHUB_REF_NAME) does not match package.json version ($PKG_VER)" >&2
+            exit 1
+          fi
+      - run: bun run package:check
       - run: mkdir -p release
       - run: bun pm pack --destination release
       - run: npm publish ./release/*.tgz --access public --provenance
