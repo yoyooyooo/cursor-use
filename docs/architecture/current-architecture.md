@@ -72,6 +72,7 @@ cursor-use/
       http-boundary.ts
       quota.ts
       receipts.ts
+      subprocess.ts
       trace.ts
     kernel/
       duration.ts
@@ -137,9 +138,10 @@ cursor-use/
 
 ## 提供方与状态边界
 
-- [src/platform/cursor-api.ts](../../src/platform/cursor-api.ts) 是带 API 凭据的唯一服务边界，[src/platform/http-boundary.ts](../../src/platform/http-boundary.ts) 统一固定主机、认证、HTTP 诊断和受限读重试。POST 不重试，不提供任意 base URL。
-- [src/platform/cursor-events.ts](../../src/platform/cursor-events.ts) 用 Effect 的 SSE 解析器和 Stream 解码 UTF-8/分块，Scope 拥有连接及读取器；[src/modules/agents/run-stream.ts](../../src/modules/agents/run-stream.ts) 拥有重连、已输出游标、超时、410 降级和 Run 终态判断。
-- [src/platform/artifact-downloader.ts](../../src/platform/artifact-downloader.ts) 与 [src/modules/artifacts/download.ts](../../src/modules/artifacts/download.ts) 构成独立的无 API 凭据下载边界，只接受已验证 Cursor S3 主机，限制大小、不覆盖文件、计算摘要并保留失败文件；Scope 释放网络和文件句柄。
+- [src/platform/cursor-api.ts](../../src/platform/cursor-api.ts) 是带 API 凭据的唯一服务边界，[src/platform/http-boundary.ts](../../src/platform/http-boundary.ts) 基于 `effect/http`（`HttpClient.withScope`、`HttpClientRequest`、`FetchHttpClient`）与声明式 `Schedule` 统一固定主机、认证、有界流式响应读取和受限幂等读重试。付费 POST 绝不重试，不提供任意 base URL。
+- [src/platform/cursor-events.ts](../../src/platform/cursor-events.ts) 基于 `HttpClient.withScope`、`Stream` 与 `effect/encoding` `Sse` 解码 UTF-8/分块并容忍 `retry:` 指令前导，Scope 自动管理连接中止与流释放；[src/modules/agents/run-stream.ts](../../src/modules/agents/run-stream.ts) 拥有重连、已输出游标、超时、410 降级和 Run 终态判断。
+- [src/platform/artifact-downloader.ts](../../src/platform/artifact-downloader.ts) 与 [src/modules/artifacts/download.ts](../../src/modules/artifacts/download.ts) 基于 `HttpClient.withScope` 与 `Stream` 构成独立的无 API 凭据下载边界，只接受已验证 Cursor S3 主机，限制大小、不覆盖文件、计算摘要并保留失败文件；Scope 释放网络和文件句柄。
+- [src/platform/subprocess.ts](../../src/platform/subprocess.ts) 基于 `effect/process`（`ChildProcess`、`ChildProcessSpawner`）与 `Effect.scoped` 托管 SSH、rsync、scp、Tailscale 探测与委托池 SSH RPC 子进程（Fiber 中断或超时自动触发 `SIGTERM` 至 `SIGKILL` 阶梯清理）；委托池 stdio JSON-RPC 通过 `Stream` 与 `effect/encoding` `Ndjson` 有界帧管道编解码。
 - [src/modules/env/launch-input.ts](../../src/modules/env/launch-input.ts) 是纯输入规范化与 dry-run，不访问远端；模型目录校验由提交操作负责。
 - [src/platform/config.ts](../../src/platform/config.ts) 在 CLI 边界读取并严格解析 `~/.cursor-use/config.json`，只保存版本化的模型和等待偏好。缺文件使用内置默认值，坏文件直接失败；不读 Key，不移动状态库。
 - [src/kernel/schemas.ts](../../src/kernel/schemas.ts) 在边界用 Effect Schema 验证关键字段，保留提供方附加结果信息。

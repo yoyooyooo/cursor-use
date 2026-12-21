@@ -6,6 +6,7 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+- Migrate HTTP transport, SSE/NDJSON streaming, and child-process execution onto native `effect@4.2.1` primitives (`effect/http` `HttpClient.withScope` + `FetchHttpClient` + declarative `Schedule` retry preserving zero paid-POST retries, `effect/encoding` `Sse` / `Ndjson` stream pipelines, and `effect/process` `ChildProcess` + `ChildProcessSpawner` scoped lifecycle with automatic Fiber-interruption cleanup).
 - Refactor `src/host/cli` onto declarative `effect/cli` 4.2.1 combinators (`Flag.Literals`, bounded integer/duration/file/JSON flag combinators, `Flag.withAlias` & `Command.withAlias("ls")`, `Flag.withFallbackConfig` for `CURSOR_USE_COMPACT` / `CURSOR_USE_HOST` / `CURSOR_USE_POOL_ENDPOINT`, `GlobalFlag.Setting` + `--completions <shell>`, `CommandSpec` skill-drift contract verification, and fast in-process `Command.runWith` + `Stdio.layerTest` unit coverage).
 - Reorganize `src/` into a strict five-layer unidirectional DAG (`host -> workflows -> modules -> platform -> kernel`), breaking the `operations <-> pool <-> vm <-> run-task` circular dependency cluster and adding `test/architecture-dag.test.ts` CI enforcement.
 - Upgrade `effect`, `@effect/platform-bun`, and `@effect/platform-node-shared` to stable `4.2.1` (`effect/cli` with `CliOutput.Presenter`, `effect/encoding` `Sse`, `Schema.StructWithRest` forward-compatible response decoding, and updated zero-dependency core `THIRD_PARTY_NOTICES.md`).

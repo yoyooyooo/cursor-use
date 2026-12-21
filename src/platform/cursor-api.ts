@@ -1,8 +1,16 @@
-import { Context, Effect, Layer, Stream } from "effect";
-import { tryLoadQuotaConfigSync } from "./config.ts";
+import { Cause, Clock, Context, Duration, Effect, Layer, Schedule, Schema, Stream } from "effect";
 import { Fault } from "../kernel/errors.ts";
-import { httpFailure, networkFailure, openCursorResponse, readResponseText, type Method, type ClientOptions } from "./http-boundary.ts";
+import { tryLoadQuotaConfigSync } from "./config.ts";
 import { cursorEvents, type WireEvent } from "./cursor-events.ts";
+import {
+  type ClientOptions,
+  cursorRequestTimeoutFault,
+  executeScopedCursorRequest,
+  httpResponseFailure,
+  makeFetchHttpClientLayer,
+  type Method,
+  readBoundedResponseText,
+} from "./http-boundary.ts";
 import { defaultStateDir, makeQuotaStore } from "./quota.ts";
 import { recordLifecycleEventBestEffort } from "./trace.ts";
 export type { Method } from "./http-boundary.ts";
@@ -13,6 +21,7 @@ export class CursorApi extends Context.Service<CursorApi, {
 }>()("cursor-use/CursorApi") {}
 
 export const MAX_AUTO_RETRY_AFTER_SECONDS = 30;
+const JsonUnknownCodec = Schema.fromJsonString(Schema.Unknown);
 
 export function isIdempotentLifecycleWrite(method: Method, path: string, body?: unknown): boolean {
   return method === "POST" && body === undefined && (
@@ -39,67 +48,123 @@ function computeNetworkRetryDelayMs(retryIndex: number, baseDelayMs: number): nu
   return secondBase + jitter;
 }
 
+function isTransientGetNetworkError(method: Method, error: Fault): boolean {
+  if (method !== "GET" || error.code !== "NETWORK_ERROR" || error.uncertain !== false) return false;
+  if (error.status !== undefined) return false;
+  if (/^(?:The operation was aborted|signal is aborted|This operation was aborted)/i.test(error.message)) return false;
+  return true;
+}
+
+function makeCursorRetrySchedule(
+  method: Method,
+  path: string,
+  body: unknown,
+  retryBaseDelayMs: number,
+): Schedule.Schedule<number, Fault> {
+  return Schedule.fromStepWithMetadata(
+    Effect.sync(() => {
+      let networkRetries = 0;
+      return (meta: Schedule.InputMetadata<Fault>) => {
+        const attemptIndex = meta.attempt - 1;
+        const error = meta.input;
+        const retryAfter = (error.details as { retryAfterSeconds?: number } | undefined)?.retryAfterSeconds;
+        const retrySafe = method === "GET" || isIdempotentLifecycleWrite(method, path, body);
+        const server5xxRetry = method === "GET" && Boolean(error.status && error.status >= 500) && attemptIndex < 2;
+        const rateRetry =
+          retrySafe
+          && error.status === 429
+          && error.uncertain === false
+          && (retryAfter === undefined || retryAfter <= MAX_AUTO_RETRY_AFTER_SECONDS)
+          && attemptIndex < 4;
+        const networkRetry = isTransientGetNetworkError(method, error) && networkRetries < 2;
+
+        if (!server5xxRetry && !rateRetry && !networkRetry) {
+          return Cause.done(attemptIndex);
+        }
+
+        let delayMs: number;
+        if (networkRetry) {
+          delayMs = computeNetworkRetryDelayMs(networkRetries, retryBaseDelayMs);
+          networkRetries += 1;
+        } else if (rateRetry) {
+          recordLifecycleEventBestEffort(undefined, {
+            eventType: "api_retry_429",
+            details: { method, path, attempt: attemptIndex, retryAfterSeconds: retryAfter },
+          });
+          delayMs = retryAfter !== undefined
+            ? Math.max(250, retryAfter * 1000)
+            : Math.min(8_000, 500 * 2 ** attemptIndex);
+        } else {
+          delayMs = 250 * 2 ** attemptIndex;
+        }
+        return Effect.succeed([attemptIndex, Duration.millis(delayMs)] as [number, Duration.Duration]);
+      };
+    }),
+  );
+}
+
 export function makeCursorApi(options: CursorApiOptions): typeof CursorApi.Service {
   const maxBytes = options.maxBytes ?? 8 * 1024 * 1024;
+  const timeoutMs = options.timeoutMs ?? 120_000;
   const retryBaseDelayMs = options.retryBaseDelayMs ?? 150;
+  const httpLayer = makeFetchHttpClientLayer(options.fetch);
+  const decodeJsonUnknown = Schema.decodeUnknownEffect(JsonUnknownCodec);
 
-  const once = (method: Method, path: string, body?: unknown) => Effect.tryPromise({
-    try: async (signal) => {
-      const response = await openCursorResponse(options, method, path, signal, body);
-      const text = await readResponseText(response, maxBytes, method !== "GET");
-      if (!response.ok) throw httpFailure(response, method, path, text, options.apiKey);
-      if (response.status === 204) return {};
-      try { return JSON.parse(text) as unknown; }
-      catch { throw new Fault({ code: "PROVIDER_CONTRACT", message: "Cursor returned invalid JSON.", uncertain: method !== "GET" }); }
-    },
-    catch: (error) => networkFailure(error, method, options.apiKey),
-  });
-
-  const isTransientGetNetworkError = (method: Method, error: Fault): boolean => {
-    if (method !== "GET" || error.code !== "NETWORK_ERROR" || error.uncertain !== false) return false;
-    // Never retry HTTP errors or caller-aborted requests
-    if (error.status !== undefined) return false;
-    if (/^(?:The operation was aborted|signal is aborted|This operation was aborted)/i.test(error.message)) return false;
-    return true;
-  };
-
-  return { request: (method, path, body) => Effect.gen(function* () {
-    let networkRetries = 0;
-    for (let attempt = 0; ; attempt++) {
+  const executeOnce = (method: Method, path: string, body?: unknown): Effect.Effect<unknown, Fault> =>
+    Effect.gen(function* () {
       if (options.beforeRequest) {
         yield* options.beforeRequest(method, path);
       }
-      const result = yield* Effect.result(once(method, path, body));
-      if (result._tag === "Success") return result.success;
-      const error = result.failure;
-      const retryAfter = (error.details as { retryAfterSeconds?: number } | undefined)?.retryAfterSeconds;
-      const retrySafe = method === "GET" || isIdempotentLifecycleWrite(method, path, body);
-      const server5xxRetry = method === "GET" && Boolean(error.status && error.status >= 500) && attempt < 2;
-      const rateRetry = retrySafe
-        && error.status === 429
-        && error.uncertain === false
-        && (retryAfter === undefined || retryAfter <= MAX_AUTO_RETRY_AFTER_SECONDS)
-        && attempt < 4;
-      const networkRetry = isTransientGetNetworkError(method, error) && networkRetries < 2;
-      if (!server5xxRetry && !rateRetry && !networkRetry) return yield* Effect.fail(error);
-      let delayMs: number;
-      if (networkRetry) {
-        delayMs = computeNetworkRetryDelayMs(networkRetries, retryBaseDelayMs);
-        networkRetries++;
-      } else if (rateRetry) {
-        recordLifecycleEventBestEffort(undefined, {
-          eventType: "api_retry_429",
-          details: { method, path, attempt, retryAfterSeconds: retryAfter },
-        });
-        delayMs = retryAfter !== undefined ? Math.max(250, retryAfter * 1000) : Math.min(8_000, 500 * 2 ** attempt);
-      } else {
-        delayMs = 250 * 2 ** attempt;
-      }
-      if (delayMs > 0) yield* Effect.sleep(delayMs);
-    }
-  }), events: (path, lastEventId) => options.beforeRequest
-    ? Stream.unwrap(options.beforeRequest("GET", path).pipe(Effect.map(() => cursorEvents(options, path, lastEventId))))
-    : cursorEvents(options, path, lastEventId) };
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const response = yield* executeScopedCursorRequest(
+            options,
+            method,
+            path,
+            body,
+            undefined,
+            "application/json",
+            httpLayer,
+          );
+          const text = yield* readBoundedResponseText(response, maxBytes, method !== "GET", method, options.apiKey);
+          if (response.status < 200 || response.status >= 300) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            return yield* Effect.fail(httpResponseFailure(response, method, path, text, options.apiKey, nowMs));
+          }
+          if (response.status === 204) return {};
+          return yield* decodeJsonUnknown(text).pipe(
+            Effect.mapError(
+              () =>
+                new Fault({
+                  code: "PROVIDER_CONTRACT",
+                  message: "Cursor returned invalid JSON.",
+                  uncertain: method !== "GET",
+                }),
+            ),
+          );
+        }),
+      ).pipe(
+        Effect.timeoutOrElse({
+          duration: timeoutMs,
+          orElse: () => Effect.fail(cursorRequestTimeoutFault(method)),
+        }),
+      );
+    });
+
+  return {
+    request: (method, path, body) =>
+      executeOnce(method, path, body).pipe(
+        Effect.retry(makeCursorRetrySchedule(method, path, body, retryBaseDelayMs)),
+      ),
+    events: (path, lastEventId) =>
+      options.beforeRequest
+        ? Stream.unwrap(
+            options.beforeRequest("GET", path).pipe(
+              Effect.map(() => cursorEvents(options, path, lastEventId)),
+            ),
+          )
+        : cursorEvents(options, path, lastEventId),
+  };
 }
 
 export const CursorApiLive = Layer.sync(CursorApi, () => {

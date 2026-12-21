@@ -13,6 +13,8 @@ test("the HTTP boundary pins the host, refuses redirects and authenticates only 
   expect(calls[0]?.url).toBe("https://api.cursor.com/v1/me");
   expect(calls[0]?.init.redirect).toBe("error");
   expect(new Headers(calls[0]?.init.headers).get("Authorization")).toBe("Bearer unit-test-key");
+  expect(new Headers(calls[0]?.init.headers).has("traceparent")).toBe(false);
+  expect(new Headers(calls[0]?.init.headers).has("b3")).toBe(false);
 });
 
 test("POST transport failures remain unknown, redact the key and never retry", async () => {
@@ -84,6 +86,35 @@ test("HTTP request timeouts preserve unknown POST outcomes and request diagnosti
   if (result._tag !== "Failure") throw new Error("Expected failure");
   expect(result.failure).toMatchObject({ uncertain: true, details: { providerCode: "upstream_timeout", requestId: "trace-1" } });
   expect(count).toBe(1);
+});
+
+test("client-side deadline aborts scoped HttpClient signal and marks paid POST as OUTCOME_UNKNOWN without retrying", async () => {
+  let calls = 0;
+  let signal: AbortSignal | undefined;
+  const api = makeCursorApi({
+    apiKey: "unit-test-key",
+    timeoutMs: 500,
+    fetch: (_url, init) => {
+      calls += 1;
+      signal = init.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    },
+  });
+  const result = await Effect.runPromise(
+    Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(Effect.result(api.request("POST", "/v1/agents", { prompt: { text: "paid" } })));
+      yield* TestClock.adjust("1 second");
+      return yield* Fiber.join(fiber);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+  expect(calls).toBe(1);
+  expect(signal?.aborted).toBe(true);
+  expect(result._tag).toBe("Failure");
+  if (result._tag === "Failure") {
+    expect(result.failure).toMatchObject({ code: "OUTCOME_UNKNOWN", uncertain: true });
+  }
 });
 
 test("long rate-limit delays are exposed without hidden retry loops", async () => {
@@ -251,4 +282,37 @@ test("GET NETWORK_ERROR retries up to 2 times with retryBaseDelayMs: 0 while mut
     }
     expect(mutCalls).toBe(1);
   }
+});
+
+test("stalled response body after 200 headers aborts scoped signal on timeoutMs and never retries paid POST", async () => {
+  let calls = 0;
+  let aborted = false;
+  const api = makeCursorApi({
+    apiKey: "unit-test-key",
+    timeoutMs: 30,
+    fetch: async (_url, init) => {
+      calls += 1;
+      init.signal?.addEventListener("abort", () => {
+        aborted = true;
+      });
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("{\"id\":"));
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  const result = await Effect.runPromise(Effect.result(api.request("POST", "/v1/agents", { prompt: { text: "run" } })));
+  expect(result._tag).toBe("Failure");
+  if (result._tag === "Failure") {
+    expect(result.failure.code).toBe("OUTCOME_UNKNOWN");
+    expect(result.failure.uncertain).toBe(true);
+  }
+  expect(calls).toBe(1);
+  expect(aborted).toBe(true);
 });

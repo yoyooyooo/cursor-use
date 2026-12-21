@@ -29,6 +29,23 @@ test("SSE decoder handles split UTF-8, CRLF, multiline JSON and equal result/don
   expect(headers?.get("Accept")).toBe("text/event-stream");
 });
 
+test("SSE stream ignores WHATWG retry preamble directives and isolates parser state across stream runs", async () => {
+  const wire = 'retry: 3000\r\nevent: assistant\r\nid: ev-retry-1\r\ndata: {"text":"after-retry"}\r\n\r\nevent: done\r\nid: ev-retry-2\r\ndata: {}\r\n\r\n';
+  const api = makeCursorApi({
+    apiKey: "test-only-key",
+    fetch: async () =>
+      new Response(wire, {
+        headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+      }),
+  });
+  const sseStream = api.events(path);
+  const first = await Effect.runPromise(Stream.runCollect(sseStream));
+  const second = await Effect.runPromise(Stream.runCollect(sseStream));
+  expect(first.map((v) => v.event)).toEqual(["assistant", "done"]);
+  expect(second.map((v) => v.event)).toEqual(["assistant", "done"]);
+  expect(first[0]?.data).toEqual({ text: "after-retry" });
+});
+
 test("SSE finalization cancels its reader and aborts its transport on interruption", async () => {
   let cancelled = false;
   let signal: AbortSignal | undefined;

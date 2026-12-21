@@ -458,6 +458,35 @@ describe("pool-delegation (AH-1693 Slice B)", () => {
     if (!resp.ok) {
       expect(resp.error.code).toBe("INVALID_INPUT");
     }
+
+    // Also verify streaming servePoolStdio recovers from an oversized frame and serves subsequent NDJSON frames
+    const dlgStore = makePoolDelegationStore(stateDir);
+    const minted = await Effect.runPromise(dlgStore.mint({
+      endpoint: "ssh://ubuntu@fake-control",
+      maxVms: 1,
+      allowedEnvs: ["env-linux"],
+      parentAgentId: "bc-parent-ndjson",
+      slidingTtlSeconds: 900,
+    }));
+    const stdin = new PassThrough();
+    const outLines: Array<string> = [];
+    const serveFiber = servePoolStdio(buildPoolServeDeps(stateDir), {
+      stdin,
+      writeLine: (line) => outLines.push(line),
+    }).pipe(Effect.provide(layers));
+    stdin.write(`${"y".repeat(POOL_RPC_MAX_REQUEST_BYTES + 64)}\n`);
+    const validFrame = Buffer.from(
+      `${JSON.stringify({ schema: POOL_RPC_SCHEMA, token: minted.rawToken, method: "heartbeat" })}\n`,
+      "utf8",
+    );
+    // Split frame across two byte writes to exercise Stream.decodeText() + Ndjson framing
+    stdin.write(validFrame.subarray(0, 17));
+    stdin.write(validFrame.subarray(17));
+    stdin.end();
+    await Effect.runPromise(serveFiber);
+    expect(outLines).toHaveLength(2);
+    expect(JSON.parse(outLines[0]!)).toMatchObject({ ok: false, error: { code: "INVALID_INPUT" } });
+    expect(JSON.parse(outLines[1]!)).toMatchObject({ ok: true });
   });
 
   test("prevents concurrent pool.acquire TOCTOU quota race, rejects float min/max, and binds delayed parentAgentId", async () => {
