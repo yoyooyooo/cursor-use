@@ -80,9 +80,9 @@ cursor-use/
 
 ## CLI 执行边界
 
-[src/cli.ts](../../src/cli.ts) 使用 `effect/unstable/cli` 定义根命令和业务子命令，名称和版本从包元数据读取。仅启用 Help 和 Version 框架全局选项，不启用交互 wizard；业务 JSON 不依赖交互终端。
+[src/cli.ts](../../src/cli.ts) 使用 `effect/cli` 定义根命令和业务子命令，名称和版本从包元数据读取。仅启用 Help 和 Version 框架全局选项，不启用交互 wizard；业务 JSON 不依赖交互终端。
 
-当前 beta 在解析失败时也通过 Console.log 输出帮助。因此入口暂存框架帮助/版本文本；普通帮助正常退出，解析错误转为 JSON。此缓冲只服务框架文本，不接管业务输出。预期 Fault、缺陷与中断分别处理，不依赖关闭框架日志来隐藏业务失败。
+入口通过 `CliOutput.layerPresenter` 接管框架输出事件：正常帮助与版本信息直出 stdout，解析失败（`InvalidInvocation`）抑制向 stdout 倾倒帮助文本，由统一错误出口将格式化后的诊断写入 stderr `INVALID_INPUT` JSON 信封。预期 Fault、缺陷与中断分别处理，不依赖关闭框架日志来隐藏业务失败。
 
 [src/main.ts](../../src/main.ts) 提供 BunServices、CursorApiLive、ReceiptStoreLive、ArtifactDownloaderLive，通过 BunRuntime.runMain 执行。[output.ts](../../src/output.ts) 等待 stdout/stderr 写完成回调，普通结果是单个 JSON，SSE 消费是逐行 JSON；两者不进入框架帮助缓冲。
 

@@ -1,5 +1,5 @@
-import { Cause, Console, Effect, Exit, FileSystem, Option, Schema } from "effect";
-import { Argument, CliConfig, Command, Flag, GlobalFlag } from "effect/unstable/cli";
+import { Cause, Effect, Exit, FileSystem, Option, Schema } from "effect";
+import { Argument, CliConfig, CliOutput, Command, Flag, GlobalFlag } from "effect/cli";
 import { name, version } from "../package.json";
 import { assertInput, Fault, formatErrorEnvelope } from "./errors.ts";
 import { respond, writeJson, writeText } from "./output.ts";
@@ -29,18 +29,19 @@ import * as vmClusterOps from "./vm-cluster.ts";
 import { getEmbeddedSkill, installBundledSkill, resolveBundledSkillPath, uninstallBundledSkill } from "./skill.ts";
 import { traceEvents } from "./trace.ts";
 
-const optionalString = (name: string) => Flag.string(name).pipe(Flag.optional);
-const id = Flag.string("agent-id");
-const runId = Flag.string("run-id");
-const limit = Flag.integer("limit").pipe(Flag.withDefault(20));
+const optionalString = (name: string) => Flag.String(name).pipe(Flag.optional);
+const booleanFlag = (name: string) => Flag.Boolean(name).pipe(Flag.withDefault(false));
+const id = Flag.String("agent-id");
+const runId = Flag.String("run-id");
+const limit = Flag.Int("limit").pipe(Flag.withDefault(20));
 const cursor = optionalString("cursor");
 const promptFlags = { prompt: optionalString("prompt"), promptFile: optionalString("prompt-file") };
 const optional = Option.getOrUndefined;
-const pageFlags = { all: Flag.boolean("all"), maxPages: Flag.integer("max-pages").pipe(Flag.withDefault(10)) };
+const pageFlags = { all: booleanFlag("all"), maxPages: Flag.Int("max-pages").pipe(Flag.withDefault(10)) };
 const waitTimeout = optionalString("timeout");
-const waitInterval = Flag.integer("interval").pipe(Flag.optional);
+const waitInterval = Flag.Int("interval").pipe(Flag.optional);
 const streamTimeout = optionalString("timeout");
-const streamReconnects = Flag.integer("reconnects").pipe(Flag.optional);
+const streamReconnects = Flag.Int("reconnects").pipe(Flag.optional);
 
 function resolveAlias(
   values: ReadonlyArray<readonly [string, string | undefined]>,
@@ -75,18 +76,18 @@ const launchTargetFlags = {
   repo: optionalString("repo"),
   ref: optionalString("ref"),
   pr: optionalString("pr").pipe(Flag.withDescription("Target an existing GitHub pull request URL.")),
-  scratch: Flag.boolean("scratch").pipe(Flag.withDescription("Launch a no-repo agent on the universal cloud image.")),
+  scratch: booleanFlag("scratch").pipe(Flag.withDescription("Launch a no-repo agent on the universal cloud image.")),
   model: optionalString("model").pipe(Flag.withDescription("Model ID, @role from config.json modelRoles, or <model|@role>:<level>[:fast|slow].")),
   tier: optionalString("tier").pipe(Flag.withDescription("Low-cost quota tier guard (cheap | tiny | auto); cheap/tiny never escalate to @worker.")),
   name: optionalString("name"),
-  autoPr: Flag.boolean("auto-pr"),
-  pushToRef: Flag.boolean("push-to-ref").pipe(Flag.withDescription("Push commits directly to the PR branch or non-protected startingRef.")),
-  skipReviewerRequest: Flag.boolean("skip-reviewer-request"),
+  autoPr: booleanFlag("auto-pr"),
+  pushToRef: booleanFlag("push-to-ref").pipe(Flag.withDescription("Push commits directly to the PR branch or non-protected startingRef.")),
+  skipReviewerRequest: booleanFlag("skip-reviewer-request"),
   mode: optionalString("mode"),
   requestId: optionalString("request-id"),
   modelParams: optionalString("model-params-file"),
   repos: optionalString("repos-file"),
-  dryRun: Flag.boolean("dry-run"),
+  dryRun: booleanFlag("dry-run"),
 };
 
 function readInputFile(path: string, maxBytes: number) {
@@ -197,9 +198,9 @@ const oneShotRun = Command.make("run", {
   pullArtifacts: optionalString("pull-artifacts").pipe(Flag.withDescription("Download all produced artifacts into this local directory.")),
   artifactsDir: optionalString("artifacts-dir").pipe(Flag.withDescription("Alias for --pull-artifacts.")),
   out: optionalString("out").pipe(Flag.withDescription("Normalized alias for --pull-artifacts.")),
-  archiveOnFinish: Flag.boolean("archive-on-finish").pipe(Flag.withDescription("Archive the Cloud Agent once the run finishes and artifacts are verified.")),
-  allowEmptyResult: Flag.boolean("allow-empty-result"),
-  delegatePool: Flag.integer("delegate-pool").pipe(Flag.optional, Flag.withDescription("Mint a parent-lease-bound delegated pool capability allowing up to <N> (1-32) child VMs with zero CURSOR_API_KEY.")),
+  archiveOnFinish: booleanFlag("archive-on-finish").pipe(Flag.withDescription("Archive the Cloud Agent once the run finishes and artifacts are verified.")),
+  allowEmptyResult: booleanFlag("allow-empty-result"),
+  delegatePool: Flag.Int("delegate-pool").pipe(Flag.optional, Flag.withDescription("Mint a parent-lease-bound delegated pool capability allowing up to <N> (1-32) child VMs with zero CURSOR_API_KEY.")),
   delegateEnvs: optionalString("delegate-envs").pipe(Flag.withDescription("Comma-separated allowed environments for --delegate-pool (defaults to target --env).")),
   delegateEndpoint: optionalString("delegate-endpoint").pipe(Flag.withDescription("Control-plane SSH endpoint (ssh://user@host) for --delegate-pool (defaults to CURSOR_USE_POOL_ENDPOINT or auto-detected Tailscale host).")),
 }, (args) => respond(Effect.gen(function* () {
@@ -225,7 +226,7 @@ const oneShotRun = Command.make("run", {
 }))).pipe(Command.withDescription("One-shot batch lifecycle: idempotent launch, wait, artifact pull, and optional archive-on-finish."));
 
 const agents = Command.make("agents").pipe(Command.withSubcommands([
-  Command.make("list", { limit, cursor, ...pageFlags, excludeArchived: Flag.boolean("exclude-archived"), prUrl: optionalString("pr-url") }, (args) => respond(operations.listAgents(args.limit, optional(args.cursor), { ...args, includeArchived: args.excludeArchived ? false : undefined, prUrl: optional(args.prUrl) }))),
+  Command.make("list", { limit, cursor, ...pageFlags, excludeArchived: booleanFlag("exclude-archived"), prUrl: optionalString("pr-url") }, (args) => respond(operations.listAgents(args.limit, optional(args.cursor), { ...args, includeArchived: args.excludeArchived ? false : undefined, prUrl: optional(args.prUrl) }))),
   Command.make("show", { agentId: id }, (args) => respond(operations.getAgent(args.agentId))),
   Command.make("result", { agentId: id, runId: optionalString("run-id") }, args => respond(operations.agentResult(args.agentId, optional(args.runId)))).pipe(Command.withDescription("Summarize Agent, Run, usage and artifacts. emptyResult is true when result text is missing; FINISHED is not task acceptance.")),
   Command.make("launch", launchTargetFlags, (args) => respond(Effect.gen(function* () {
@@ -234,7 +235,7 @@ const agents = Command.make("agents").pipe(Command.withSubcommands([
   }))).pipe(Command.withDescription("Start a paid Cloud Agent. Saves a recovery receipt before submission.")),
   Command.make("follow-up", {
     agentId: id, ...promptFlags, requestId: optionalString("request-id"), mode: optionalString("mode"),
-    wait: Flag.boolean("wait").pipe(Flag.withDescription("Wait until the agent is idle, then POST this follow-up once. Follow-up is never queued while busy.")),
+    wait: booleanFlag("wait").pipe(Flag.withDescription("Wait until the agent is idle, then POST this follow-up once. Follow-up is never queued while busy.")),
     timeout: waitTimeout, interval: waitInterval,
   }, (args) => respond(Effect.gen(function* () {
     const prompt = yield* readPrompt(args);
@@ -255,7 +256,7 @@ const agents = Command.make("agents").pipe(Command.withSubcommands([
   }))).pipe(Command.withDescription("Steer an active or idle Cloud Agent turn in-flight (delivery=steer) with a recovery receipt.")),
   Command.make("archive", { agentId: id }, (args) => respond(operations.archiveAgent(args.agentId))).pipe(Command.withDescription("Idempotently soft-archive an Agent after work is complete.")),
   Command.make("unarchive", { agentId: id }, (args) => respond(operations.unarchiveAgent(args.agentId))).pipe(Command.withDescription("Idempotently unarchive an Agent so it can accept new runs.")),
-  Command.make("delete", { agentId: id, confirm: Flag.boolean("confirm") }, (args) => respond(operations.deleteAgent(args.agentId, args.confirm))).pipe(Command.withDescription("Permanently delete an Agent, its transcript, and artifacts (requires --confirm).")),
+  Command.make("delete", { agentId: id, confirm: booleanFlag("confirm") }, (args) => respond(operations.deleteAgent(args.agentId, args.confirm))).pipe(Command.withDescription("Permanently delete an Agent, its transcript, and artifacts (requires --confirm).")),
   Command.make("stream", {
     agentId: id,
     afterEvent: optionalString("after-event"),
@@ -277,7 +278,7 @@ const agents = Command.make("agents").pipe(Command.withSubcommands([
     );
   }))).pipe(Command.withDescription("Stream real-time SSE events across all runs of an Agent.")),
   Command.make("usage", { agentId: id, runId: optionalString("run-id") }, (args) => respond(operations.usage(args.agentId, optional(args.runId)))).pipe(Command.withDescription("Read official v1 token usage and cost breakdown for an Agent or Run.")),
-  Command.make("reconcile", { requestId: Flag.string("request-id") }, (args) => respond(operations.reconcile(args.requestId))),
+  Command.make("reconcile", { requestId: Flag.String("request-id") }, (args) => respond(operations.reconcile(args.requestId))),
 ]));
 
 const runs = Command.make("runs").pipe(Command.withSubcommands([
@@ -310,7 +311,7 @@ const runs = Command.make("runs").pipe(Command.withSubcommands([
 
 const receipts = Command.make("receipts").pipe(Command.withSubcommands([
   Command.make("list", {
-    limit: Flag.integer("limit").pipe(Flag.optional),
+    limit: Flag.Int("limit").pipe(Flag.optional),
     state: optionalString("state"),
     operation: optionalString("operation"),
   }, (args) => respond(operations.listReceipts({
@@ -318,8 +319,8 @@ const receipts = Command.make("receipts").pipe(Command.withSubcommands([
     state: optional(args.state),
     operation: optional(args.operation),
   }))),
-  Command.make("show", { requestId: Flag.string("request-id") }, (args) => respond(Effect.gen(function* () { return yield* (yield* ReceiptStore).get(args.requestId); }))),
-  Command.make("bind-run", { requestId: Flag.string("request-id"), runId, confirm: Flag.boolean("confirm") }, args => respond(operations.bindRun(args.requestId, args.runId, args.confirm))),
+  Command.make("show", { requestId: Flag.String("request-id") }, (args) => respond(Effect.gen(function* () { return yield* (yield* ReceiptStore).get(args.requestId); }))),
+  Command.make("bind-run", { requestId: Flag.String("request-id"), runId, confirm: booleanFlag("confirm") }, args => respond(operations.bindRun(args.requestId, args.runId, args.confirm))),
 ]));
 
 const EnvRepoListSchema = Schema.Array(Schema.Union([
@@ -363,12 +364,12 @@ const envSecretsCommand = Command.make("secrets").pipe(
     Command.make("set", {
       name: optionalString("name"),
       id: optionalString("id"),
-      secretName: Flag.string("secret-name").pipe(Flag.withDescription("Environment variable / secret name (1-255 ASCII letters, digits, underscores).")),
-      valueStdin: Flag.boolean("value-stdin").pipe(Flag.withDescription("Read secret value from piped/redirected standard input (strips one trailing newline unless --raw-stdin).")),
-      rawStdin: Flag.boolean("raw-stdin").pipe(Flag.withDescription("Preserve exact trailing newline bytes when reading --value-stdin.")),
+      secretName: Flag.String("secret-name").pipe(Flag.withDescription("Environment variable / secret name (1-255 ASCII letters, digits, underscores).")),
+      valueStdin: booleanFlag("value-stdin").pipe(Flag.withDescription("Read secret value from piped/redirected standard input (strips one trailing newline unless --raw-stdin).")),
+      rawStdin: booleanFlag("raw-stdin").pipe(Flag.withDescription("Preserve exact trailing newline bytes when reading --value-stdin.")),
       fromEnv: optionalString("from-env").pipe(Flag.withDescription("Read secret value directly from this caller environment variable name without exposing it in CLI argv.")),
       type: optionalString("type").pipe(Flag.withDescription("Secret type: runtime_secret (default) or environment_variable.")),
-      repo: Flag.string("repo").pipe(Flag.atLeast(0), Flag.withDescription("Optional HTTPS GitHub repository URL scope (repeatable).")),
+      repo: Flag.String("repo").pipe(Flag.atLeast(0), Flag.withDescription("Optional HTTPS GitHub repository URL scope (repeatable).")),
       versionId: optionalString("version-id").pipe(Flag.withDescription("Optional existing secret version ID to update.")),
     }, (args) => respond(Effect.gen(function* () {
       const value = yield* operations.resolveSecretValueInput({
@@ -389,9 +390,9 @@ const envSecretsCommand = Command.make("secrets").pipe(
     Command.make("delete", {
       name: optionalString("name"),
       id: optionalString("id"),
-      secretName: Flag.string("secret-name"),
+      secretName: Flag.String("secret-name"),
       versionId: optionalString("version-id"),
-      confirm: Flag.boolean("confirm"),
+      confirm: booleanFlag("confirm"),
     }, (args) => respond(operations.deleteEnvironmentSecret({
       name: optional(args.name),
       id: optional(args.id),
@@ -409,7 +410,7 @@ const environments = Command.make("envs").pipe(Command.withSubcommands([
     ...pageFlags,
     query: optionalString("query"),
     owner: optionalString("owner"),
-    named: Flag.boolean("named"),
+    named: booleanFlag("named"),
     repo: optionalString("repo"),
   }, (args) => respond(operations.listEnvironments(args.limit, optional(args.cursor), {
     ...args,
@@ -423,15 +424,15 @@ const environments = Command.make("envs").pipe(Command.withSubcommands([
     id: optionalString("id"),
   }, (args) => respond(operations.showEnvironment({ name: optional(args.name), id: optional(args.id) }))).pipe(Command.withDescription("Show authoritative environment configuration, snapshot repositories, and active Build status by --name or --id.")),
   Command.make("create", {
-    name: Flag.string("name").pipe(Flag.withDescription("Saved environment name (1-255 characters; unique per owner).")),
+    name: Flag.String("name").pipe(Flag.withDescription("Saved environment name (1-255 characters; unique per owner).")),
     owner: optionalString("owner").pipe(Flag.withDescription("Environment owner scope: personal (default) or team.")),
-    repo: Flag.string("repo").pipe(Flag.atLeast(0), Flag.withDescription("HTTPS GitHub repository URL attached to the environment (repeatable, up to 300).")),
+    repo: Flag.String("repo").pipe(Flag.atLeast(0), Flag.withDescription("HTTPS GitHub repository URL attached to the environment (repeatable, up to 300).")),
     reposFile: optionalString("repos-file").pipe(Flag.withDescription("JSON file listing repository URLs or {url} objects.")),
-    noRepos: Flag.boolean("no-repos").pipe(Flag.withDescription("Explicitly create a repository-free environment (repos: []).")),
+    noRepos: booleanFlag("no-repos").pipe(Flag.withDescription("Explicitly create a repository-free environment (repos: []).")),
     config: optionalString("config").pipe(Flag.withDescription("Inline environment.json configuration object string.")),
     configFile: optionalString("config-file").pipe(Flag.withDescription("Path to a declarative environment.json file (<= 64 KiB).")),
-    emptyConfig: Flag.boolean("empty-config").pipe(Flag.withDescription("Explicitly create with an empty {} environmentJson configuration.")),
-    dryRun: Flag.boolean("dry-run").pipe(Flag.withDescription("Validate normalized environment payload offline without reading CURSOR_API_KEY.")),
+    emptyConfig: booleanFlag("empty-config").pipe(Flag.withDescription("Explicitly create with an empty {} environmentJson configuration.")),
+    dryRun: booleanFlag("dry-run").pipe(Flag.withDescription("Validate normalized environment payload offline without reading CURSOR_API_KEY.")),
   }, (args) => respond(Effect.gen(function* () {
     const repos = yield* readEnvReposInput({ repo: args.repo, reposFile: args.reposFile });
     const configJson = yield* readEnvConfigInput({ config: args.config, configFile: args.configFile });
@@ -451,12 +452,12 @@ const environments = Command.make("envs").pipe(Command.withSubcommands([
     rename: optionalString("rename").pipe(Flag.withDescription("Rename the saved environment.")),
     config: optionalString("config").pipe(Flag.withDescription("Replacement inline environment.json configuration object string.")),
     configFile: optionalString("config-file").pipe(Flag.withDescription("Path to replacement declarative environment.json file (<= 64 KiB).")),
-    repo: Flag.string("repo").pipe(Flag.atLeast(0), Flag.withDescription("Replacement repository URL list for multi-repo environments (>= 2 repos; repeatable).")),
+    repo: Flag.String("repo").pipe(Flag.atLeast(0), Flag.withDescription("Replacement repository URL list for multi-repo environments (>= 2 repos; repeatable).")),
     reposFile: optionalString("repos-file").pipe(Flag.withDescription("JSON file with replacement repository URL list (>= 2 repos).")),
     pullLatestCode: optionalString("pull-latest-code").pipe(Flag.withDescription("Build setting pullLatestCode: when_stale, never, or default.")),
     stalenessHours: optionalString("staleness-hours").pipe(Flag.withDescription("Build setting stalenessThresholdHours: 0-8760, or default.")),
     installTimeoutMinutes: optionalString("install-timeout-minutes").pipe(Flag.withDescription("Build setting installTimeoutMinutes: 5-300, or default.")),
-    dryRun: Flag.boolean("dry-run").pipe(Flag.withDescription("Validate normalized PATCH payload(s) offline without network requests.")),
+    dryRun: booleanFlag("dry-run").pipe(Flag.withDescription("Validate normalized PATCH payload(s) offline without network requests.")),
   }, (args) => respond(Effect.gen(function* () {
     const repos = yield* readEnvReposInput({ repo: args.repo, reposFile: args.reposFile });
     const configJson = yield* readEnvConfigInput({ config: args.config, configFile: args.configFile });
@@ -477,7 +478,7 @@ const environments = Command.make("envs").pipe(Command.withSubcommands([
   Command.make("delete", {
     name: optionalString("name"),
     id: optionalString("id"),
-    confirm: Flag.boolean("confirm"),
+    confirm: booleanFlag("confirm"),
   }, (args) => respond(operations.deleteEnvironment({
     name: optional(args.name),
     id: optional(args.id),
@@ -508,8 +509,8 @@ const environments = Command.make("envs").pipe(Command.withSubcommands([
   Command.make("rebuild", {
     name: optionalString("name"),
     id: optionalString("id"),
-    draft: Flag.boolean("draft"),
-    wait: Flag.boolean("wait"),
+    draft: booleanFlag("draft"),
+    wait: booleanFlag("wait"),
     timeout: waitTimeout,
     interval: waitInterval,
   }, (args) => respond(Effect.gen(function* () {
@@ -531,10 +532,10 @@ const artifactBundleCommand = Command.make("bundle").pipe(
   Command.withDescription("Split large directories/files into uncompressed 90 MiB POSIX USTAR shards or pull & verify them in parallel."),
   Command.withSubcommands([
     Command.make("push", {
-      src: Flag.string("src").pipe(Flag.withDescription("Local file or directory to package into uncompressed .tar.partNN shards.")),
-      dest: Flag.string("dest").pipe(Flag.withDefault(DEFAULT_ARTIFACTS_DIR), Flag.withDescription("Destination artifact directory (or /opt/cursor/artifacts/<name>).")),
+      src: Flag.String("src").pipe(Flag.withDescription("Local file or directory to package into uncompressed .tar.partNN shards.")),
+      dest: Flag.String("dest").pipe(Flag.withDefault(DEFAULT_ARTIFACTS_DIR), Flag.withDescription("Destination artifact directory (or /opt/cursor/artifacts/<name>).")),
       name: optionalString("name").pipe(Flag.withDescription("Logical bundle name (<name>.tar.partNN.. + <name>.bundle.json).")),
-      chunkMb: Flag.integer("chunk-mb").pipe(Flag.withDefault(DEFAULT_BUNDLE_CHUNK_MB), Flag.withDescription("Target uncompressed part size in MiB (default 90).")),
+      chunkMb: Flag.Int("chunk-mb").pipe(Flag.withDefault(DEFAULT_BUNDLE_CHUNK_MB), Flag.withDescription("Target uncompressed part size in MiB (default 90).")),
     }, (args) => respond(bundlePush({
       src: args.src,
       dest: args.dest,
@@ -543,14 +544,14 @@ const artifactBundleCommand = Command.make("bundle").pipe(
     }))).pipe(Command.withDescription("Package a directory or file into uncompressed .tar.partNN shards with an atomic Write-Ahead <name>.bundle.json manifest.")),
     Command.make("pull", {
       agentId: id,
-      name: Flag.string("name").pipe(Flag.withDescription("Bundle name matching <name>.bundle.json in /opt/cursor/artifacts.")),
+      name: Flag.String("name").pipe(Flag.withDescription("Bundle name matching <name>.bundle.json in /opt/cursor/artifacts.")),
       dest: optionalString("dest").pipe(Flag.withDescription("Local directory where verified bundle contents will be extracted.")),
       out: optionalString("out").pipe(Flag.withDescription("Normalized alias for --dest.")),
-      artifactPrefix: Flag.string("artifact-prefix").pipe(Flag.withDefault("artifacts"), Flag.withDescription("Provider artifact prefix (default: artifacts).")),
-      concurrency: Flag.integer("concurrency").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_CONCURRENCY), Flag.withDescription("Parallel part downloads (1-8; default 3).")),
-      maxBytes: Flag.integer("max-bytes").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_MAX_BYTES), Flag.withDescription("Maximum bytes per part (default 512 MiB; max 2 GiB).")),
+      artifactPrefix: Flag.String("artifact-prefix").pipe(Flag.withDefault("artifacts"), Flag.withDescription("Provider artifact prefix (default: artifacts).")),
+      concurrency: Flag.Int("concurrency").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_CONCURRENCY), Flag.withDescription("Parallel part downloads (1-8; default 3).")),
+      maxBytes: Flag.Int("max-bytes").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_MAX_BYTES), Flag.withDescription("Maximum bytes per part (default 512 MiB; max 2 GiB).")),
       timeout: optionalString("timeout").pipe(Flag.withDescription(`Per-part download timeout (e.g. 15m, 900; default ${DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS}s).`)),
-      retries: Flag.integer("retries").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_RETRIES), Flag.withDescription("Transient network/timeout retries per part (0-5; default 2).")),
+      retries: Flag.Int("retries").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_RETRIES), Flag.withDescription("Transient network/timeout retries per part (0-5; default 2).")),
     }, (args) => respond(Effect.gen(function* () {
       const dest = yield* operations.validate(() => resolveAlias([
         ["--dest", optional(args.dest)],
@@ -574,14 +575,14 @@ const artifactBundleCommand = Command.make("bundle").pipe(
 
 const artifacts = Command.make("artifacts").pipe(Command.withSubcommands([
   Command.make("list", { agentId: id }, (args) => respond(operations.artifacts(args.agentId))),
-  Command.make("url", { agentId: id, path: Flag.string("path") }, (args) => respond(operations.artifacts(args.agentId, args.path))),
+  Command.make("url", { agentId: id, path: Flag.String("path") }, (args) => respond(operations.artifacts(args.agentId, args.path))),
   Command.make("download", {
     agentId: id,
-    path: Flag.string("path"),
+    path: Flag.String("path"),
     output: optionalString("output"),
     out: optionalString("out").pipe(Flag.withDescription("Normalized alias for --output.")),
     dest: optionalString("dest").pipe(Flag.withDescription("Alias for --output.")),
-    maxBytes: Flag.integer("max-bytes").pipe(Flag.withDefault(64 * 1024 * 1024)),
+    maxBytes: Flag.Int("max-bytes").pipe(Flag.withDefault(64 * 1024 * 1024)),
     timeout: optionalString("timeout").pipe(Flag.withDescription("Download timeout (e.g. 2m, 120; default 120s).")),
     sha256: optionalString("sha256"),
   }, args => respond(Effect.gen(function* () {
@@ -602,8 +603,8 @@ const artifacts = Command.make("artifacts").pipe(Command.withSubcommands([
 ]));
 
 const quotaCommand = Command.make("quota", {
-  reset: Flag.boolean("reset").pipe(Flag.withDescription("Reset tripped low-cost quota bar circuit breaker(s) to healthy.")),
-  bar: Flag.string("bar").pipe(Flag.withDefault("all"), Flag.withDescription("Target bar when used with --reset: bar1 | bar2 | all.")),
+  reset: booleanFlag("reset").pipe(Flag.withDescription("Reset tripped low-cost quota bar circuit breaker(s) to healthy.")),
+  bar: Flag.String("bar").pipe(Flag.withDefault("all"), Flag.withDescription("Target bar when used with --reset: bar1 | bar2 | all.")),
   trip: optionalString("trip").pipe(Flag.withDescription("Manually trip bar1 or bar2 circuit breaker for cooldown seconds.")),
   cooldown: optionalString("cooldown").pipe(Flag.withDescription("Cooldown duration when --trip is passed (e.g. 15m, 900; default 900s).")),
 }, (args) => respond(Effect.gen(function* () {
@@ -633,17 +634,17 @@ const quotaCommand = Command.make("quota", {
 );
 
 const statsCommand = Command.make("stats", {
-  days: Flag.integer("days").pipe(Flag.withDefault(30)),
-  remote: Flag.boolean("remote").pipe(Flag.withDescription("Also sample recent remote Agents from /v1/agents and aggregate /usage.")),
-  limit: Flag.integer("limit").pipe(Flag.withDefault(20)),
+  days: Flag.Int("days").pipe(Flag.withDefault(30)),
+  remote: booleanFlag("remote").pipe(Flag.withDescription("Also sample recent remote Agents from /v1/agents and aggregate /usage.")),
+  limit: Flag.Int("limit").pipe(Flag.withDefault(20)),
 }, (args) => respond(operations.stats({ days: args.days, remote: args.remote, limit: args.limit }))).pipe(
   Command.withDescription("Summarize local receipt token/cost telemetry and optional remote account usage."),
 );
 
-const jobIdArg = Argument.string("job-id").pipe(Argument.optional);
+const jobIdArg = Argument.String("job-id").pipe(Argument.optional);
 const jobListSubcommand = (subName: string) => Command.make(subName, {
   state: optionalString("state").pipe(Flag.withDescription("Filter by job state (submitted | running | paused_epoch | succeeded | failed | pulled | cancelled | archived).")),
-  limit: Flag.integer("limit").pipe(Flag.withDefault(20)),
+  limit: Flag.Int("limit").pipe(Flag.withDefault(20)),
 }, (args) => respond(jobOps.jobList({
   state: optional(args.state),
   limit: args.limit,
@@ -660,21 +661,21 @@ const jobCommand = Command.make("job").pipe(
       ref: optionalString("ref"),
       pr: optionalString("pr"),
       repos: optionalString("repos-file"),
-      scratch: Flag.boolean("scratch"),
+      scratch: booleanFlag("scratch"),
       tier: optionalString("tier").pipe(Flag.withDescription("Low-cost quota tier guard (default: cheap; never escalates to @worker).")),
       model: optionalString("model"),
       push: optionalString("push").pipe(Flag.withDescription("Local directory to stage into job workspace before executing --cmd.")),
       artifacts: optionalString("artifacts").pipe(Flag.withDescription(`Remote artifacts directory (default: ${DEFAULT_ARTIFACTS_DIR}).`)),
       bundleName: optionalString("bundle-name").pipe(Flag.withDescription("Logical bundle name when outputs are sharded into .tar.partNN.")),
-      chunkMb: Flag.integer("chunk-mb").pipe(Flag.withDefault(DEFAULT_BUNDLE_CHUNK_MB), Flag.withDescription("Uncompressed shard ceiling in MiB (default: 90).")),
+      chunkMb: Flag.Int("chunk-mb").pipe(Flag.withDefault(DEFAULT_BUNDLE_CHUNK_MB), Flag.withDescription("Uncompressed shard ceiling in MiB (default: 90).")),
       drainAfter: optionalString("drain-after").pipe(Flag.withDescription("Bounded compute window before graceful checkpoint drain (e.g. 40m, 120s; default: 40m).")),
-      maxEpochs: Flag.integer("max-epochs").pipe(Flag.withDefault(1), Flag.withDescription("Maximum supervisor-resumable epochs (default: 1).")),
+      maxEpochs: Flag.Int("max-epochs").pipe(Flag.withDefault(1), Flag.withDescription("Maximum supervisor-resumable epochs (default: 1).")),
       requestId: optionalString("request-id"),
-      wait: Flag.boolean("wait").pipe(Flag.withDescription("Wait synchronously for the single-turn run to finish.")),
+      wait: booleanFlag("wait").pipe(Flag.withDescription("Wait synchronously for the single-turn run to finish.")),
       timeout: waitTimeout,
       interval: waitInterval,
-      dryRun: Flag.boolean("dry-run"),
-      delegatePool: Flag.integer("delegate-pool").pipe(Flag.optional, Flag.withDescription("Mint a parent-lease-bound delegated pool capability allowing up to <N> (1-32) child VMs with zero CURSOR_API_KEY.")),
+      dryRun: booleanFlag("dry-run"),
+      delegatePool: Flag.Int("delegate-pool").pipe(Flag.optional, Flag.withDescription("Mint a parent-lease-bound delegated pool capability allowing up to <N> (1-32) child VMs with zero CURSOR_API_KEY.")),
       delegateEnvs: optionalString("delegate-envs").pipe(Flag.withDescription("Comma-separated allowed environments for --delegate-pool (defaults to target --env).")),
       delegateEndpoint: optionalString("delegate-endpoint").pipe(Flag.withDescription("Control-plane SSH endpoint (ssh://user@host) for --delegate-pool (defaults to CURSOR_USE_POOL_ENDPOINT or auto-detected Tailscale host).")),
     }, (args) => respond(Effect.gen(function* () {
@@ -719,7 +720,7 @@ const jobCommand = Command.make("job").pipe(
       positionalJobId: jobIdArg,
       jobId: optionalString("job-id"),
       requestId: optionalString("request-id"),
-      noRefresh: Flag.boolean("no-refresh").pipe(Flag.withDescription("Read cached local job state without polling remote API.")),
+      noRefresh: booleanFlag("no-refresh").pipe(Flag.withDescription("Read cached local job state without polling remote API.")),
     }, (args) => respond(jobOps.jobStatus({
       jobId: optional(args.jobId) ?? optional(args.positionalJobId),
       requestId: optional(args.requestId),
@@ -729,12 +730,12 @@ const jobCommand = Command.make("job").pipe(
       positionalJobId: jobIdArg,
       jobId: optionalString("job-id"),
       requestId: optionalString("request-id"),
-      maxEpochs: Flag.integer("max-epochs").pipe(Flag.optional, Flag.withDescription("Authorize additional epoch ceiling (1-64).")),
+      maxEpochs: Flag.Int("max-epochs").pipe(Flag.optional, Flag.withDescription("Authorize additional epoch ceiling (1-64).")),
       drainAfter: optionalString("drain-after"),
-      wait: Flag.boolean("wait"),
+      wait: booleanFlag("wait"),
       timeout: waitTimeout,
       interval: waitInterval,
-      dryRun: Flag.boolean("dry-run"),
+      dryRun: booleanFlag("dry-run"),
     }, (args) => respond(Effect.gen(function* () {
       const idVal = optional(args.jobId) ?? optional(args.positionalJobId);
       if (!idVal) return yield* Effect.fail(new Fault({ code: "INVALID_INPUT", message: "Provide <jobId> or --job-id for `job resume`." }));
@@ -755,11 +756,11 @@ const jobCommand = Command.make("job").pipe(
       jobId: optionalString("job-id"),
       out: optionalString("out").pipe(Flag.withDescription("Local destination directory for job outputs and logs.")),
       dest: optionalString("dest").pipe(Flag.withDescription("Alias for --out.")),
-      concurrency: Flag.integer("concurrency").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_CONCURRENCY)),
-      maxBytes: Flag.integer("max-bytes").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_MAX_BYTES)),
+      concurrency: Flag.Int("concurrency").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_CONCURRENCY)),
+      maxBytes: Flag.Int("max-bytes").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_MAX_BYTES)),
       timeout: optionalString("timeout").pipe(Flag.withDescription(`Per-part download timeout (e.g. 15m, 900; default ${DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS}s).`)),
-      retries: Flag.integer("retries").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_RETRIES)),
-      archive: Flag.boolean("archive").pipe(Flag.withDescription("Archive the Cloud Agent only after verified SHA-256 artifact pull.")),
+      retries: Flag.Int("retries").pipe(Flag.withDefault(DEFAULT_BUNDLE_PULL_RETRIES)),
+      archive: booleanFlag("archive").pipe(Flag.withDescription("Archive the Cloud Agent only after verified SHA-256 artifact pull.")),
     }, (args) => respond(Effect.gen(function* () {
       const outDir = yield* operations.validate(() => resolveAlias([
         ["--out", optional(args.out)],
@@ -782,7 +783,7 @@ const jobCommand = Command.make("job").pipe(
     Command.make("cancel", {
       positionalJobId: jobIdArg,
       jobId: optionalString("job-id"),
-      archive: Flag.boolean("archive"),
+      archive: booleanFlag("archive"),
     }, (args) => respond(jobOps.jobCancel({
       jobId: optional(args.jobId) ?? optional(args.positionalJobId),
       archive: args.archive,
@@ -794,7 +795,7 @@ const poolStatusSubcommand = (subName: string) => Command.make(subName, {
   env: optionalString("env"),
   state: optionalString("state").pipe(Flag.withDescription("Filter by slot state (HOT_IDLE | IDLE_WARM | LEASED | FROZEN | ARCHIVED | DEAD).")),
   ownerId: optionalString("owner-id"),
-  noSync: Flag.boolean("no-sync").pipe(Flag.withDescription("Inspect local SQLite pool ledger without probing live Tailscale peers.")),
+  noSync: booleanFlag("no-sync").pipe(Flag.withDescription("Inspect local SQLite pool ledger without probing live Tailscale peers.")),
 }, (args) => respond(poolOps.poolStatus({
   env: optional(args.env),
   state: optional(args.state),
@@ -806,29 +807,29 @@ const poolCommand = Command.make("pool").pipe(
   Command.withDescription("Manage multi-platform warm Cloud VM pools, Slot-0 self-compute guards, and keyless data-plane descriptors."),
   Command.withSubcommands([
     Command.make("acquire", {
-      env: Flag.string("env").pipe(Flag.withDescription("Target saved Cloud Agent environment name (e.g. my-linux-env, my-macos-env, my-windows-env).")),
-      min: Flag.integer("min").pipe(Flag.withDefault(1), Flag.withDescription("Minimum required compute slots (1-50; default 1).")),
-      max: Flag.integer("max").pipe(Flag.optional, Flag.withDescription("Maximum elastic compute slots (defaults to --min).")),
+      env: Flag.String("env").pipe(Flag.withDescription("Target saved Cloud Agent environment name (e.g. my-linux-env, my-macos-env, my-windows-env).")),
+      min: Flag.Int("min").pipe(Flag.withDefault(1), Flag.withDescription("Minimum required compute slots (1-50; default 1).")),
+      max: Flag.Int("max").pipe(Flag.optional, Flag.withDescription("Maximum elastic compute slots (defaults to --min).")),
       keepWarm: optionalString("keep-warm").pipe(Flag.withDescription("Warm retention window after release (e.g. 15m, 900s; default 15m).")),
       ttl: optionalString("ttl").pipe(Flag.withDescription("Pool lease TTL (e.g. 30m, 1800; default 1800s).")),
       tier: optionalString("tier").pipe(Flag.withDescription("Low-cost quota tier guard (default: cheap; never escalates to @worker).")),
-      includeSelf: Flag.boolean("include-self").pipe(Flag.withDescription("Inside a Cloud VM, register current sandbox as Slot 0 (exempt from self-lock and --archive).")),
-      allowHostSlot0: Flag.boolean("allow-host-slot-0").pipe(Flag.withDescription("Allow Slot-0 registration even on a non-cloud host.")),
+      includeSelf: booleanFlag("include-self").pipe(Flag.withDescription("Inside a Cloud VM, register current sandbox as Slot 0 (exempt from self-lock and --archive).")),
+      allowHostSlot0: booleanFlag("allow-host-slot-0").pipe(Flag.withDescription("Allow Slot-0 registration even on a non-cloud host.")),
       ownerId: optionalString("owner-id").pipe(Flag.withDescription("Caller lease owner identifier.")),
       priority: optionalString("priority").pipe(Flag.withDescription("Lease priority: high | normal | eco (default: normal).")),
-      maxActiveVms: Flag.integer("max-active-vms").pipe(Flag.withDefault(poolOps.DEFAULT_POOL_MAX_ACTIVE_VMS), Flag.withDescription("Global active pool VM ceiling (default 24).")),
-      keepSimulator: Flag.boolean("keep-simulator").pipe(Flag.withDescription("Pass MACOS_KEEP_SIMULATOR=1 during macOS wake self-healing.")),
+      maxActiveVms: Flag.Int("max-active-vms").pipe(Flag.withDefault(poolOps.DEFAULT_POOL_MAX_ACTIVE_VMS), Flag.withDescription("Global active pool VM ceiling (default 24).")),
+      keepSimulator: booleanFlag("keep-simulator").pipe(Flag.withDescription("Pass MACOS_KEEP_SIMULATOR=1 during macOS wake self-healing.")),
       requestId: optionalString("request-id"),
-      exportDescriptor: Flag.boolean("export-descriptor").pipe(Flag.withDescription("Include single-slot keyless descriptor at top level.")),
+      exportDescriptor: booleanFlag("export-descriptor").pipe(Flag.withDescription("Include single-slot keyless descriptor at top level.")),
       descriptorOut: optionalString("descriptor-out").pipe(Flag.withDescription("Write verified zero-key slot descriptor(s) atomically (0600) to file.")),
-      format: Flag.string("format").pipe(Flag.withDefault("json"), Flag.withDescription("Output format: json (default) or ndjson lifecycle events.")),
-      verbose: Flag.boolean("verbose").pipe(Flag.withDescription("Include full lifecycle events[] array in JSON output (omitted by default to save tokens).")),
-      dryRun: Flag.boolean("dry-run"),
-      delegatePool: Flag.integer("delegate-pool").pipe(Flag.optional, Flag.withDescription("Mint a parent-lease-bound delegated pool capability allowing up to <N> (1-32) child VMs with zero CURSOR_API_KEY.")),
+      format: Flag.String("format").pipe(Flag.withDefault("json"), Flag.withDescription("Output format: json (default) or ndjson lifecycle events.")),
+      verbose: booleanFlag("verbose").pipe(Flag.withDescription("Include full lifecycle events[] array in JSON output (omitted by default to save tokens).")),
+      dryRun: booleanFlag("dry-run"),
+      delegatePool: Flag.Int("delegate-pool").pipe(Flag.optional, Flag.withDescription("Mint a parent-lease-bound delegated pool capability allowing up to <N> (1-32) child VMs with zero CURSOR_API_KEY.")),
       delegateEnvs: optionalString("delegate-envs").pipe(Flag.withDescription("Comma-separated allowed environments for --delegate-pool (defaults to target --env).")),
       delegateEndpoint: optionalString("delegate-endpoint").pipe(Flag.withDescription("Control-plane SSH endpoint (ssh://user@host) for --delegate-pool (defaults to CURSOR_USE_POOL_ENDPOINT or auto-detected Tailscale host).")),
-      noAutoPin: Flag.boolean("no-auto-pin").pipe(Flag.withDescription("Do not automatically pin the master VM when --delegate-pool is set.")),
-      maxHours: Flag.integer("max-hours").pipe(Flag.optional, Flag.withDescription("Auto-pin keep-alive window in hours when --delegate-pool is set (1-720; default 48).")),
+      noAutoPin: booleanFlag("no-auto-pin").pipe(Flag.withDescription("Do not automatically pin the master VM when --delegate-pool is set.")),
+      maxHours: Flag.Int("max-hours").pipe(Flag.optional, Flag.withDescription("Auto-pin keep-alive window in hours when --delegate-pool is set (1-720; default 48).")),
       rolloverAfter: optionalString("rollover-after").pipe(Flag.withDescription("Auto-pin rollover threshold (e.g. 23h30m, 60s; 60-85800s).")),
       callerKeyLabel: optionalString("caller-key-label").pipe(Flag.withDescription("Stable label for ephemeral caller-key rotation on the delegated master.")),
       callerKeyTtl: optionalString("caller-key-ttl").pipe(Flag.withDescription("Ephemeral caller-key lifetime (e.g. 24h; minimum 60s).")),
@@ -880,15 +881,15 @@ const poolCommand = Command.make("pool").pipe(
       return yield* writeJson({ ok: true, data: { ...compact, eventCount: events.length } });
     })).pipe(Command.withDescription("Acquire warm or elastic Cloud VM pool slots and emit zero-key descriptors.")),
     Command.make("release", {
-      positionalSelector: Argument.string("selector").pipe(Argument.optional),
+      positionalSelector: Argument.String("selector").pipe(Argument.optional),
       slotId: optionalString("slot-id"),
       agentId: optionalString("agent-id"),
       ownerId: optionalString("owner-id"),
       keepWarm: optionalString("keep-warm").pipe(Flag.withDescription("Warm retention window override (e.g. 15m, 0; defaults to each lease's saved keep-warm setting).")),
-      archive: Flag.boolean("archive").pipe(Flag.withDescription("Archive leased Cloud VMs instead of returning to warm pool (Slot 0 is always protected).")),
+      archive: booleanFlag("archive").pipe(Flag.withDescription("Archive leased Cloud VMs instead of returning to warm pool (Slot 0 is always protected).")),
       saveBundle: optionalString("save-bundle").pipe(Flag.withDescription("Save git bundles + uncommitted tarballs of dirty/unpushed repos locally before teardown.")),
       savePatch: optionalString("save-patch").pipe(Flag.withDescription("Save git diff patches + uncommitted tarballs of dirty repos locally before teardown.")),
-      allowDirty: Flag.boolean("allow-dirty").pipe(Flag.withDescription("Proceed with VM teardown even if dirty/unpushed git worktrees are detected.")),
+      allowDirty: booleanFlag("allow-dirty").pipe(Flag.withDescription("Proceed with VM teardown even if dirty/unpushed git worktrees are detected.")),
     }, (args) => respond(Effect.gen(function* () {
       const pos = optional(args.positionalSelector);
       const expSlotId = optional(args.slotId);
@@ -936,12 +937,12 @@ const poolCommand = Command.make("pool").pipe(
       });
     }))).pipe(Command.withDescription("Renew a child pool lease at 0 LLM tokens and report whether a 22h rollover is recommended.")),
     Command.make("heartbeat", {
-      pid: Flag.integer("pid").pipe(Flag.optional, Flag.withDescription("Workload PID whose liveness this heartbeat represents.")),
+      pid: Flag.Int("pid").pipe(Flag.optional, Flag.withDescription("Workload PID whose liveness this heartbeat represents.")),
     }, (args) => respond(poolOps.poolHeartbeat({
       pid: optional(args.pid),
     }))).pipe(Command.withDescription("Record a delegated liveness heartbeat and slide the parent delegation TTL.")),
     Command.make("complete", {
-      pid: Flag.integer("pid").pipe(Flag.optional, Flag.withDescription("Workload PID that exited; triggers cascade reap when watched.")),
+      pid: Flag.Int("pid").pipe(Flag.optional, Flag.withDescription("Workload PID that exited; triggers cascade reap when watched.")),
     }, (args) => respond(poolOps.poolComplete({
       pid: optional(args.pid),
     }))).pipe(Command.withDescription("Mark a watched workload complete, cascade-reap its child leases, and unpin the parent.")),
@@ -963,7 +964,7 @@ const poolCommand = Command.make("pool").pipe(
   ]),
 );
 
-const vmLabelFlag = Flag.string("label").pipe(
+const vmLabelFlag = Flag.String("label").pipe(
   Flag.atLeast(0),
   Flag.withDescription("Persistent VM metadata label key=value (repeatable or comma-separated)."),
 );
@@ -979,33 +980,33 @@ const vmClusterCommand = Command.make("cluster").pipe(
   Command.withDescription("Provision, fan-out execute, and tear down multi-VM named Tailscale clusters."),
   Command.withSubcommands([
     Command.make("up", {
-      prefix: Flag.string("prefix").pipe(Flag.withDescription("Shard VM name prefix (<prefix>-01 .. <prefix>-NN) and automatic cluster=<prefix> label.")),
-      count: Flag.integer("count").pipe(Flag.withDescription("Target number of cluster shards to launch or reuse (1-50).")),
+      prefix: Flag.String("prefix").pipe(Flag.withDescription("Shard VM name prefix (<prefix>-01 .. <prefix>-NN) and automatic cluster=<prefix> label.")),
+      count: Flag.Int("count").pipe(Flag.withDescription("Target number of cluster shards to launch or reuse (1-50).")),
       env: optionalString("env"),
       repo: optionalString("repo"),
       ref: optionalString("ref"),
       pr: optionalString("pr"),
-      scratch: Flag.boolean("scratch"),
+      scratch: booleanFlag("scratch"),
       repos: optionalString("repos-file"),
       model: optionalString("model"),
       tier: optionalString("tier").pipe(Flag.withDescription("Low-cost quota tier guard (cheap | tiny | auto).")),
       modelParams: optionalString("model-params-file"),
       label: vmLabelFlag,
-      autoPr: Flag.boolean("auto-pr"),
-      pushToRef: Flag.boolean("push-to-ref"),
-      skipReviewerRequest: Flag.boolean("skip-reviewer-request"),
+      autoPr: booleanFlag("auto-pr"),
+      pushToRef: booleanFlag("push-to-ref"),
+      skipReviewerRequest: booleanFlag("skip-reviewer-request"),
       requestId: optionalString("request-id").pipe(Flag.withDescription("Optional request ID prefix (<request-id>-01 .. <request-id>-NN) for idempotent replay.")),
       ttl: optionalString("ttl").pipe(Flag.withDescription("Warm lease TTL (e.g. 1h, 3600; 60-86400s; default 3600s).")),
       timeout: waitTimeout,
-      concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent VM cold-boots (1-16; default 5).")),
-      allowPartial: Flag.boolean("allow-partial").pipe(Flag.withDescription("Succeed with available ready shards when account concurrency/quota ceiling is reached.")),
-      pin: Flag.boolean("pin").pipe(Flag.withDescription("Automatically pin all ready shards with staggered 23.5h rollover jitter.")),
-      maxHours: Flag.integer("max-hours").pipe(Flag.optional, Flag.withDescription("Maximum autonomous keep-alive window in hours when --pin is set (1-720; default 72).")),
+      concurrency: Flag.Int("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent VM cold-boots (1-16; default 5).")),
+      allowPartial: booleanFlag("allow-partial").pipe(Flag.withDescription("Succeed with available ready shards when account concurrency/quota ceiling is reached.")),
+      pin: booleanFlag("pin").pipe(Flag.withDescription("Automatically pin all ready shards with staggered 23.5h rollover jitter.")),
+      maxHours: Flag.Int("max-hours").pipe(Flag.optional, Flag.withDescription("Maximum autonomous keep-alive window in hours when --pin is set (1-720; default 72).")),
       rolloverAfter: optionalString("rollover-after").pipe(Flag.withDescription("Base run epoch rollover threshold when --pin is set (e.g. 23h30m, 84600; 60-85800s).")),
-      rolloverJitter: Flag.integer("rollover-jitter").pipe(Flag.optional, Flag.withDescription("Max deterministic per-agent rollover jitter window in seconds when --pin is set (0-7200; default 2700).")),
+      rolloverJitter: Flag.Int("rollover-jitter").pipe(Flag.optional, Flag.withDescription("Max deterministic per-agent rollover jitter window in seconds when --pin is set (0-7200; default 2700).")),
       sshUser: vmSelectorFlags.sshUser,
       tailscaleTag: vmSelectorFlags.tailscaleTag,
-      dryRun: Flag.boolean("dry-run"),
+      dryRun: booleanFlag("dry-run"),
     }, (args) => respond(Effect.gen(function* () {
       const ttlSeconds = yield* operations.validate(() => parseDur(args.ttl, "--ttl", 60, 86_400));
       const timeoutSeconds = yield* operations.validate(() => parseDur(args.timeout, "--timeout", 1, 86_400));
@@ -1053,13 +1054,13 @@ const vmClusterCommand = Command.make("cluster").pipe(
       cmd: optionalString("cmd").pipe(Flag.withDescription("Normalized alias for --command.")),
       cwd: optionalString("cwd").pipe(Flag.withDescription("Remote working directory before running the command.")),
       timeout: waitTimeout,
-      concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent SSH executions (1-32; default 8).")),
-      allowNonZero: Flag.boolean("allow-non-zero").pipe(Flag.withDescription("Return ok:true even when one or more shards exit non-zero.")),
-      stdin: Flag.boolean("stdin").pipe(Flag.withDescription("Pipe local standard input (up to 16 MiB) to every matched shard over SSH.")),
+      concurrency: Flag.Int("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent SSH executions (1-32; default 8).")),
+      allowNonZero: booleanFlag("allow-non-zero").pipe(Flag.withDescription("Return ok:true even when one or more shards exit non-zero.")),
+      stdin: booleanFlag("stdin").pipe(Flag.withDescription("Pipe local standard input (up to 16 MiB) to every matched shard over SSH.")),
       stdinFile: optionalString("stdin-file").pipe(Flag.withDescription("Pipe a local regular file (up to 16 MiB) to every matched shard over SSH.")),
       sshUser: vmSelectorFlags.sshUser,
       tailscaleTag: vmSelectorFlags.tailscaleTag,
-      argv: Argument.string("argv").pipe(Argument.variadic()),
+      argv: Argument.String("argv").pipe(Argument.variadic()),
     }, (args) => respond(Effect.gen(function* () {
       const command = yield* operations.validate(() => resolveAlias([
         ["--command", optional(args.command)],
@@ -1084,13 +1085,13 @@ const vmClusterCommand = Command.make("cluster").pipe(
     Command.make("down", {
       prefix: optionalString("prefix").pipe(Flag.withDescription("Target cluster prefix (<prefix>-* or label cluster=<prefix>).")),
       label: vmLabelFlag,
-      archive: Flag.boolean("archive").pipe(Flag.withDescription("Soft-archive all matched Cloud Agents and unpin them after releasing leases.")),
+      archive: booleanFlag("archive").pipe(Flag.withDescription("Soft-archive all matched Cloud Agents and unpin them after releasing leases.")),
       saveBundle: optionalString("save-bundle").pipe(Flag.withDescription("Save git bundles + uncommitted tarballs of dirty/unpushed repos locally before teardown.")),
       savePatch: optionalString("save-patch").pipe(Flag.withDescription("Save git diff patches + uncommitted tarballs of dirty repos locally before teardown.")),
-      allowDirty: Flag.boolean("allow-dirty").pipe(Flag.withDescription("Proceed with cluster teardown even if dirty/unpushed git worktrees are detected.")),
-      concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent VM teardowns (1-16; default 6).")),
+      allowDirty: booleanFlag("allow-dirty").pipe(Flag.withDescription("Proceed with cluster teardown even if dirty/unpushed git worktrees are detected.")),
+      concurrency: Flag.Int("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent VM teardowns (1-16; default 6).")),
       waitTimeout: optionalString("wait-timeout").pipe(Flag.withDescription("Duration to wait per shard for terminal run status (e.g. 35s, 2m; default 35s).")),
-      allowPartial: Flag.boolean("allow-partial").pipe(Flag.withDescription("Return ok:true even if individual shards fail to release.")),
+      allowPartial: booleanFlag("allow-partial").pipe(Flag.withDescription("Return ok:true even if individual shards fail to release.")),
       sshUser: vmSelectorFlags.sshUser,
       tailscaleTag: vmSelectorFlags.tailscaleTag,
     }, (args) => respond(Effect.gen(function* () {
@@ -1121,25 +1122,25 @@ const vmCommand = Command.make("vm").pipe(
       repo: optionalString("repo"),
       ref: optionalString("ref"),
       pr: optionalString("pr"),
-      scratch: Flag.boolean("scratch"),
+      scratch: booleanFlag("scratch"),
       repos: optionalString("repos-file"),
       model: optionalString("model"),
       tier: optionalString("tier").pipe(Flag.withDescription("Low-cost quota tier guard (cheap | tiny | auto).")),
       modelParams: optionalString("model-params-file"),
       label: vmLabelFlag,
-      autoPr: Flag.boolean("auto-pr"),
-      pushToRef: Flag.boolean("push-to-ref"),
-      skipReviewerRequest: Flag.boolean("skip-reviewer-request"),
+      autoPr: booleanFlag("auto-pr"),
+      pushToRef: booleanFlag("push-to-ref"),
+      skipReviewerRequest: booleanFlag("skip-reviewer-request"),
       ...vmSelectorFlags,
       ttl: optionalString("ttl").pipe(Flag.withDescription("Warm lease TTL (e.g. 30m, 1800; 60-86400s; default 1800s).")),
       timeout: waitTimeout,
-      verifyAgent: Flag.boolean("verify-agent").pipe(Flag.withDescription("Verify authoritative Cloud Agent run liveness via API before SSH hot-extension.")),
-      dryRun: Flag.boolean("dry-run"),
-      delegatePool: Flag.integer("delegate-pool").pipe(Flag.optional, Flag.withDescription("Mint a parent-lease-bound delegated pool capability allowing up to <N> (1-32) child VMs with zero CURSOR_API_KEY.")),
+      verifyAgent: booleanFlag("verify-agent").pipe(Flag.withDescription("Verify authoritative Cloud Agent run liveness via API before SSH hot-extension.")),
+      dryRun: booleanFlag("dry-run"),
+      delegatePool: Flag.Int("delegate-pool").pipe(Flag.optional, Flag.withDescription("Mint a parent-lease-bound delegated pool capability allowing up to <N> (1-32) child VMs with zero CURSOR_API_KEY.")),
       delegateEnvs: optionalString("delegate-envs").pipe(Flag.withDescription("Comma-separated allowed environments for --delegate-pool (defaults to target --env).")),
       delegateEndpoint: optionalString("delegate-endpoint").pipe(Flag.withDescription("Control-plane SSH endpoint (ssh://user@host) for --delegate-pool (defaults to CURSOR_USE_POOL_ENDPOINT or auto-detected Tailscale host).")),
-      noAutoPin: Flag.boolean("no-auto-pin").pipe(Flag.withDescription("Do not automatically pin the master VM when --delegate-pool is set.")),
-      maxHours: Flag.integer("max-hours").pipe(Flag.optional, Flag.withDescription("Auto-pin keep-alive window in hours when --delegate-pool is set (1-720; default 48).")),
+      noAutoPin: booleanFlag("no-auto-pin").pipe(Flag.withDescription("Do not automatically pin the master VM when --delegate-pool is set.")),
+      maxHours: Flag.Int("max-hours").pipe(Flag.optional, Flag.withDescription("Auto-pin keep-alive window in hours when --delegate-pool is set (1-720; default 48).")),
       rolloverAfter: optionalString("rollover-after").pipe(Flag.withDescription("Auto-pin rollover threshold (e.g. 23h30m or 60s; 60-85800s).")),
       delegateHardTtl: optionalString("delegate-hard-ttl").pipe(Flag.withDescription("Delegated pool hard cap (minimum 60s; default 24h). Rollover extends by this same duration.")),
       callerKeyLabel: optionalString("caller-key-label").pipe(Flag.withDescription("Stable label for ephemeral caller-key rotation on the delegated master.")),
@@ -1195,10 +1196,10 @@ const vmCommand = Command.make("vm").pipe(
     Command.make("list", {
       tailscaleTag: vmSelectorFlags.tailscaleTag,
       sshUser: vmSelectorFlags.sshUser,
-      all: Flag.boolean("all").pipe(Flag.withDescription("Include offline tagged peers as well as online VMs.")),
+      all: booleanFlag("all").pipe(Flag.withDescription("Include offline tagged peers as well as online VMs.")),
       name: vmSelectorFlags.name,
       label: vmLabelFlag,
-      concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent SSH discovery probes (1-32; default 12).")),
+      concurrency: Flag.Int("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent SSH discovery probes (1-32; default 12).")),
     }, (args) => respond(vmOps.listVms({
       name: optional(args.name),
       labels: args.label,
@@ -1213,14 +1214,14 @@ const vmCommand = Command.make("vm").pipe(
       cmd: optionalString("cmd").pipe(Flag.withDescription("Normalized alias for --command.")),
       cwd: optionalString("cwd").pipe(Flag.withDescription("Remote working directory before running the command.")),
       timeout: waitTimeout,
-      raw: Flag.boolean("raw").pipe(Flag.withDescription("Mirror remote stdout/stderr live while executing.")),
-      allowNonZero: Flag.boolean("allow-non-zero").pipe(Flag.withDescription("Return ok:true even when remote exitCode is non-zero.")),
-      release: Flag.boolean("release").pipe(Flag.withDescription("Release the VM lease immediately after this command exits.")),
-      stdin: Flag.boolean("stdin").pipe(Flag.withDescription("Pipe local standard input (up to 16 MiB) into the remote SSH command.")),
+      raw: booleanFlag("raw").pipe(Flag.withDescription("Mirror remote stdout/stderr live while executing.")),
+      allowNonZero: booleanFlag("allow-non-zero").pipe(Flag.withDescription("Return ok:true even when remote exitCode is non-zero.")),
+      release: booleanFlag("release").pipe(Flag.withDescription("Release the VM lease immediately after this command exits.")),
+      stdin: booleanFlag("stdin").pipe(Flag.withDescription("Pipe local standard input (up to 16 MiB) into the remote SSH command.")),
       stdinFile: optionalString("stdin-file").pipe(Flag.withDescription("Pipe a local regular file (up to 16 MiB) into the remote SSH command.")),
-      detach: Flag.boolean("detach").pipe(Flag.withDescription("Launch the remote command in a detached background session (closes SSH FDs and returns remotePid immediately).")),
+      detach: booleanFlag("detach").pipe(Flag.withDescription("Launch the remote command in a detached background session (closes SSH FDs and returns remotePid immediately).")),
       logFile: optionalString("log-file").pipe(Flag.withDescription("Remote file path to append stdout/stderr when --detach is passed (defaults to /dev/null).")),
-      argv: Argument.string("argv").pipe(Argument.variadic()),
+      argv: Argument.String("argv").pipe(Argument.variadic()),
     }, (args) => respond(Effect.gen(function* () {
       const command = yield* operations.validate(() => resolveAlias([
         ["--command", optional(args.command)],
@@ -1248,10 +1249,10 @@ const vmCommand = Command.make("vm").pipe(
     }))).pipe(Command.withDescription("Run a command over Tailscale SSH at 0 LLM tokens with automatic sliding-lease renewal.")),
     Command.make("push", {
       ...vmSelectorFlags,
-      delete: Flag.boolean("delete").pipe(Flag.withDescription("Delete extraneous files on destination when using rsync.")),
-      retries: Flag.integer("retries").pipe(Flag.optional, Flag.withDescription("Max transient transfer retries on rsync/scp disconnect (0-5; default 2).")),
-      source: Argument.string("local"),
-      destination: Argument.string("remote"),
+      delete: booleanFlag("delete").pipe(Flag.withDescription("Delete extraneous files on destination when using rsync.")),
+      retries: Flag.Int("retries").pipe(Flag.optional, Flag.withDescription("Max transient transfer retries on rsync/scp disconnect (0-5; default 2).")),
+      source: Argument.String("local"),
+      destination: Argument.String("remote"),
     }, (args) => respond(vmOps.vmSync({
       direction: "push",
       source: args.source,
@@ -1266,10 +1267,10 @@ const vmCommand = Command.make("vm").pipe(
     }))).pipe(Command.withDescription("Sync local file or directory to Cloud VM (rsync with automatic scp fallback).")),
     Command.make("pull", {
       ...vmSelectorFlags,
-      delete: Flag.boolean("delete").pipe(Flag.withDescription("Delete extraneous files on destination when using rsync.")),
-      retries: Flag.integer("retries").pipe(Flag.optional, Flag.withDescription("Max transient transfer retries on rsync/scp disconnect (0-5; default 2).")),
-      source: Argument.string("remote"),
-      destination: Argument.string("local"),
+      delete: booleanFlag("delete").pipe(Flag.withDescription("Delete extraneous files on destination when using rsync.")),
+      retries: Flag.Int("retries").pipe(Flag.optional, Flag.withDescription("Max transient transfer retries on rsync/scp disconnect (0-5; default 2).")),
+      source: Argument.String("remote"),
+      destination: Argument.String("local"),
     }, (args) => respond(vmOps.vmSync({
       direction: "pull",
       source: args.source,
@@ -1284,7 +1285,7 @@ const vmCommand = Command.make("vm").pipe(
     }))).pipe(Command.withDescription("Sync remote file or directory from Cloud VM (rsync -> scp -> S3 artifacts fallback).")),
     Command.make("ssh", {
       ...vmSelectorFlags,
-      print: Flag.boolean("print").pipe(Flag.withDescription("Return SSH connection metadata JSON without opening an interactive PTY.")),
+      print: booleanFlag("print").pipe(Flag.withDescription("Return SSH connection metadata JSON without opening an interactive PTY.")),
     }, (args) => respond(vmOps.vmSsh({
       name: optional(args.name),
       agentId: optional(args.agentId),
@@ -1297,10 +1298,10 @@ const vmCommand = Command.make("vm").pipe(
       ...vmSelectorFlags,
       pullArtifacts: optionalString("pull-artifacts").pipe(Flag.withDescription("Download /opt/cursor/artifacts/* via v1 S3 API before closing.")),
       out: optionalString("out").pipe(Flag.withDescription("Normalized alias for --pull-artifacts.")),
-      archive: Flag.boolean("archive").pipe(Flag.withDescription("Soft-archive the Cloud Agent after the lease run finishes.")),
+      archive: booleanFlag("archive").pipe(Flag.withDescription("Soft-archive the Cloud Agent after the lease run finishes.")),
       saveBundle: optionalString("save-bundle").pipe(Flag.withDescription("Save git bundles + uncommitted tarballs of dirty/unpushed repos locally before teardown.")),
       savePatch: optionalString("save-patch").pipe(Flag.withDescription("Save git diff patches + uncommitted tarballs of dirty repos locally before teardown.")),
-      allowDirty: Flag.boolean("allow-dirty").pipe(Flag.withDescription("Proceed with VM teardown even if dirty/unpushed git worktrees are detected.")),
+      allowDirty: booleanFlag("allow-dirty").pipe(Flag.withDescription("Proceed with VM teardown even if dirty/unpushed git worktrees are detected.")),
       waitTimeout: optionalString("wait-timeout").pipe(Flag.withDescription("Duration to wait for terminal run status (e.g. 35s, 2m; default 35s).")),
     }, (args) => respond(Effect.gen(function* () {
       const pullArtifactsDir = yield* operations.validate(() => resolveAlias([
@@ -1326,10 +1327,10 @@ const vmCommand = Command.make("vm").pipe(
       ...vmSelectorFlags,
       host: optionalString("host").pipe(Flag.withDescription("Target Tailscale IP, MagicDNS name, or peer hostname.")),
       ttl: optionalString("ttl").pipe(Flag.withDescription("Pinned lease TTL (e.g. 1h, 3600; 60-86400s; default 3600s).")),
-      maxHours: Flag.integer("max-hours").pipe(Flag.optional, Flag.withDescription("Maximum autonomous keep-alive window in hours (1-720; default 72).")),
+      maxHours: Flag.Int("max-hours").pipe(Flag.optional, Flag.withDescription("Maximum autonomous keep-alive window in hours (1-720; default 72).")),
       rolloverAfter: optionalString("rollover-after").pipe(Flag.withDescription("Seamless run epoch rollover threshold (e.g. 23h30m, 84600; 60-85800s).")),
-      rolloverJitter: Flag.integer("rollover-jitter").pipe(Flag.optional, Flag.withDescription("Max deterministic rollover jitter window in seconds to prevent 23.5h fleet thundering herds (0-7200; default 2700).")),
-      connectTimeout: Flag.integer("connect-timeout").pipe(Flag.optional, Flag.withDescription("SSH connect timeout in seconds (1-30; default 8).")),
+      rolloverJitter: Flag.Int("rollover-jitter").pipe(Flag.optional, Flag.withDescription("Max deterministic rollover jitter window in seconds to prevent 23.5h fleet thundering herds (0-7200; default 2700).")),
+      connectTimeout: Flag.Int("connect-timeout").pipe(Flag.optional, Flag.withDescription("SSH connect timeout in seconds (1-30; default 8).")),
     }, (args) => respond(Effect.gen(function* () {
       const ttlSeconds = yield* operations.validate(() => parseDur(args.ttl, "--ttl", 60, 86_400));
       const rolloverAfterSeconds = yield* operations.validate(() => parseDur(args.rolloverAfter, "--rollover-after", 60, 85_800));
@@ -1351,7 +1352,7 @@ const vmCommand = Command.make("vm").pipe(
       name: vmSelectorFlags.name,
       agentId: vmSelectorFlags.agentId,
       requestId: vmSelectorFlags.requestId,
-      all: Flag.boolean("all").pipe(Flag.withDescription("Unpin all currently active pinned Cloud VMs.")),
+      all: booleanFlag("all").pipe(Flag.withDescription("Unpin all currently active pinned Cloud VMs.")),
     }, (args) => respond(vmOps.vmUnpin({
       name: optional(args.name),
       agentId: optional(args.agentId),
@@ -1363,12 +1364,12 @@ const vmCommand = Command.make("vm").pipe(
       agentId: vmSelectorFlags.agentId,
       rolloverAfter: optionalString("rollover-after").pipe(Flag.withDescription("Override run age threshold for seamless 23.5h epoch rollover (e.g. 23h30m, 84600; 60-85800s).")),
       extendBelow: optionalString("extend-below").pipe(Flag.withDescription("Override remaining TTL threshold for 0-token SSH hot-extension (e.g. 15m, 900; 60-86400s).")),
-      concurrency: Flag.integer("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent pinned-VM reconciliations per tick (1-20; default 5).")),
-      verifyAgent: Flag.boolean("verify-agent").pipe(Flag.withDescription("Always verify Cloud Agent run liveness via GET /v1/agents/:id beyond the initial 30m phantom-lease guard window.")),
+      concurrency: Flag.Int("concurrency").pipe(Flag.optional, Flag.withDescription("Max concurrent pinned-VM reconciliations per tick (1-20; default 5).")),
+      verifyAgent: booleanFlag("verify-agent").pipe(Flag.withDescription("Always verify Cloud Agent run liveness via GET /v1/agents/:id beyond the initial 30m phantom-lease guard window.")),
       tailscaleTag: vmSelectorFlags.tailscaleTag,
       sshUser: vmSelectorFlags.sshUser,
-      connectTimeout: Flag.integer("connect-timeout").pipe(Flag.optional, Flag.withDescription("SSH connect timeout in seconds (1-30; default 8).")),
-      dryRun: Flag.boolean("dry-run").pipe(Flag.withDescription("Inspect and classify pinned VMs without modifying leases or sending cloud requests.")),
+      connectTimeout: Flag.Int("connect-timeout").pipe(Flag.optional, Flag.withDescription("SSH connect timeout in seconds (1-30; default 8).")),
+      dryRun: booleanFlag("dry-run").pipe(Flag.withDescription("Inspect and classify pinned VMs without modifying leases or sending cloud requests.")),
     }, (args) => respond(Effect.gen(function* () {
       const rolloverAfterSeconds = yield* operations.validate(() => parseDur(args.rolloverAfter, "--rollover-after", 60, 85_800));
       const extendBelowSeconds = yield* operations.validate(() => parseDur(args.extendBelow, "--extend-below", 60, 86_400));
@@ -1391,20 +1392,20 @@ const vmCommand = Command.make("vm").pipe(
 const rootCommand = Command.make(name).pipe(
   Command.withDescription("Control Cursor Cloud Agents with recoverable requests and JSON results."),
   Command.withSharedFlags({
-    json: Flag.boolean("json").pipe(Flag.withDescription("JSON is the default for business commands.")),
-    compact: Flag.boolean("compact").pipe(Flag.withDescription("Emit single-line compact JSON output (also CURSOR_USE_COMPACT=1).")),
-    local: Flag.boolean("local").pipe(Flag.withDescription("Force local execution, overriding --host, CURSOR_USE_HOST, and config.json host.")),
+    json: booleanFlag("json").pipe(Flag.withDescription("JSON is the default for business commands.")),
+    compact: booleanFlag("compact").pipe(Flag.withDescription("Emit single-line compact JSON output (also CURSOR_USE_COMPACT=1).")),
+    local: booleanFlag("local").pipe(Flag.withDescription("Force local execution, overriding --host, CURSOR_USE_HOST, and config.json host.")),
     host: optionalString("host").pipe(Flag.withDescription("Forward control-plane command to remote hub ssh://[user@]host[:port].")),
   }),
 );
 
 const skillCommand = Command.make("skill", {
-  path: Flag.boolean("path").pipe(Flag.withDescription("Print filesystem path to bundled SKILL.md (materializing a read-only cache copy for standalone compiled binaries).")),
+  path: booleanFlag("path").pipe(Flag.withDescription("Print filesystem path to bundled SKILL.md (materializing a read-only cache copy for standalone compiled binaries).")),
   section: optionalString("section").pipe(Flag.withDescription("Print a specific embedded reference section: vm-pool | jobs-artifacts | envs-models | recovery | all.")),
-  install: Flag.boolean("install").pipe(Flag.withDescription("Install bundled cursor-use skill and references into host skills directory.")),
-  uninstall: Flag.boolean("uninstall").pipe(Flag.withDescription("Remove cursor-use-managed skill directory from host skills directory.")),
+  install: booleanFlag("install").pipe(Flag.withDescription("Install bundled cursor-use skill and references into host skills directory.")),
+  uninstall: booleanFlag("uninstall").pipe(Flag.withDescription("Remove cursor-use-managed skill directory from host skills directory.")),
   dest: optionalString("dest").pipe(Flag.withDescription("Target skills directory for --install/--uninstall (default: ~/.agents/skills).")),
-  force: Flag.boolean("force").pipe(Flag.withDescription("Replace or remove an existing unmanaged or symlinked skill entry on --install/--uninstall.")),
+  force: booleanFlag("force").pipe(Flag.withDescription("Replace or remove an existing unmanaged or symlinked skill entry on --install/--uninstall.")),
 }, (args) => Effect.gen(function* () {
   const { json } = yield* rootCommand;
   const modeCount = Number(args.path) + Number(args.install) + Number(args.uninstall) + Number(Option.isSome(args.section));
@@ -1433,8 +1434,8 @@ const command = rootCommand.pipe(
     skillCommand,
     Command.make("capabilities", {}, () => respond(Effect.succeed(operations.capabilities))),
     Command.make("trace", {
-      selector: Argument.string("selector").pipe(Argument.withDescription("Match agent, VM name, job, delegation, request, slot, or lease id.")),
-      limit: Flag.integer("limit").pipe(Flag.optional, Flag.withDescription("Maximum events to return (1-5000; default 200).")),
+      selector: Argument.String("selector").pipe(Argument.withDescription("Match agent, VM name, job, delegation, request, slot, or lease id.")),
+      limit: Flag.Int("limit").pipe(Flag.optional, Flag.withDescription("Maximum events to return (1-5000; default 200).")),
       eventType: optionalString("event-type").pipe(Flag.withDescription("Filter to one lifecycle event type.")),
     }, (args) => respond(traceEvents({
       selector: args.selector,
@@ -1459,23 +1460,22 @@ const command = rootCommand.pipe(
 );
 
 export const cli = Effect.gen(function* () {
-  const terminal = yield* Console.Console;
-  const output: Array<ReadonlyArray<unknown>> = [];
-  const diagnostics: Array<ReadonlyArray<unknown>> = [];
+  const diagnostics: Array<string> = [];
+  const plainFormatter = CliOutput.defaultFormatter({ colors: false });
+  const presenterLayer = CliOutput.layerPresenter({
+    present: (event) => {
+      if (event._tag === "InvalidInvocation") {
+        diagnostics.push(plainFormatter.formatErrors(event.errors));
+        return Effect.void;
+      }
+      return CliOutput.defaultPresenter.present(event);
+    },
+  });
 
-  // This beta prints parse-error help to stdout. Route it after the outcome is known.
   const result = yield* command.pipe(
     Command.run({ version }),
     Effect.provide(CliConfig.layer({ builtIns: [GlobalFlag.Help, GlobalFlag.Version] })),
-    Effect.provideService(Console.Console, {
-      ...terminal,
-      log: (...args) => {
-        output.push(args);
-      },
-      error: (...args) => {
-        diagnostics.push(args);
-      },
-    }),
+    Effect.provide(presenterLayer),
     Effect.catchTag("ShowHelp", (error) =>
       error.errors.length === 0 ? Effect.void : Effect.fail(error),
     ),
@@ -1483,7 +1483,6 @@ export const cli = Effect.gen(function* () {
   );
 
   if (Exit.isSuccess(result)) {
-    for (const args of output) yield* Console.log(...args);
     return;
   }
 
@@ -1492,7 +1491,7 @@ export const cli = Effect.gen(function* () {
   const fault = error instanceof Fault ? error : new Fault({
     code: error === undefined ? "INTERNAL_ERROR" : "INVALID_INPUT",
     message: error === undefined ? "Unexpected CLI defect." : "Invalid command arguments.",
-    details: error === undefined ? Cause.pretty(result.cause) : { diagnostics: diagnostics.flat().map(String) },
+    details: error === undefined ? Cause.pretty(result.cause) : { diagnostics },
   });
   yield* writeJson(formatErrorEnvelope(fault), "stderr");
   return yield* Effect.fail(fault);

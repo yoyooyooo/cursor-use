@@ -353,7 +353,7 @@ export const uninstallBundledSkill = (options: { readonly dest?: string | undefi
     const targetStat = lstatSync(targetDir, { throwIfNoEntry: false });
     if (!targetStat) {
       return {
-        action: "noop",
+        action: "noop" as const,
         name: SKILL_NAME,
         removed: false,
         destRoot,
@@ -373,7 +373,7 @@ export const uninstallBundledSkill = (options: { readonly dest?: string | undefi
 
     rmSync(targetDir, { recursive: true, force: true });
     return {
-      action: "uninstalled",
+      action: "uninstalled" as const,
       name: SKILL_NAME,
       removed: true,
       destRoot,
