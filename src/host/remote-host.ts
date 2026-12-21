@@ -57,12 +57,21 @@ function getSubcommandPath(args: ReadonlyArray<string>): ReadonlyArray<string> {
 }
 
 function isLocalOnlyCommand(args: ReadonlyArray<string>, subPath: ReadonlyArray<string>): boolean {
-  if (args.includes("--help") || args.includes("-h") || args.includes("--version") || args.includes("-v")) {
+  const dashDashIdx = args.indexOf("--");
+  const flagSlice = dashDashIdx >= 0 ? args.slice(0, dashDashIdx) : args;
+  if (
+    flagSlice.includes("--help")
+    || flagSlice.includes("-h")
+    || flagSlice.includes("--version")
+    || flagSlice.includes("-v")
+    || flagSlice.includes("--completions")
+    || flagSlice.some((tok) => tok.startsWith("--completions="))
+  ) {
     return true;
   }
   const first = subPath[0];
   if (!first || first === "skill") return true;
-  if (args.includes("--dry-run")) {
+  if (flagSlice.includes("--dry-run") || flagSlice.includes("--dry-run=true")) {
     const key2 = subPath.slice(0, 2).join(" ");
     const key3 = subPath.slice(0, 3).join(" ");
     if (
@@ -73,6 +82,7 @@ function isLocalOnlyCommand(args: ReadonlyArray<string>, subPath: ReadonlyArray<
       || key2 === "job submit"
       || key2 === "job resume"
       || key2 === "vm up"
+      || key2 === "vm reconcile"
       || key2 === "pool acquire"
       || key3 === "vm cluster up"
     ) {
@@ -382,7 +392,7 @@ function pullRemoteRelayPathToLocal(
 function findVmSyncPositionalIndices(args: ReadonlyArray<string>): [number, number] | undefined {
   const valueFlags = new Set([
     "--name", "--id", "--agent-id", "--request-id", "--ssh-user", "--tailscale-tag",
-    "--host", "--timeout", "--connect-timeout",
+    "--host", "--timeout", "--connect-timeout", "--retries",
   ]);
   const pos: number[] = [];
   for (let i = 2; i < args.length; i += 1) {

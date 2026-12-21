@@ -1,9 +1,31 @@
 import { describe, expect, test } from "bun:test";
+import { BunServices } from "@effect/platform-bun";
+import { ConfigProvider, Console, Effect, Exit, Layer, Option, Stdio, Stream } from "effect";
+import { Command } from "effect/cli";
 import { fileURLToPath } from "node:url";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { version } from "../package.json";
+import {
+  BUILT_IN_GLOBAL_FLAGS,
+  CompactSetting,
+  HostSetting,
+  JsonSetting,
+  LocalSetting,
+  ROOT_GLOBAL_FLAGS,
+  runCliWithArgs,
+} from "../src/host/cli.ts";
+import { makeOutputCapture } from "../src/host/output.ts";
+import { Fault } from "../src/kernel/errors.ts";
+import { ArtifactDownloaderLive } from "../src/modules/artifacts/download.ts";
+import { PoolStoreLive } from "../src/modules/pool/service.ts";
+import { VmTransport } from "../src/modules/vm/service.ts";
+import { CursorApiLive } from "../src/platform/cursor-api.ts";
+import { QuotaStoreLive } from "../src/platform/quota.ts";
+import { ReceiptStoreLive } from "../src/platform/receipts.ts";
+import { JobStoreLive } from "../src/workflows/job.ts";
+import { CliConfig } from "effect/cli";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
@@ -358,3 +380,294 @@ for (const entrypoint of ["src/main.ts", "dist/main.js"]) {
     }, 15_000);
   });
 }
+
+describe("in-process Command.runWith declarative combinators (effect/cli 4.2.1)", () => {
+  async function invokeInProcess(
+    argv: ReadonlyArray<string>,
+    options: {
+      readonly configEnv?: Record<string, string>;
+      readonly stdinText?: string;
+      readonly homeDir?: string;
+    } = {},
+  ) {
+    const sandbox = options.homeDir ?? mkdtempSync(join(tmpdir(), "cu-inproc-"));
+    const ownsSandbox = options.homeDir === undefined;
+    const prevHome = process.env.HOME;
+    const prevStateDir = process.env.CURSOR_USE_STATE_DIR;
+    process.env.HOME = sandbox;
+    process.env.CURSOR_USE_STATE_DIR = join(sandbox, ".state");
+
+    const capture = makeOutputCapture();
+    const consoleOut: Array<string> = [];
+    const mockConsole: Console.Console = {
+      ...console,
+      log: (...args: ReadonlyArray<unknown>) => {
+        consoleOut.push(`${args.map(String).join(" ")}\n`);
+      },
+      error: (...args: ReadonlyArray<unknown>) => {
+        consoleOut.push(`${args.map(String).join(" ")}\n`);
+      },
+    };
+
+    const stdinStream = options.stdinText !== undefined
+      ? Stream.fromIterable([new TextEncoder().encode(options.stdinText)])
+      : Stream.empty;
+
+    const stubVmTransport = Layer.succeed(VmTransport, {
+      tailscalePeers: () =>
+        Effect.fail(new Fault({ code: "TAILSCALE_UNAVAILABLE", message: "Stubbed Tailscale transport in unit test." })),
+      hasLocalBinary: () => Effect.succeed(false),
+      sshExec: () =>
+        Effect.fail(new Fault({ code: "SSH_FAILED", message: "Stubbed SSH transport in unit test." })),
+      sshInteractive: () =>
+        Effect.fail(new Fault({ code: "SSH_FAILED", message: "Stubbed interactive SSH in unit test." })),
+      rsyncTransfer: () =>
+        Effect.fail(new Fault({ code: "SYNC_FAILED", message: "Stubbed rsync transport in unit test." })),
+      scpTransfer: () =>
+        Effect.fail(new Fault({ code: "SYNC_FAILED", message: "Stubbed scp transport in unit test." })),
+      isInteractiveTty: () => false,
+    });
+
+    const testLayer = Layer.mergeAll(
+      BunServices.layer,
+      Stdio.layerTest({ stdin: stdinStream }),
+      Layer.succeed(Console.Console, mockConsole),
+      capture.layer,
+      ConfigProvider.layer(ConfigProvider.fromUnknown(options.configEnv ?? {})),
+      CursorApiLive,
+      ReceiptStoreLive,
+      QuotaStoreLive,
+      JobStoreLive,
+      PoolStoreLive,
+      ArtifactDownloaderLive,
+      stubVmTransport,
+    );
+
+    try {
+      const exit = await Effect.runPromiseExit(runCliWithArgs(argv).pipe(Effect.provide(testLayer)));
+      return {
+        ok: Exit.isSuccess(exit),
+        stdout: `${consoleOut.join("")}${capture.stdout.join("")}`,
+        stderr: capture.stderr.join(""),
+      };
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevStateDir === undefined) delete process.env.CURSOR_USE_STATE_DIR;
+      else process.env.CURSOR_USE_STATE_DIR = prevStateDir;
+      if (ownsSandbox) rmSync(sandbox, { recursive: true, force: true });
+    }
+  }
+
+  test("Flag.Literals and boundedIntFlag reject invalid enums and out-of-range integers declaratively", async () => {
+    const badCases: ReadonlyArray<ReadonlyArray<string>> = [
+      ["agents", "launch", "--scratch", "--prompt", "hi", "--tier", "expensive", "--dry-run"],
+      ["agents", "launch", "--scratch", "--prompt", "hi", "--mode", "yolo", "--dry-run"],
+      ["pool", "acquire", "--env", "common", "--format", "xml", "--dry-run"],
+      ["quota", "--bar", "bar9"],
+      ["skill", "--section", "nonexistent"],
+      ["envs", "create", "--name", "demo", "--owner", "enterprise", "--no-repos", "--empty-config", "--dry-run"],
+      ["run", "--scratch", "--prompt", "hi", "--delegate-pool", "0", "--dry-run"],
+      ["run", "--scratch", "--prompt", "hi", "--delegate-pool", "33", "--dry-run"],
+      ["vm", "cluster", "up", "--env", "common", "--prefix", "sw", "--count", "0", "--dry-run"],
+      ["vm", "cluster", "up", "--env", "common", "--prefix", "sw", "--count", "51", "--dry-run"],
+      ["trace", "bc-test", "--limit", "5001"],
+      ["vm", "up", "--env", "common", "--ttl", "10s", "--dry-run"],
+      ["vm", "up", "--env", "common", "--label", "missing_equals", "--dry-run"],
+    ];
+
+    for (const argv of badCases) {
+      const res = await invokeInProcess(argv);
+      expect(res.ok).toBe(false);
+      expect(res.stdout).toBe("");
+      const parsed = JSON.parse(res.stderr) as { ok: boolean; error: { code: string; details?: { diagnostics?: string[] } } };
+      expect(parsed.ok).toBe(false);
+      expect(parsed.error.code).toBe("INVALID_INPUT");
+      expect((parsed.error.details?.diagnostics?.length ?? 0) > 0).toBe(true);
+    }
+  });
+
+  test("Flag.withAlias, Command.withAlias('ls'), and declarative human duration decoding work and reject duplicate conflicting aliases", async () => {
+    const viaOut = await invokeInProcess([
+      "run",
+      "--scratch",
+      "--prompt",
+      "alias test",
+      "--timeout",
+      "25m",
+      "--out",
+      "/tmp/out-dir",
+      "--dry-run",
+    ]);
+    expect(viaOut.ok).toBe(true);
+    expect(JSON.parse(viaOut.stdout)).toMatchObject({
+      ok: true,
+      data: {
+        lifecycle: {
+          timeoutSeconds: 1500,
+          pullArtifactsDir: "/tmp/out-dir",
+        },
+      },
+    });
+
+    const duplicateAliases = await invokeInProcess([
+      "run",
+      "--scratch",
+      "--prompt",
+      "dup test",
+      "--out",
+      "/tmp/a",
+      "--pull-artifacts",
+      "/tmp/b",
+      "--dry-run",
+    ]);
+    expect(duplicateAliases.ok).toBe(false);
+    expect(JSON.parse(duplicateAliases.stderr).error.code).toBe("INVALID_INPUT");
+
+    const jobLs = await invokeInProcess(["job", "ls"]);
+    expect(jobLs.ok).toBe(true);
+    expect(JSON.parse(jobLs.stdout)).toMatchObject({ ok: true, data: { count: 0, items: [] } });
+
+    const poolLs = await invokeInProcess(["pool", "ls", "--no-sync"]);
+    expect(poolLs.ok).toBe(true);
+    expect(JSON.parse(poolLs.stdout)).toMatchObject({ ok: true, data: { slots: [] } });
+  });
+
+  test("Flag.withFallbackConfig and GlobalFlag.Setting read ConfigProvider values and preserve local --host on vm pin", async () => {
+    // 1. CURSOR_USE_POOL_ENDPOINT fallback on `job submit --delegate-pool`
+    const invalidPoolEndpointFromEnv = await invokeInProcess(
+      ["job", "submit", "--env", "common", "--cmd", "echo ok", "--delegate-pool", "4", "--dry-run"],
+      { configEnv: { CURSOR_USE_POOL_ENDPOINT: "http://not-an-ssh-endpoint" } },
+    );
+    expect(invalidPoolEndpointFromEnv.ok).toBe(false);
+    expect(JSON.parse(invalidPoolEndpointFromEnv.stderr)).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_INPUT" },
+    });
+    expect(invalidPoolEndpointFromEnv.stderr).toContain("http://not-an-ssh-endpoint");
+
+    // Explicit --delegate-endpoint overrides CURSOR_USE_POOL_ENDPOINT fallback
+    const withPoolEndpoint = await invokeInProcess(
+      [
+        "job",
+        "submit",
+        "--env",
+        "common",
+        "--cmd",
+        "echo ok",
+        "--delegate-pool",
+        "4",
+        "--delegate-endpoint",
+        "ssh://hub@100.64.0.10",
+        "--dry-run",
+      ],
+      { configEnv: { CURSOR_USE_POOL_ENDPOINT: "http://not-an-ssh-endpoint" } },
+    );
+    expect(withPoolEndpoint.ok).toBe(true);
+    expect(JSON.parse(withPoolEndpoint.stdout)).toMatchObject({ ok: true, data: { dryRun: true } });
+
+    // Empty CURSOR_USE_POOL_ENDPOINT="" cleanly falls through to undefined
+    const withEmptyEndpoint = await invokeInProcess(
+      ["job", "submit", "--env", "common", "--cmd", "echo ok", "--delegate-pool", "2", "--dry-run"],
+      { configEnv: { CURSOR_USE_POOL_ENDPOINT: "" } },
+    );
+    expect(withEmptyEndpoint.ok).toBe(true);
+    expect(JSON.parse(withEmptyEndpoint.stdout)).toMatchObject({ ok: true, data: { dryRun: true } });
+
+    // 2. GlobalFlag.Setting values resolved via ConfigProvider
+    let observed:
+      | { json: boolean; compact: boolean; local: boolean; host: string | undefined }
+      | undefined;
+    const probeCmd = Command.make("probe", {}, () =>
+      Effect.gen(function* () {
+        observed = {
+          json: yield* JsonSetting,
+          compact: yield* CompactSetting,
+          local: yield* LocalSetting,
+          host: Option.getOrUndefined(yield* HostSetting),
+        };
+      }),
+    ).pipe(Command.withGlobalFlags(ROOT_GLOBAL_FLAGS));
+
+    await Effect.runPromise(
+      Command.runWith(probeCmd, { version })(
+        ["--local", "--json"],
+      ).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            BunServices.layer,
+            Stdio.layerTest({}),
+            CliConfig.layer({ builtIns: BUILT_IN_GLOBAL_FLAGS }),
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({
+                CURSOR_USE_COMPACT: "1",
+                CURSOR_USE_HOST: "ssh://controller@example.internal",
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(observed).toEqual({
+      json: true,
+      compact: true,
+      local: true,
+      host: "ssh://controller@example.internal",
+    });
+
+    // 3. `vm pin --host <tailscale-ip>` binds to local peer flag rather than being consumed by global HostSetting
+    const pinLocalHost = await invokeInProcess(
+      ["vm", "pin", "--host", "100.64.0.12"],
+      { configEnv: { CURSOR_USE_HOST: "ssh://controller@example.internal" } },
+    );
+    expect(pinLocalHost.ok).toBe(false);
+    expect(JSON.parse(pinLocalHost.stderr)).toMatchObject({
+      ok: false,
+      error: {
+        code: "TAILSCALE_UNAVAILABLE",
+      },
+    });
+  });
+
+  test("Stdio.layerTest drives --prompt-file -, GlobalFlag.Completions emits shell scripts, and `--` separates boolean flags from variadic argv", async () => {
+    const pipedPrompt = await invokeInProcess(
+      ["agents", "launch", "--scratch", "--prompt-file", "-", "--dry-run"],
+      { stdinText: "in-memory stdio prompt body" },
+    );
+    expect(pipedPrompt.ok).toBe(true);
+    expect(JSON.parse(pipedPrompt.stdout)).toMatchObject({
+      ok: true,
+      data: {
+        dryRun: true,
+        promptBytes: Buffer.byteLength("in-memory stdio prompt body", "utf8"),
+      },
+    });
+    expect(pipedPrompt.stdout).not.toContain("in-memory stdio prompt body");
+
+    const oversizedPrompt = await invokeInProcess(
+      ["agents", "launch", "--scratch", "--prompt-file", "-", "--dry-run"],
+      { stdinText: "a".repeat(512 * 1024 + 1) },
+    );
+    expect(oversizedPrompt.ok).toBe(false);
+    expect(JSON.parse(oversizedPrompt.stderr).error.code).toBe("INVALID_INPUT");
+
+    const zshCompletions = await invokeInProcess(["--completions", "zsh"]);
+    expect(zshCompletions.ok).toBe(true);
+    expect(zshCompletions.stdout).toContain("#compdef cursor-use");
+    expect(zshCompletions.stderr).toBe("");
+
+    const wizardDisabled = await invokeInProcess(["--wizard"]);
+    expect(wizardDisabled.ok).toBe(false);
+    expect(JSON.parse(wizardDisabled.stderr).error.code).toBe("INVALID_INPUT");
+
+    // Without `--`, Flag.Boolean("stdin") consumes `"false"`, leaving argv empty -> INVALID_INPUT
+    const withoutDashDash = await invokeInProcess(["vm", "exec", "--name", "box", "--stdin", "false"]);
+    expect(withoutDashDash.ok).toBe(false);
+    expect(JSON.parse(withoutDashDash.stderr).error.code).toBe("INVALID_INPUT");
+
+    // With `--`, Flag.Boolean("stdin") is true and `argv` receives `["false"]` -> reaches VmTransport stub
+    const withDashDash = await invokeInProcess(["vm", "exec", "--name", "box", "--stdin", "--", "false"]);
+    expect(withDashDash.ok).toBe(false);
+    expect(JSON.parse(withDashDash.stderr).error.code).toBe("TAILSCALE_UNAVAILABLE");
+  });
+});

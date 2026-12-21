@@ -4,7 +4,7 @@
 
 ## 调用与输出
 
-构建后通过 `bun dist/main.js` 执行，本地 `bun link` 或 `bun build --compile` 后可用 `cursor-use`。业务输出始终是 JSON，`--json` 是可选兼容标志。帮助、版本以及未传 `--json` 的 `skill` / `skill --path` 保持纯文本。
+构建后通过 `bun dist/main.js` 执行，本地 `bun link` 或 `bun build --compile` 后可用 `cursor-use`。业务输出始终是 JSON，`--json` 是可选兼容标志。帮助、版本、`--completions <bash|zsh|fish|powershell>` 静态补全脚本以及未传 `--json` 的 `skill` / `skill --path` 保持纯文本。在 `vm exec` 与 `vm cluster exec` 等带可变位置参数的命令中，若位置参数前紧跟布尔开关（如 `--stdin`），应使用 `--` 显式分隔后续命令参数（如 `vm exec --stdin -- cmd ...`）。
 
 成功写 stdout，退出码 0。错误写 stderr，退出码 1。根据 `error.code` 判断恢复动作，不解析人类消息文本。成功 envelope 为 `{ok:true,data:...}`，错误为 `{ok:false,error:{code,message,status?,uncertain?,providerCode?,retryAfterSeconds?,providerRequestId?,nextStep?,details?}}`。`providerCode`、`retryAfterSeconds` 和 `providerRequestId` 是提供方机器错误码、建议等待秒数和 HTTP 追踪标识，不是本地 request ID。`nextStep` 是稳定的机器后续动作，例如忙碌续派的 `wait-then-new-request-id`。
 

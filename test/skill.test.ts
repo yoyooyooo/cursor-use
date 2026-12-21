@@ -2,8 +2,14 @@ import { expect, test } from "bun:test";
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 import { version } from "../package.json";
+import {
+  collectCommandSpecs,
+  resolveCommandSpec,
+  resolveSubcommandPath,
+  specAcceptsFlag,
+} from "../src/host/cli.ts";
 import {
   getEmbeddedSkill,
   installBundledSkill,
@@ -243,4 +249,129 @@ test("both src/main.ts and bundled dist/main.js resolve package-tree skill path 
   } finally {
     rmSync(sandboxHome, { recursive: true, force: true });
   }
+});
+
+test("CommandSpec introspection matches shipped SKILL.md and reference command/flag contracts with zero drift", () => {
+  const specs = collectCommandSpecs();
+  expect(specs.length).toBeGreaterThanOrEqual(80);
+
+  // Every command spec must expose built-in help/version/completions and GlobalFlag.Setting flags without wizard
+  for (const spec of specs) {
+    expect(specAcceptsFlag(spec, "--help")).toBe(true);
+    expect(specAcceptsFlag(spec, "--version")).toBe(true);
+    expect(specAcceptsFlag(spec, "--completions")).toBe(true);
+    expect(specAcceptsFlag(spec, "--json")).toBe(true);
+    expect(specAcceptsFlag(spec, "--compact")).toBe(true);
+    expect(specAcceptsFlag(spec, "--local")).toBe(true);
+    expect(specAcceptsFlag(spec, "--host")).toBe(true);
+    expect(specAcceptsFlag(spec, "--wizard")).toBe(false);
+  }
+
+  // Verify Config fallbacks on global settings and --delegate-endpoint
+  const rootSpec = Option.getOrThrow(resolveCommandSpec(["cursor-use"]));
+  const compactFlag = rootSpec.flags.find((f) => f.name === "compact" && f.scope._tag === "Global");
+  const hostFlag = rootSpec.flags.find((f) => f.name === "host" && f.scope._tag === "Global");
+  expect(compactFlag?.fallbacks.some((fb) => fb._tag === "Config")).toBe(true);
+  expect(hostFlag?.fallbacks.some((fb) => fb._tag === "Config")).toBe(true);
+
+  for (const path of [
+    ["cursor-use", "run"],
+    ["cursor-use", "job", "submit"],
+    ["cursor-use", "pool", "acquire"],
+    ["cursor-use", "vm", "up"],
+  ]) {
+    const spec = Option.getOrThrow(resolveCommandSpec(path));
+    const endpointFlag = spec.flags.find((f) => f.name === "delegate-endpoint");
+    expect(endpointFlag?.fallbacks.some((fb) => fb._tag === "Config")).toBe(true);
+  }
+
+  // Subcommand aliases (`job ls` -> `job list`, `pool ls` -> `pool status`)
+  expect(Option.getOrThrow(resolveSubcommandPath(["job", "ls"])).path).toEqual(["cursor-use", "job", "list"]);
+  expect(Option.getOrThrow(resolveSubcommandPath(["pool", "ls"])).path).toEqual(["cursor-use", "pool", "status"]);
+
+  // Normalized --out and --cmd aliases documented in SKILL.md
+  for (const outCmd of [["run"], ["job", "pull"], ["artifacts", "download"], ["artifacts", "bundle", "pull"], ["vm", "down"]]) {
+    const spec = Option.getOrThrow(resolveSubcommandPath(outCmd));
+    expect(specAcceptsFlag(spec, "--out")).toBe(true);
+  }
+  for (const cmdAliasTarget of [["vm", "exec"], ["vm", "cluster", "exec"], ["job", "submit"]]) {
+    const spec = Option.getOrThrow(resolveSubcommandPath(cmdAliasTarget));
+    expect(specAcceptsFlag(spec, "--cmd")).toBe(true);
+    expect(specAcceptsFlag(spec, "--command")).toBe(true);
+  }
+
+  // Every `cursor-use ...` command and `--flag` across SKILL.md and references/*.md must resolve in CommandSpec
+  const skillRoot = new URL("../skills/cursor-use/", import.meta.url).pathname;
+  const mdFiles = [
+    join(skillRoot, "SKILL.md"),
+    join(skillRoot, "references/vm-pool.md"),
+    join(skillRoot, "references/jobs-artifacts.md"),
+    join(skillRoot, "references/envs-models.md"),
+    join(skillRoot, "references/recovery.md"),
+  ];
+  let verifiedCommands = 0;
+  let verifiedFlags = 0;
+  const drift: Array<string> = [];
+
+  for (const mdFile of mdFiles) {
+    const md = readFileSync(mdFile, "utf8");
+    for (const match of md.matchAll(/`cursor-use\s+([^`\n]+)`|^cursor-use\s+([^\n#]+)/gm)) {
+      const raw = (match[1] ?? match[2] ?? "").trim();
+      const rawTokens = raw.split(/\s+/);
+      const subTokens: Array<string> = [];
+      let idx = 0;
+      while (idx < rawTokens.length) {
+        const tok = rawTokens[idx]!;
+        if (tok === "--host" && idx + 1 < rawTokens.length) {
+          idx += 2;
+          continue;
+        }
+        if (tok === "--local" || tok === "--json" || tok === "--compact") {
+          idx += 1;
+          continue;
+        }
+        if (
+          tok.startsWith("-")
+          || tok.startsWith("<")
+          || tok.startsWith("[")
+          || tok.includes("/")
+          || tok.includes("|")
+          || tok.includes("$")
+          || tok === "..."
+        ) {
+          break;
+        }
+        subTokens.push(tok);
+        idx += 1;
+        if (Option.isNone(resolveSubcommandPath(subTokens))) {
+          subTokens.pop();
+          idx -= 1;
+          break;
+        }
+      }
+      if (subTokens.length === 0) continue;
+      const specOpt = resolveSubcommandPath(subTokens);
+      if (Option.isNone(specOpt)) {
+        drift.push(`${mdFile}: unknown command "${subTokens.join(" ")}" in "${raw}"`);
+        continue;
+      }
+      verifiedCommands += 1;
+      const spec = specOpt.value;
+      for (let j = idx; j < rawTokens.length; j += 1) {
+        const tok = rawTokens[j]!;
+        if (tok === "--") break;
+        if (tok.startsWith("--") && /^--[a-z][a-z0-9-]*(?:=|$)/.test(tok)) {
+          const flagName = tok.split("=")[0]!;
+          verifiedFlags += 1;
+          if (!specAcceptsFlag(spec, flagName)) {
+            drift.push(`${mdFile}: ${spec.path.join(" ")} rejects ${flagName} in "${raw}"`);
+          }
+        }
+      }
+    }
+  }
+
+  expect(drift).toEqual([]);
+  expect(verifiedCommands).toBeGreaterThanOrEqual(70);
+  expect(verifiedFlags).toBeGreaterThanOrEqual(130);
 });

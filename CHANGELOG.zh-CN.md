@@ -6,6 +6,7 @@
 
 ## Unreleased
 
+- 将 `src/host/cli` 深度原生化为 `effect/cli` 4.2.1 声明式组合子架构（`Flag.Literals` 封闭枚举、有界整数/人性化时长/受限文件与 JSON Flag 组合子、`Flag.withAlias` 与 `Command.withAlias("ls")`、`CURSOR_USE_COMPACT` / `CURSOR_USE_HOST` / `CURSOR_USE_POOL_ENDPOINT` 的 `Flag.withFallbackConfig`、`GlobalFlag.Setting` 与 `--completions <shell>`、`CommandSpec` 技能零漂移契约自省以及基于 `Command.runWith` + `Stdio.layerTest` 的进程内快速单测）。
 - 将 `src/` 重组为严格五层单向无环依赖拓扑（`host -> workflows -> modules -> platform -> kernel`），彻底破除 `operations <-> pool <-> vm <-> run-task` 循环依赖簇并新增 `test/architecture-dag.test.ts` 架构门禁单测。
 - 将 `effect`、`@effect/platform-bun` 与 `@effect/platform-node-shared` 升级至稳定版 `4.2.1`（收敛至 `effect/cli` 与 `CliOutput.Presenter`、`effect/encoding` `Sse`、`Schema.StructWithRest` 前向兼容响应解码，并同步零外部依赖核心下的 `THIRD_PARTY_NOTICES.md`）。
 - 委托级联回收静态引用 `poolComplete`，使 `bun build --compile` 独立二进制能够解除父级 pin、释放子租约并写入 `cascade_reap`，不再因 `/$bunfs` 内无法加载 `pool.ts` 而静默漏收。
