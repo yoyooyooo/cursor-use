@@ -1,16 +1,17 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { createConnection, createServer, type AddressInfo } from "node:net";
+import { createConnection, createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
-import { Effect, Schedule, Stream } from "effect";
+import { Context, Effect, Exit, FiberMap, Latch, Layer, Option, Schedule, Stream, SynchronizedRef } from "effect";
 import { Ndjson } from "effect/encoding";
 import { assertInput, Fault, redact } from "../../kernel/errors.ts";
 import { defaultStateDir } from "../../platform/quota.ts";
+import { resolveStateDbTarget, StateDb, type StateDbService } from "../../platform/sqlite.ts";
 import { runScopedCommand } from "../../platform/subprocess.ts";
-import { recordLifecycleEventBestEffort } from "../../platform/trace.ts";
+import { emitLifecycleEventBestEffort, recordLifecycleEventBestEffort } from "../../platform/trace.ts";
 
 export const POOL_RPC_SCHEMA = "cursor-use.pool.rpc.v1" as const;
 export const POOL_RPC_MAX_REQUEST_BYTES = 64 * 1024;
@@ -91,10 +92,73 @@ export type PoolDelegationRpcTransport = (input: {
   readonly timeoutMs?: number | undefined;
 }) => Promise<string>;
 
-let customRpcTransport: PoolDelegationRpcTransport | undefined;
+export class PoolBridgeRpcTransport extends Context.Service<
+  PoolBridgeRpcTransport,
+  { readonly call: PoolDelegationRpcTransport }
+>()("cursor-use/PoolBridgeRpcTransport") {}
+
+const fallbackRpcTransportBox: { current: PoolDelegationRpcTransport | undefined } = { current: undefined };
 
 export function setPoolDelegationRpcTransport(transport: PoolDelegationRpcTransport | undefined): void {
-  customRpcTransport = transport;
+  fallbackRpcTransportBox.current = transport;
+}
+
+export interface PoolBridgeRegistryService {
+  readonly register: (delegationId: string, latch: Latch.Latch) => Effect.Effect<void>;
+  readonly unregister: (delegationId: string, latch: Latch.Latch) => Effect.Effect<void>;
+  readonly signalStop: (delegationId: string) => Effect.Effect<boolean>;
+  readonly signalStopSync: (delegationId: string) => boolean;
+  readonly activeCount: Effect.Effect<number>;
+}
+
+export class PoolBridgeRegistry extends Context.Service<PoolBridgeRegistry, PoolBridgeRegistryService>()(
+  "cursor-use/PoolBridgeRegistry",
+) {}
+
+export function makePoolBridgeRegistry(): PoolBridgeRegistryService {
+  const mapRef = SynchronizedRef.makeUnsafe<ReadonlyMap<string, Latch.Latch>>(new Map());
+  return {
+    register: (delegationId, latch) =>
+      SynchronizedRef.update(mapRef, (cur) => {
+        const next = new Map(cur);
+        next.set(delegationId, latch);
+        return next;
+      }),
+    unregister: (delegationId, latch) =>
+      SynchronizedRef.update(mapRef, (cur) => {
+        if (cur.get(delegationId) !== latch) return cur;
+        const next = new Map(cur);
+        next.delete(delegationId);
+        return next;
+      }),
+    signalStop: (delegationId) =>
+      SynchronizedRef.modifyEffect(mapRef, (cur) => {
+        const latch = cur.get(delegationId);
+        if (!latch) return Effect.succeed([false, cur] as const);
+        const next = new Map(cur);
+        next.delete(delegationId);
+        return latch.open.pipe(Effect.as([true, next] as const));
+      }),
+    signalStopSync: (delegationId) => {
+      const cur = SynchronizedRef.getUnsafe(mapRef);
+      const latch = cur.get(delegationId);
+      if (!latch) return false;
+      Latch.openUnsafe(latch);
+      return true;
+    },
+    activeCount: Effect.map(SynchronizedRef.get(mapRef), (m) => m.size),
+  };
+}
+
+const defaultPoolBridgeRegistry = makePoolBridgeRegistry();
+
+export const PoolBridgeRegistryLive: Layer.Layer<PoolBridgeRegistry> = Layer.succeed(
+  PoolBridgeRegistry,
+  defaultPoolBridgeRegistry,
+);
+
+export function makePoolBridgeRegistryTestLayer(): Layer.Layer<PoolBridgeRegistry> {
+  return Layer.sync(PoolBridgeRegistry, () => makePoolBridgeRegistry());
 }
 
 export function sha256Hex(value: string): string {
@@ -477,86 +541,61 @@ export function toDelegationPublicInfo(record: PoolDelegationRecord, endpoint: s
   };
 }
 
-export type PoolDelegationStore = ReturnType<typeof makePoolDelegationStore>;
+function ensurePoolDelegationsSchema(db: Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS pool_delegations (
+      delegation_id TEXT PRIMARY KEY,
+      token_hash TEXT NOT NULL UNIQUE,
+      parent_agent_id TEXT,
+      parent_lease_id TEXT,
+      owner_id TEXT NOT NULL,
+      max_vms INTEGER NOT NULL CHECK (max_vms >= 1 AND max_vms <= 32),
+      allowed_envs_json TEXT NOT NULL,
+      sliding_ttl_seconds INTEGER NOT NULL CHECK (sliding_ttl_seconds >= 120 AND sliding_ttl_seconds <= 86400),
+      hard_ttl_ms INTEGER NOT NULL DEFAULT 86400000,
+      hard_expires_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      revoked_at_ms INTEGER,
+      last_renewed_at_ms INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_pool_delegations_parent_agent
+      ON pool_delegations(parent_agent_id) WHERE revoked_at_ms IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_pool_delegations_parent_lease
+      ON pool_delegations(parent_lease_id) WHERE revoked_at_ms IS NULL;
+    CREATE TABLE IF NOT EXISTS pool_delegation_reservations (
+      reservation_id TEXT PRIMARY KEY,
+      delegation_id TEXT NOT NULL,
+      reserved_count INTEGER NOT NULL CHECK (reserved_count >= 1),
+      expires_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_pool_delegation_res_dlg
+      ON pool_delegation_reservations(delegation_id, expires_at_ms);
+  `);
+  const columns = db.query<{ name: string }, []>("PRAGMA table_info(pool_delegations)").all();
+  if (!columns.some((column) => column.name === "endpoint")) {
+    try { db.exec("ALTER TABLE pool_delegations ADD COLUMN endpoint TEXT"); }
+    catch (e) { if (!String(e).toLowerCase().includes("duplicate column")) throw e; }
+  }
+  if (!columns.some((column) => column.name === "hard_ttl_ms")) {
+    try { db.exec("ALTER TABLE pool_delegations ADD COLUMN hard_ttl_ms INTEGER NOT NULL DEFAULT 86400000"); }
+    catch (e) { if (!String(e).toLowerCase().includes("duplicate column")) throw e; }
+  }
+}
 
-export function makePoolDelegationStore(directory: string = defaultStateDir()) {
-  const databasePath = join(directory, "state.sqlite");
-
-  const storageFault = (error: unknown) => {
-    if (error instanceof Fault) return error;
-    const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "UNKNOWN";
-    return new Fault({
-      code: code.startsWith("SQLITE_BUSY") || code === "SQLITE_LOCKED" ? "LOCAL_STORE_BUSY" : "LOCAL_STORE_ERROR",
-      message: "Unable to read or update cursor-use pool delegations ledger.",
-      uncertain: false,
-      details: { storageCode: code },
-    });
-  };
-
-  const ensureSchema = (db: Database) => {
-    db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS pool_delegations (
-        delegation_id TEXT PRIMARY KEY,
-        token_hash TEXT NOT NULL UNIQUE,
-        parent_agent_id TEXT,
-        parent_lease_id TEXT,
-        owner_id TEXT NOT NULL,
-        max_vms INTEGER NOT NULL CHECK (max_vms >= 1 AND max_vms <= 32),
-        allowed_envs_json TEXT NOT NULL,
-        sliding_ttl_seconds INTEGER NOT NULL CHECK (sliding_ttl_seconds >= 120 AND sliding_ttl_seconds <= 86400),
-        hard_ttl_ms INTEGER NOT NULL DEFAULT 86400000,
-        hard_expires_at_ms INTEGER NOT NULL,
-        expires_at_ms INTEGER NOT NULL,
-        revoked_at_ms INTEGER,
-        last_renewed_at_ms INTEGER NOT NULL,
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_pool_delegations_parent_agent
-        ON pool_delegations(parent_agent_id) WHERE revoked_at_ms IS NULL;
-      CREATE INDEX IF NOT EXISTS idx_pool_delegations_parent_lease
-        ON pool_delegations(parent_lease_id) WHERE revoked_at_ms IS NULL;
-      CREATE TABLE IF NOT EXISTS pool_delegation_reservations (
-        reservation_id TEXT PRIMARY KEY,
-        delegation_id TEXT NOT NULL,
-        reserved_count INTEGER NOT NULL CHECK (reserved_count >= 1),
-        expires_at_ms INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_pool_delegation_res_dlg
-        ON pool_delegation_reservations(delegation_id, expires_at_ms);
-    `);
-    const columns = db.query<{ name: string }, []>("PRAGMA table_info(pool_delegations)").all();
-    if (!columns.some((column) => column.name === "endpoint")) {
-      db.exec("ALTER TABLE pool_delegations ADD COLUMN endpoint TEXT");
-    }
-    if (!columns.some((column) => column.name === "hard_ttl_ms")) {
-      db.exec("ALTER TABLE pool_delegations ADD COLUMN hard_ttl_ms INTEGER NOT NULL DEFAULT 86400000");
-    }
-  };
-
-  const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> => Effect.acquireUseRelease(
-    Effect.try({
-      try: () => {
-        mkdirSync(directory, { recursive: true, mode: 0o700 });
-        const db = new Database(databasePath, { create: true });
-        try {
-          chmodSync(databasePath, 0o600);
-          ensureSchema(db);
-          return db;
-        } catch (error) {
-          db.close();
-          throw error;
-        }
-      },
-      catch: storageFault,
-    }),
-    (db) => Effect.try({ try: () => body(db), catch: storageFault }),
-    (db) => Effect.sync(() => db.close()),
-  ).pipe(Effect.retry({ times: 4, while: (e) => e.code === "LOCAL_STORE_BUSY", schedule: Schedule.spaced("50 millis") }));
+export function makePoolDelegationStore(target: string | StateDbService = defaultStateDir()) {
+  const stateDb = resolveStateDbTarget(target);
+  const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> =>
+    stateDb.using(
+      "Unable to read or update cursor-use pool delegations ledger.",
+      "pool_delegations_v1",
+      ensurePoolDelegationsSchema,
+      body,
+    );
 
   return {
-    stateDir: directory,
-    databasePath,
+    stateDir: stateDb.stateDir,
+    databasePath: stateDb.databasePath,
 
     mint: (input: {
       readonly endpoint: string;
@@ -753,11 +792,23 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
         db.query(
           "UPDATE pool_delegations SET revoked_at_ms = ? WHERE delegation_id = ? AND revoked_at_ms IS NULL",
         ).run(nowMs, row.delegation_id);
-        stopReversePoolBridge(directory, row.delegation_id);
+        stopReversePoolBridge(stateDb.stateDir, row.delegation_id);
         revoked.push(rowToDelegation({ ...row, revoked_at_ms: nowMs }));
       }
       return revoked;
-    }).immediate()),
+    }).immediate()).pipe(
+      Effect.tap((revoked) =>
+        Effect.gen(function* () {
+          if (revoked.length === 0) return;
+          const regOpt = yield* Effect.serviceOption(PoolBridgeRegistry);
+          if (Option.isSome(regOpt)) {
+            for (const row of revoked) {
+              yield* regOpt.value.signalStop(row.delegationId);
+            }
+          }
+        }),
+      ),
+    ),
 
     listActiveForParent: (input: {
       readonly parentAgentId?: string | undefined;
@@ -860,13 +911,52 @@ export function makePoolDelegationStore(directory: string = defaultStateDir()) {
       using((db) => db.transaction(() => {
         db.query("DELETE FROM pool_delegation_reservations WHERE reservation_id = ?").run(reservationId);
       }).immediate()),
+
+    isDelegationLive: (delegationId: string, nowMs = Date.now()): Effect.Effect<boolean, Fault> =>
+      using((db) => {
+        const row = db.query<{ revoked_at_ms: number | null; expires_at_ms: number; hard_expires_at_ms: number }, [string]>(
+          "SELECT revoked_at_ms, expires_at_ms, hard_expires_at_ms FROM pool_delegations WHERE delegation_id = ?",
+        ).get(delegationId);
+        if (!row || row.revoked_at_ms !== null) return false;
+        return nowMs < Math.min(row.expires_at_ms, row.hard_expires_at_ms);
+      }),
   };
+}
+
+export type PoolDelegationStoreService = ReturnType<typeof makePoolDelegationStore>;
+
+export class PoolDelegationStore extends Context.Service<PoolDelegationStore, PoolDelegationStoreService>()(
+  "cursor-use/PoolDelegationStore",
+) {}
+export const PoolDelegationStoreTag = PoolDelegationStore;
+
+export const PoolDelegationStoreLive: Layer.Layer<PoolDelegationStore> = Layer.effect(
+  PoolDelegationStore,
+  Effect.gen(function* () {
+    const dbOpt = yield* Effect.serviceOption(StateDb);
+    return makePoolDelegationStore(Option.isSome(dbOpt) ? dbOpt.value : defaultStateDir());
+  }),
+);
+
+export function resolvePoolDelegationStore(
+  explicitDir?: string | undefined,
+): Effect.Effect<PoolDelegationStoreService> {
+  return Effect.gen(function* () {
+    const svcOpt = yield* Effect.serviceOption(PoolDelegationStore);
+    if (
+      Option.isSome(svcOpt)
+      && (explicitDir === undefined || svcOpt.value.stateDir === undefined || svcOpt.value.stateDir === explicitDir)
+    ) {
+      return svcOpt.value;
+    }
+    return makePoolDelegationStore(explicitDir);
+  });
 }
 
 /** Mint a delegation. `hardTtlMs` defaults to 24h and is replayed by `renewForParent`. */
 export function createPoolDelegation(
-  store: PoolDelegationStore,
-  input: Parameters<PoolDelegationStore["mint"]>[0],
+  store: PoolDelegationStoreService,
+  input: Parameters<PoolDelegationStoreService["mint"]>[0],
 ) {
   return store.mint(input);
 }
@@ -1071,7 +1161,10 @@ export function callDelegatedPoolRpc<R = never>(input: {
       }));
     }
 
-    const transport = input.rpcTransport ?? customRpcTransport;
+    const svcTransportOpt = yield* Effect.serviceOption(PoolBridgeRpcTransport);
+    const transport = input.rpcTransport
+      ?? (Option.isSome(svcTransportOpt) ? svcTransportOpt.value.call : undefined)
+      ?? fallbackRpcTransportBox.current;
     let rawResp: string;
 
     if (transport) {
@@ -1314,7 +1407,7 @@ export function handlePoolRpcRequest<R = never>(
     }
     const params = (typeof req.params === "object" && req.params !== null ? req.params : {}) as Record<string, unknown>;
     const nowMs = deps.nowMs ?? Date.now();
-    const dlgStore = makePoolDelegationStore(deps.stateDir);
+    const dlgStore = yield* resolvePoolDelegationStore(deps.stateDir);
 
     const authRes = yield* Effect.result(dlgStore.authenticateAndSlide(req.token, nowMs));
     if (authRes._tag === "Failure") {
@@ -1331,13 +1424,16 @@ export function handlePoolRpcRequest<R = never>(
 
     if (method === "heartbeat") {
       const pid = typeof params.pid === "number" && Number.isInteger(params.pid) ? params.pid : undefined;
-      recordLifecycleEventBestEffort(deps.stateDir, {
-        eventType: "liveness_intent",
-        createdAtMs: nowMs,
-        delegationId: delegation.delegationId,
-        agentId: delegation.parentAgentId,
-        details: { state: "heartbeat", ...(pid !== undefined ? { pid } : {}), renewed: true },
-      });
+      yield* emitLifecycleEventBestEffort(
+        {
+          eventType: "liveness_intent",
+          createdAtMs: nowMs,
+          delegationId: delegation.delegationId,
+          agentId: delegation.parentAgentId,
+          details: { state: "heartbeat", ...(pid !== undefined ? { pid } : {}), renewed: true },
+        },
+        deps.stateDir,
+      );
       return {
         ok: true,
         data: {
@@ -1738,8 +1834,6 @@ type ReverseBridgeMetadata = {
   readonly error?: string | undefined;
 };
 
-const activeLocalBridgeShutdowns = new Map<string, () => void>();
-
 export function isPidAlive(pid: number | undefined): boolean {
   if (pid === undefined || !Number.isInteger(pid) || pid <= 1) return false;
   try {
@@ -1815,12 +1909,10 @@ function writeAtomicJson0600(targetPath: string, data: unknown): void {
   renameSync(tmpPath, targetPath);
 }
 
-export function stopReversePoolBridge(stateDir: string, delegationId: string): void {
+export function stopReversePoolBridge(stateDir: string | undefined, delegationId: string): void {
   if (!/^dlg_[a-f0-9]{8,64}$/.test(delegationId)) return;
-  const inProcShutdown = activeLocalBridgeShutdowns.get(delegationId);
-  if (inProcShutdown) {
-    inProcShutdown();
-  }
+  defaultPoolBridgeRegistry.signalStopSync(delegationId);
+  if (!stateDir) return;
   const metaPath = join(stateDir, "bridges", `${delegationId}.json`);
   try {
     if (!existsSync(metaPath) || lstatSync(metaPath).isSymbolicLink()) return;
@@ -1941,259 +2033,361 @@ export function servePoolReverseBridge<R = never>(
     readonly sshBin?: string | undefined;
   },
 ): Effect.Effect<void, never, R> {
-  return Effect.gen(function* () {
-    const services = yield* Effect.context<R>();
-    yield* Effect.promise(() => new Promise<void>((resolvePromise) => {
-      const metaPath = resolveBridgeMetaPath(options.stateDir, options.delegationId);
-      const server = createServer((socket) => {
-        socket.setTimeout(300_000, () => { socket.destroy(); });
-        let buffer = "";
-        let bufferBytes = 0;
-        let handled = false;
-        socket.on("data", (chunk: Buffer) => {
-          if (handled) return;
-          bufferBytes += chunk.byteLength;
-          const nlInChunk = chunk.indexOf(0x0a);
-          if (nlInChunk === -1 && bufferBytes > POOL_RPC_MAX_REQUEST_BYTES) {
-            handled = true;
-            buffer = "";
-            socket.end(`${JSON.stringify({
-              ok: false,
-              error: { code: "INVALID_INPUT", message: `Pool RPC request exceeds ${POOL_RPC_MAX_REQUEST_BYTES} bytes.` },
-            })}\n`);
-            return;
-          }
-          buffer += chunk.toString("utf8");
-          const nl = buffer.indexOf("\n");
-          if (nl === -1) return;
-          handled = true;
-          const rawLine = buffer.slice(0, nl);
-          buffer = "";
-          if (Buffer.byteLength(rawLine, "utf8") > POOL_RPC_MAX_REQUEST_BYTES) {
-            socket.end(`${JSON.stringify({
-              ok: false,
-              error: { code: "INVALID_INPUT", message: `Pool RPC request exceeds ${POOL_RPC_MAX_REQUEST_BYTES} bytes.` },
-            })}\n`);
-            return;
-          }
-          const line = rawLine.trim();
-          void Effect.runPromise(Effect.provide(handlePoolRpcRequest(line, deps), services))
-            .then((resp) => {
-              if (!socket.destroyed) socket.end(`${JSON.stringify(resp)}\n`);
-            })
-            .catch((err) => {
-              if (!socket.destroyed) {
-                const safeMsg = String(err).replace(/cupd_[A-Za-z0-9_-]+/g, "cupd_[REDACTED]");
-                socket.end(`${JSON.stringify({
-                  ok: false,
-                  error: { code: "POOL_RPC_ERROR", message: safeMsg },
-                })}\n`);
-              }
-            });
-        });
-        socket.on("error", () => { socket.destroy(); });
-      });
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const shutdownLatch = yield* Latch.make(false);
+      const runSupervised = yield* FiberMap.makeRuntime<R, string>();
+      const regOpt = yield* Effect.serviceOption(PoolBridgeRegistry);
+      const registry = Option.isSome(regOpt) ? regOpt.value : defaultPoolBridgeRegistry;
 
-      let sshChild: ChildProcess | undefined;
-      let watchdog: ReturnType<typeof setInterval> | undefined;
-      let closed = false;
-
-      const shutdown = () => {
-        if (closed) return;
-        closed = true;
-        activeLocalBridgeShutdowns.delete(options.delegationId);
-        if (watchdog) clearInterval(watchdog);
-        process.off("SIGTERM", shutdown);
-        process.off("SIGINT", shutdown);
-        if (sshChild && sshChild.exitCode === null) {
-          try { sshChild.stdin?.end(); } catch { /* ignore */ }
-          try { sshChild.kill("SIGTERM"); } catch { /* ignore */ }
-          const lingering = sshChild;
-          setTimeout(() => {
-            if (lingering.exitCode === null) {
-              try { lingering.kill("SIGKILL"); } catch { /* ignore */ }
+      yield* Effect.acquireRelease(
+        Effect.gen(function* () {
+          yield* registry.register(options.delegationId, shutdownLatch);
+          if (registry !== defaultPoolBridgeRegistry) {
+            yield* defaultPoolBridgeRegistry.register(options.delegationId, shutdownLatch);
+          }
+        }),
+        () =>
+          Effect.gen(function* () {
+            yield* registry.unregister(options.delegationId, shutdownLatch);
+            if (registry !== defaultPoolBridgeRegistry) {
+              yield* defaultPoolBridgeRegistry.unregister(options.delegationId, shutdownLatch);
             }
-          }, 200).unref();
-        }
-        try { server.close(); } catch { /* ignore */ }
+          }),
+      );
+
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const onSignal = () => {
+            Latch.openUnsafe(shutdownLatch);
+          };
+          process.once("SIGTERM", onSignal);
+          process.once("SIGINT", onSignal);
+          return onSignal;
+        }),
+        (onSignal) =>
+          Effect.sync(() => {
+            process.off("SIGTERM", onSignal);
+            process.off("SIGINT", onSignal);
+          }),
+      );
+
+      const writeReadyFailure = (errorMessage: string) => {
+        if (!options.readyFile) return;
         try {
-          if (existsSync(metaPath)) {
-            const cur = JSON.parse(readFileSync(metaPath, "utf8")) as ReverseBridgeMetadata;
-            if (!cur.bridgePid || cur.bridgePid === process.pid) {
-              rmSync(metaPath, { force: true });
-            }
-          }
-        } catch { /* ignore */ }
-        resolvePromise();
+          writeAtomicJson0600(options.readyFile, {
+            ok: false,
+            delegationId: options.delegationId,
+            error: errorMessage,
+          } satisfies ReverseBridgeMetadata);
+        } catch {
+          /* ignore */
+        }
       };
 
-      activeLocalBridgeShutdowns.set(options.delegationId, shutdown);
-      process.once("SIGTERM", shutdown);
-      process.once("SIGINT", shutdown);
+      const metaPath = options.stateDir
+        ? resolveBridgeMetaPath(options.stateDir, options.delegationId)
+        : undefined;
 
-      server.on("error", (err) => {
-        if (options.readyFile) {
-          try {
-            writeAtomicJson0600(options.readyFile, {
-              ok: false,
-              delegationId: options.delegationId,
-              error: `Local loopback listen failed: ${err.message}`,
-            } satisfies ReverseBridgeMetadata);
-          } catch { /* ignore */ }
-        }
-        shutdown();
-      });
+      let connSeq = 0;
+      const listenResult = yield* Effect.result(
+        Effect.acquireRelease(
+          Effect.tryPromise({
+            try: () =>
+              new Promise<{ readonly server: Server; readonly sockets: Set<Socket>; readonly localPort: number }>(
+                (resolveListen, rejectListen) => {
+                  const sockets = new Set<Socket>();
+                  const server = createServer((socket) => {
+                    sockets.add(socket);
+                    socket.once("close", () => {
+                      sockets.delete(socket);
+                    });
+                    socket.setTimeout(300_000, () => {
+                      socket.destroy();
+                    });
+                    let buffer = "";
+                    let bufferBytes = 0;
+                    let handled = false;
+                    socket.on("data", (chunk: Buffer) => {
+                      if (handled) return;
+                      bufferBytes += chunk.byteLength;
+                      const nlInChunk = chunk.indexOf(0x0a);
+                      if (nlInChunk === -1 && bufferBytes > POOL_RPC_MAX_REQUEST_BYTES) {
+                        handled = true;
+                        buffer = "";
+                        socket.end(
+                          `${JSON.stringify({
+                            ok: false,
+                            error: {
+                              code: "INVALID_INPUT",
+                              message: `Pool RPC request exceeds ${POOL_RPC_MAX_REQUEST_BYTES} bytes.`,
+                            },
+                          })}\n`,
+                        );
+                        return;
+                      }
+                      buffer += chunk.toString("utf8");
+                      const nl = buffer.indexOf("\n");
+                      if (nl === -1) return;
+                      handled = true;
+                      const rawLine = buffer.slice(0, nl);
+                      buffer = "";
+                      if (Buffer.byteLength(rawLine, "utf8") > POOL_RPC_MAX_REQUEST_BYTES) {
+                        socket.end(
+                          `${JSON.stringify({
+                            ok: false,
+                            error: {
+                              code: "INVALID_INPUT",
+                              message: `Pool RPC request exceeds ${POOL_RPC_MAX_REQUEST_BYTES} bytes.`,
+                            },
+                          })}\n`,
+                        );
+                        return;
+                      }
+                      const line = rawLine.trim();
+                      const rpcKey = `rpc-${++connSeq}`;
+                      const fiber = runSupervised(rpcKey, handlePoolRpcRequest(line, deps));
+                      fiber.addObserver((exit) => {
+                        if (socket.destroyed) return;
+                        if (Exit.isSuccess(exit)) {
+                          socket.end(`${JSON.stringify(exit.value)}\n`);
+                          return;
+                        }
+                        if (Exit.hasInterrupts(exit)) {
+                          socket.destroy();
+                          return;
+                        }
+                        const safeMsg = String(exit.cause).replace(/cupd_[A-Za-z0-9_-]+/g, "cupd_[REDACTED]");
+                        socket.end(
+                          `${JSON.stringify({
+                            ok: false,
+                            error: { code: "POOL_RPC_ERROR", message: safeMsg },
+                          })}\n`,
+                        );
+                      });
+                    });
+                    socket.on("error", () => {
+                      socket.destroy();
+                    });
+                  });
 
-      server.listen(0, "127.0.0.1", () => {
-        void (async () => {
-          const addr = server.address() as AddressInfo | null;
-          const localPort = addr?.port ?? 0;
-          const sshBin = options.sshBin ?? process.env.CURSOR_USE_SSH_BIN ?? "ssh";
-          let lastErr = "Unable to bind remote loopback port over SSH.";
-          let boundPort: number | undefined;
-
-          for (let attempt = 0; attempt < 6 && !closed; attempt += 1) {
-            const candidatePort = 24_000 + randomInt(32_000);
-            const sshArgs = [
-              "-T",
-              "-o", "BatchMode=yes",
-              "-o", "ControlMaster=no",
-              "-o", "ControlPath=none",
-              "-o", "ExitOnForwardFailure=yes",
-              "-o", "ConnectTimeout=10",
-              "-o", "ServerAliveInterval=20",
-              "-o", "ServerAliveCountMax=3",
-              "-o", "StrictHostKeyChecking=accept-new",
-              "-R", `127.0.0.1:${candidatePort}:127.0.0.1:${localPort}`,
-              `${options.sshUser}@${options.vmHost}`,
-              'printf "CU_BRIDGE_READY\\n"; cat >/dev/null',
-            ];
-            const attemptRes = await new Promise<{ ok: true; child: ChildProcess } | { ok: false; err: string }>((resAttempt) => {
-              const child = spawn(sshBin, sshArgs, { stdio: ["pipe", "pipe", "pipe"] });
-              child.stdin?.on("error", () => { /* ignore EPIPE on teardown */ });
-              sshChild = child;
-              let out = "";
-              let errOut = "";
-              let settled = false;
-              const t = setTimeout(() => {
-                if (!settled) {
-                  settled = true;
-                  try { child.stdin?.end(); } catch { /* ignore */ }
-                  try { child.kill("SIGTERM"); } catch { /* ignore */ }
-                  setTimeout(() => {
-                    if (child.exitCode === null) {
-                      try { child.kill("SIGKILL"); } catch { /* ignore */ }
-                    }
-                  }, 200).unref();
-                  if (sshChild === child) sshChild = undefined;
-                  resAttempt({ ok: false, err: `SSH -R timed out waiting for CU_BRIDGE_READY (${errOut.trim()})` });
+                  const onListenError = (err: Error) => {
+                    rejectListen(err);
+                  };
+                  server.once("error", onListenError);
+                  server.listen(0, "127.0.0.1", () => {
+                    server.off("error", onListenError);
+                    server.on("error", () => {
+                      Latch.openUnsafe(shutdownLatch);
+                    });
+                    const addr = server.address() as AddressInfo | null;
+                    resolveListen({
+                      server,
+                      sockets,
+                      localPort: addr?.port ?? 0,
+                    });
+                  });
+                },
+              ),
+            catch: (err) => (err instanceof Error ? err.message : String(err)),
+          }),
+          ({ server, sockets }) =>
+            Effect.sync(() => {
+              for (const sock of sockets) {
+                try {
+                  sock.destroy();
+                } catch {
+                  /* ignore */
                 }
-              }, 15_000);
-              child.stdout?.on("data", (c: Buffer) => {
-                out += c.toString("utf8");
-                if (!settled && out.includes("CU_BRIDGE_READY")) {
-                  settled = true;
-                  clearTimeout(t);
-                  resAttempt({ ok: true, child });
-                }
-              });
-              child.stderr?.on("data", (c: Buffer) => { errOut += c.toString("utf8"); });
-              child.on("error", (e) => {
-                if (!settled) {
-                  settled = true;
-                  clearTimeout(t);
-                  if (sshChild === child) sshChild = undefined;
-                  resAttempt({ ok: false, err: e.message });
-                }
-              });
-              child.on("close", (code) => {
-                if (!settled) {
-                  settled = true;
-                  clearTimeout(t);
-                  if (sshChild === child) sshChild = undefined;
-                  resAttempt({ ok: false, err: `SSH exited ${code}: ${errOut.trim()}` });
-                }
-              });
-            });
-
-            if (attemptRes.ok) {
-              sshChild = attemptRes.child;
-              boundPort = candidatePort;
-              break;
-            }
-            lastErr = attemptRes.err;
-          }
-
-          if (closed || !sshChild || boundPort === undefined) {
-            if (options.readyFile) {
+              }
               try {
-                writeAtomicJson0600(options.readyFile, {
-                  ok: false,
-                  delegationId: options.delegationId,
-                  error: lastErr,
-                } satisfies ReverseBridgeMetadata);
-              } catch { /* ignore */ }
-            }
-            shutdown();
-            return;
-          }
+                server.close();
+              } catch {
+                /* ignore */
+              }
+              if (metaPath) {
+                try {
+                  if (existsSync(metaPath)) {
+                    const cur = JSON.parse(readFileSync(metaPath, "utf8")) as ReverseBridgeMetadata;
+                    if (!cur.bridgePid || cur.bridgePid === process.pid) {
+                      rmSync(metaPath, { force: true });
+                    }
+                  }
+                } catch {
+                  /* ignore */
+                }
+              }
+            }),
+        ),
+      );
 
-          const endpoint = `tcp://127.0.0.1:${boundPort}`;
-          const meta: ReverseBridgeMetadata = {
-            ok: true,
-            delegationId: options.delegationId,
-            bridgePid: process.pid,
-            sshPid: sshChild.pid,
-            localPort,
-            remotePort: boundPort,
-            endpoint,
-          };
-          try {
-            writeAtomicJson0600(metaPath, meta);
+      if (listenResult._tag === "Failure") {
+        writeReadyFailure(`Local loopback listen failed: ${listenResult.failure}`);
+        return;
+      }
+
+      const { localPort } = listenResult.success;
+      const sshBin = options.sshBin ?? process.env.CURSOR_USE_SSH_BIN ?? "ssh";
+
+      const terminateChild = (child: ChildProcess) => {
+        if (child.exitCode !== null) return;
+        try {
+          child.stdin?.end();
+        } catch {
+          /* ignore */
+        }
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          /* ignore */
+        }
+        setTimeout(() => {
+          if (child.exitCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              /* ignore */
+            }
+          }
+        }, 200).unref();
+      };
+
+      const tunnelResult = yield* Effect.result(
+        Effect.acquireRelease(
+          Effect.tryPromise({
+            try: async () => {
+              let lastErr = "Unable to bind remote loopback port over SSH.";
+              for (let attempt = 0; attempt < 6; attempt += 1) {
+                if (Latch.isOpen(shutdownLatch)) {
+                  throw new Error("Reverse loopback pool bridge was stopped during startup.");
+                }
+                const candidatePort = 24_000 + randomInt(32_000);
+                const sshArgs = [
+                  "-T",
+                  "-o", "BatchMode=yes",
+                  "-o", "ControlMaster=no",
+                  "-o", "ControlPath=none",
+                  "-o", "ExitOnForwardFailure=yes",
+                  "-o", "ConnectTimeout=10",
+                  "-o", "ServerAliveInterval=20",
+                  "-o", "ServerAliveCountMax=3",
+                  "-o", "StrictHostKeyChecking=accept-new",
+                  "-R", `127.0.0.1:${candidatePort}:127.0.0.1:${localPort}`,
+                  `${options.sshUser}@${options.vmHost}`,
+                  'printf "CU_BRIDGE_READY\\n"; cat >/dev/null',
+                ];
+                const attemptRes = await new Promise<
+                  { readonly ok: true; readonly child: ChildProcess } | { readonly ok: false; readonly err: string }
+                >((resAttempt) => {
+                  const child = spawn(sshBin, sshArgs, { stdio: ["pipe", "pipe", "pipe"] });
+                  child.stdin?.on("error", () => { /* ignore EPIPE on teardown */ });
+                  let out = "";
+                  let errOut = "";
+                  let settled = false;
+                  const timer = setTimeout(() => {
+                    if (!settled) {
+                      settled = true;
+                      terminateChild(child);
+                      resAttempt({ ok: false, err: `SSH -R timed out waiting for CU_BRIDGE_READY (${errOut.trim()})` });
+                    }
+                  }, 15_000);
+                  child.stdout?.on("data", (c: Buffer) => {
+                    out += c.toString("utf8");
+                    if (!settled && out.includes("CU_BRIDGE_READY")) {
+                      settled = true;
+                      clearTimeout(timer);
+                      resAttempt({ ok: true, child });
+                    }
+                  });
+                  child.stderr?.on("data", (c: Buffer) => {
+                    errOut += c.toString("utf8");
+                  });
+                  child.on("error", (e) => {
+                    if (!settled) {
+                      settled = true;
+                      clearTimeout(timer);
+                      resAttempt({ ok: false, err: e.message });
+                    }
+                  });
+                  child.on("close", (code) => {
+                    if (!settled) {
+                      settled = true;
+                      clearTimeout(timer);
+                      resAttempt({ ok: false, err: `SSH exited ${code}: ${errOut.trim()}` });
+                    }
+                  });
+                });
+
+                if (attemptRes.ok) {
+                  return { child: attemptRes.child, boundPort: candidatePort };
+                }
+                lastErr = attemptRes.err;
+              }
+              throw new Error(lastErr);
+            },
+            catch: (err) => (err instanceof Error ? err.message : String(err)),
+          }),
+          ({ child }) => Effect.sync(() => terminateChild(child)),
+        ),
+      );
+
+      if (tunnelResult._tag === "Failure") {
+        writeReadyFailure(tunnelResult.failure);
+        return;
+      }
+
+      const { child: sshChild, boundPort } = tunnelResult.success;
+      sshChild.once("close", () => {
+        Latch.openUnsafe(shutdownLatch);
+      });
+      if (sshChild.exitCode !== null) {
+        Latch.openUnsafe(shutdownLatch);
+      }
+      const endpoint = `tcp://127.0.0.1:${boundPort}`;
+      const meta: ReverseBridgeMetadata = {
+        ok: true,
+        delegationId: options.delegationId,
+        bridgePid: process.pid,
+        sshPid: sshChild.pid,
+        localPort,
+        remotePort: boundPort,
+        endpoint,
+      };
+
+      const wroteMeta = yield* Effect.result(
+        Effect.try({
+          try: () => {
+            if (metaPath) {
+              writeAtomicJson0600(metaPath, meta);
+            }
             if (options.readyFile) {
               writeAtomicJson0600(options.readyFile, meta);
             }
-          } catch (e) {
-            if (options.readyFile) {
-              try {
-                writeAtomicJson0600(options.readyFile, {
-                  ok: false,
-                  delegationId: options.delegationId,
-                  error: String(e),
-                } satisfies ReverseBridgeMetadata);
-              } catch { /* ignore */ }
-            }
-            shutdown();
-            return;
-          }
+          },
+          catch: (err) => String(err),
+        }),
+      );
+      if (wroteMeta._tag === "Failure") {
+        writeReadyFailure(wroteMeta.failure);
+        return;
+      }
 
-          sshChild.on("close", shutdown);
+      const dlgStore = yield* resolvePoolDelegationStore(options.stateDir || undefined);
+      const watchdogProbe = Effect.gen(function* () {
+        if (options.stateDir && !dlgStore.stateDir) {
+          // In-memory store injected via Test Layer: skip filesystem dbPath check.
+        } else if (options.stateDir && !existsSync(join(options.stateDir, "state.sqlite"))) {
+          yield* shutdownLatch.open;
+          return;
+        }
+        const liveRes = yield* Effect.result(dlgStore.isDelegationLive(options.delegationId));
+        if (liveRes._tag === "Success" && !liveRes.success) {
+          yield* shutdownLatch.open;
+        }
+      }).pipe(Effect.repeat(Schedule.spaced("2 seconds")));
 
-          const dbPath = join(options.stateDir, "state.sqlite");
-          watchdog = setInterval(() => {
-            try {
-              if (!existsSync(dbPath)) {
-                shutdown();
-                return;
-              }
-              const db = new Database(dbPath, { readonly: true });
-              try {
-                const row = db.query<{ revoked_at_ms: number | null; expires_at_ms: number; hard_expires_at_ms: number }, [string]>(
-                  "SELECT revoked_at_ms, expires_at_ms, hard_expires_at_ms FROM pool_delegations WHERE delegation_id = ?",
-                ).get(options.delegationId);
-                const now = Date.now();
-                if (!row || row.revoked_at_ms !== null || now >= Math.min(row.expires_at_ms, row.hard_expires_at_ms)) {
-                  shutdown();
-                }
-              } finally {
-                db.close();
-              }
-            } catch {
-              // Transient SQLite busy during concurrent write; check again next tick.
-            }
-          }, 2_000);
-        })();
-      });
-    }));
-  });
+      void runSupervised("watchdog", watchdogProbe);
+      yield* shutdownLatch.await;
+    }),
+  );
 }

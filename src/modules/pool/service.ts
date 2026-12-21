@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { Clock, Effect, Layer, Schedule, Schema } from "effect";
+import { Clock, Effect, Exit, Layer, Option, Schema, SynchronizedRef } from "effect";
 import { tryLoadUserConfigSync } from "../../platform/config.ts";
 import type { ArtifactDownloader } from "../../platform/artifact-downloader.ts";
 import type { CursorApi } from "../../platform/cursor-api.ts";
@@ -21,6 +21,7 @@ import { assertInput, Fault, redact } from "../../kernel/errors.ts";
 import * as operations from "../agents/operations.ts";
 import { defaultStateDir, QuotaStore } from "../../platform/quota.ts";
 import { ReceiptStore } from "../../platform/receipts.ts";
+import { resolveStateDbTarget, StateDb, type StateDbService } from "../../platform/sqlite.ts";
 import {
   isWindowsEnvName,
   listVms,
@@ -40,8 +41,8 @@ import {
   callDelegatedPoolRpc,
   handlePoolRpcRequest,
   isDelegationProxyEnvActive,
-  makePoolDelegationStore,
   readActiveDelegationCredentials,
+  resolvePoolDelegationStore,
   servePoolReverseBridge,
   servePoolStdio,
   startReversePoolBridge,
@@ -52,7 +53,7 @@ import {
   type PoolRpcResponse,
   type PoolServeDeps,
 } from "../bridge/delegation.ts";
-import { recordLifecycleEventBestEffort } from "../../platform/trace.ts";
+import { emitLifecycleEventBestEffort, makeTraceStore } from "../../platform/trace.ts";
 
 import {
   DEFAULT_POOL_KEEP_WARM_SECONDS,
@@ -257,94 +258,69 @@ type ReservationRow = {
   uncertain: number;
 };
 
-export function makePoolStore(directory: string): typeof PoolStore.Service {
-  const databasePath = join(directory, "state.sqlite");
+function ensurePoolSchema(db: Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS pool_slots (
+      slot_id TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL UNIQUE,
+      vm_name TEXT,
+      env_name TEXT NOT NULL,
+      platform TEXT NOT NULL CHECK (platform IN ('linux','macos')),
+      hibernate_semantics TEXT NOT NULL CHECK (hibernate_semantics IN ('ram_and_disk','disk_only')),
+      state TEXT NOT NULL CHECK (state IN ('HOT_IDLE','IDLE_WARM','LEASED','FROZEN','ARCHIVED','DEAD')),
+      host TEXT,
+      dns_name TEXT,
+      ssh_user TEXT NOT NULL CHECK (ssh_user IN ('ubuntu','lume')),
+      ephemeral_root TEXT NOT NULL,
+      repos_root TEXT NOT NULL,
+      sync_driver TEXT NOT NULL CHECK (sync_driver IN ('rsync','scp','artifacts')),
+      freeze_stage TEXT,
+      vm_lease_expires_at_ms INTEGER,
+      idle_since_ms INTEGER,
+      last_probed_at_ms INTEGER,
+      last_error TEXT,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_pool_slots_pickup
+      ON pool_slots(state, env_name, platform, vm_lease_expires_at_ms);
 
-  const storageFault = (error: unknown) => {
-    if (error instanceof Fault) return error;
-    const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "UNKNOWN";
-    return new Fault({
-      code: code.startsWith("SQLITE_BUSY") || code === "SQLITE_LOCKED" ? "LOCAL_STORE_BUSY" : "LOCAL_STORE_ERROR",
-      message: "Unable to read or update cursor-use warm-pool ledger.",
-      uncertain: false,
-      details: { storageCode: code },
-    });
-  };
+    CREATE TABLE IF NOT EXISTS pool_leases (
+      lease_id TEXT PRIMARY KEY,
+      slot_id TEXT NOT NULL REFERENCES pool_slots(slot_id),
+      agent_id TEXT NOT NULL,
+      request_id TEXT NOT NULL UNIQUE,
+      owner_id TEXT NOT NULL,
+      priority TEXT NOT NULL DEFAULT 'normal',
+      preempted INTEGER NOT NULL DEFAULT 0,
+      keep_warm_seconds INTEGER NOT NULL DEFAULT 900,
+      acquired_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      released_at_ms INTEGER,
+      release_reason TEXT,
+      descriptor_json TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_pool_leases_active_slot
+      ON pool_leases(slot_id) WHERE released_at_ms IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_pool_leases_expiry
+      ON pool_leases(expires_at_ms) WHERE released_at_ms IS NULL;
 
-  const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> => Effect.acquireUseRelease(
-    Effect.try({
-      try: () => {
-        mkdirSync(directory, { recursive: true, mode: 0o700 });
-        const db = new Database(databasePath, { create: true });
-        try {
-          chmodSync(databasePath, 0o600);
-          db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
-          db.exec(`
-            CREATE TABLE IF NOT EXISTS pool_slots (
-              slot_id TEXT PRIMARY KEY,
-              agent_id TEXT NOT NULL UNIQUE,
-              vm_name TEXT,
-              env_name TEXT NOT NULL,
-              platform TEXT NOT NULL CHECK (platform IN ('linux','macos')),
-              hibernate_semantics TEXT NOT NULL CHECK (hibernate_semantics IN ('ram_and_disk','disk_only')),
-              state TEXT NOT NULL CHECK (state IN ('HOT_IDLE','IDLE_WARM','LEASED','FROZEN','ARCHIVED','DEAD')),
-              host TEXT,
-              dns_name TEXT,
-              ssh_user TEXT NOT NULL CHECK (ssh_user IN ('ubuntu','lume')),
-              ephemeral_root TEXT NOT NULL,
-              repos_root TEXT NOT NULL,
-              sync_driver TEXT NOT NULL CHECK (sync_driver IN ('rsync','scp','artifacts')),
-              freeze_stage TEXT,
-              vm_lease_expires_at_ms INTEGER,
-              idle_since_ms INTEGER,
-              last_probed_at_ms INTEGER,
-              last_error TEXT,
-              updated_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_pool_slots_pickup
-              ON pool_slots(state, env_name, platform, vm_lease_expires_at_ms);
+    CREATE TABLE IF NOT EXISTS pool_reservations (
+      request_id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      env_name TEXT NOT NULL,
+      vm_name TEXT NOT NULL,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      uncertain INTEGER NOT NULL DEFAULT 0
+    );
+  `);
+}
 
-            CREATE TABLE IF NOT EXISTS pool_leases (
-              lease_id TEXT PRIMARY KEY,
-              slot_id TEXT NOT NULL REFERENCES pool_slots(slot_id),
-              agent_id TEXT NOT NULL,
-              request_id TEXT NOT NULL UNIQUE,
-              owner_id TEXT NOT NULL,
-              priority TEXT NOT NULL DEFAULT 'normal',
-              preempted INTEGER NOT NULL DEFAULT 0,
-              keep_warm_seconds INTEGER NOT NULL DEFAULT 900,
-              acquired_at_ms INTEGER NOT NULL,
-              expires_at_ms INTEGER NOT NULL,
-              released_at_ms INTEGER,
-              release_reason TEXT,
-              descriptor_json TEXT
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_pool_leases_active_slot
-              ON pool_leases(slot_id) WHERE released_at_ms IS NULL;
-            CREATE INDEX IF NOT EXISTS idx_pool_leases_expiry
-              ON pool_leases(expires_at_ms) WHERE released_at_ms IS NULL;
-
-            CREATE TABLE IF NOT EXISTS pool_reservations (
-              request_id TEXT PRIMARY KEY,
-              owner_id TEXT NOT NULL,
-              env_name TEXT NOT NULL,
-              vm_name TEXT NOT NULL,
-              created_at_ms INTEGER NOT NULL,
-              expires_at_ms INTEGER NOT NULL,
-              uncertain INTEGER NOT NULL DEFAULT 0
-            );
-          `);
-          return db;
-        } catch (error) {
-          db.close();
-          throw error;
-        }
-      },
-      catch: storageFault,
-    }),
-    (db) => Effect.try({ try: () => body(db), catch: storageFault }),
-    (db) => Effect.sync(() => db.close()),
-  ).pipe(Effect.retry({ times: 4, while: (e) => e.code === "LOCAL_STORE_BUSY", schedule: Schedule.spaced("50 millis") }));
+export function makePoolStore(target: string | StateDbService = defaultStateDir()): typeof PoolStore.Service {
+  const stateDb = resolveStateDbTarget(target);
+  const traceStore = makeTraceStore(stateDb);
+  const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> =>
+    stateDb.using("Unable to read or update cursor-use warm-pool ledger.", "pool_v1", ensurePoolSchema, body);
 
   const rowToSlot = (r: SlotRow): PoolSlotRecord => ({
     slotId: r.slot_id,
@@ -482,7 +458,7 @@ export function makePoolStore(directory: string): typeof PoolStore.Service {
   };
 
   return {
-    stateDir: directory,
+    stateDir: stateDb.stateDir,
     upsertSlot: (slot) => using((db) => db.transaction(() => writeSlotRow(db, slot)).immediate()),
 
     discoverSlot: ({ slot, externallyLeased }) => using((db) => db.transaction(() => {
@@ -654,15 +630,20 @@ export function makePoolStore(directory: string): typeof PoolStore.Service {
       }
 
       return { claimed, unfilledRequestIds: remainingUnfilled, activeCloudLeases, preemptedLeaseIds };
-    }).immediate()).pipe(Effect.tap((result) => Effect.sync(() => {
-      for (const leaseId of result.preemptedLeaseIds) {
-        recordLifecycleEventBestEffort(directory, {
-          eventType: "preempt_marked",
-          leaseId,
-          details: { priority: "eco", byPriority: input.priority },
-        });
-      }
-    }))),
+    }).immediate()).pipe(
+      Effect.tap((result) =>
+        Effect.forEach(
+          result.preemptedLeaseIds,
+          (leaseId) =>
+            traceStore.recordBestEffort({
+              eventType: "preempt_marked",
+              leaseId,
+              details: { priority: "eco", byPriority: input.priority },
+            }),
+          { discard: true },
+        ),
+      ),
+    ),
 
     reserveColdLaunch: (input) => using((db) => db.transaction(() => {
       const nowMs = input.nowMs ?? Date.now();
@@ -854,7 +835,7 @@ export function makePoolStore(directory: string): typeof PoolStore.Service {
       return true;
     }).immediate()),
 
-    rollbackFailedAcquireLeases: (items, nowMs = Date.now()) => using((db) => db.transaction(() => {
+    rollbackFailedAcquireLeases: (items, nowMs = Date.now(), unpreemptLeaseIds = []) => using((db) => db.transaction(() => {
       const nowIso = new Date(nowMs).toISOString();
       let count = 0;
       for (const item of items) {
@@ -869,6 +850,9 @@ export function makePoolStore(directory: string): typeof PoolStore.Service {
           db.query("UPDATE pool_slots SET state = ?, updated_at = ? WHERE slot_id = ?").run(safeRestore, nowIso, lease.slot_id);
         }
         count += 1;
+      }
+      for (const preemptedId of unpreemptLeaseIds) {
+        db.query("UPDATE pool_leases SET preempted = 0 WHERE lease_id = ? AND released_at_ms IS NULL").run(preemptedId);
       }
       return count;
     }).immediate()),
@@ -1001,7 +985,13 @@ export function makePoolStore(directory: string): typeof PoolStore.Service {
   };
 }
 
-export const PoolStoreLive = Layer.sync(PoolStore, () => makePoolStore(defaultStateDir()));
+export const PoolStoreLive: Layer.Layer<PoolStore> = Layer.effect(
+  PoolStore,
+  Effect.gen(function* () {
+    const dbOpt = yield* Effect.serviceOption(StateDb);
+    return makePoolStore(Option.isSome(dbOpt) ? dbOpt.value : defaultStateDir());
+  }),
+);
 
 export function detectCloudSandboxSelf(
   envVars: Readonly<Record<string, string | undefined>> = process.env,
@@ -1548,7 +1538,16 @@ export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcqu
     let warmedCount = 0;
     let coldLaunchedCount = 0;
     let preemptedLeaseIds: ReadonlyArray<string> = [];
-    const newlyCreatedLeases: Array<{ leaseId: string; restoreState: PoolSlotState }> = [];
+    const rollbackStateRef = yield* SynchronizedRef.make<{
+      readonly newlyCreatedLeases: ReadonlyArray<{ readonly leaseId: string; readonly restoreState: PoolSlotState }>;
+      readonly pendingColdReservations: ReadonlyArray<string>;
+      readonly preemptedLeaseIds: ReadonlyArray<string>;
+      readonly mintedDelegationId?: string | undefined;
+    }>({
+      newlyCreatedLeases: [],
+      pendingColdReservations: [],
+      preemptedLeaseIds: [],
+    });
 
     const runRemoteAllocation = Effect.gen(function* () {
       if (remoteNeededMax > 0) {
@@ -1565,11 +1564,17 @@ export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcqu
           nowMs: claimNowMs,
         });
         preemptedLeaseIds = warmClaim.preemptedLeaseIds;
+        const claimedFresh: Array<{ readonly leaseId: string; readonly restoreState: PoolSlotState }> = [];
         for (const item of warmClaim.claimed) {
           if (!item.replayed) {
-            newlyCreatedLeases.push({ leaseId: item.lease.leaseId, restoreState: item.previousState });
+            claimedFresh.push({ leaseId: item.lease.leaseId, restoreState: item.previousState });
           }
         }
+        yield* SynchronizedRef.update(rollbackStateRef, (cur) => ({
+          ...cur,
+          newlyCreatedLeases: [...cur.newlyCreatedLeases, ...claimedFresh],
+          preemptedLeaseIds: warmClaim.preemptedLeaseIds,
+        }));
 
         for (const item of warmClaim.claimed) {
           const healedDesc = yield* verifyAndHealWarmSlot(item.slot, item.lease, {
@@ -1602,14 +1607,17 @@ export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcqu
             const bar1Ok = validated.tier === "cheap" && q.bars.bar1.status === "healthy";
             const bar2Ok = q.bars.bar2.status === "healthy";
             if (!bar1Ok && !bar2Ok) {
-              recordLifecycleEventBestEffort(poolStore.stateDir, {
-                eventType: "quota_bar_trip",
-                details: {
-                  tier: validated.tier,
-                  bar1: q.bars.bar1.status,
-                  bar2: q.bars.bar2.status,
+              yield* emitLifecycleEventBestEffort(
+                {
+                  eventType: "quota_bar_trip",
+                  details: {
+                    tier: validated.tier,
+                    bar1: q.bars.bar1.status,
+                    bar2: q.bars.bar2.status,
+                  },
                 },
-              });
+                poolStore.stateDir,
+              );
               if (descriptors.length >= validated.min) break;
               return yield* Effect.fail(new Fault({
                 code: "QUOTA_EXHAUSTED",
@@ -1651,6 +1659,10 @@ export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcqu
             });
             continue;
           }
+          yield* SynchronizedRef.update(rollbackStateRef, (cur) => ({
+            ...cur,
+            pendingColdReservations: [...cur.pendingColdReservations, coldReqId],
+          }));
 
           const vmName = reservation.vmName;
           const upRes = yield* Effect.result(vmUp({
@@ -1661,12 +1673,20 @@ export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcqu
             requestId: coldReqId,
           }));
           if (upRes._tag === "Failure") {
+            yield* SynchronizedRef.update(rollbackStateRef, (cur) => ({
+              ...cur,
+              pendingColdReservations: cur.pendingColdReservations.filter((id) => id !== coldReqId),
+            }));
             yield* poolStore.clearColdReservation(coldReqId, upRes.failure.uncertain === true);
             if (!upRes.failure.uncertain && descriptors.length >= validated.min) break;
             return yield* Effect.fail(upRes.failure);
           }
           const up = upRes.success;
           if (!up.host || !up.agentId) {
+            yield* SynchronizedRef.update(rollbackStateRef, (cur) => ({
+              ...cur,
+              pendingColdReservations: cur.pendingColdReservations.filter((id) => id !== coldReqId),
+            }));
             yield* poolStore.clearColdReservation(coldReqId, true);
             return yield* Effect.fail(new Fault({
               code: "POOL_WAKE_FAILED",
@@ -1725,7 +1745,14 @@ export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcqu
             descriptor: rawDesc,
             nowMs: regNowMs,
           });
-          newlyCreatedLeases.push({ leaseId: registered.lease.leaseId, restoreState: "HOT_IDLE" });
+          yield* SynchronizedRef.update(rollbackStateRef, (cur) => ({
+            ...cur,
+            pendingColdReservations: cur.pendingColdReservations.filter((id) => id !== coldReqId),
+            newlyCreatedLeases: [
+              ...cur.newlyCreatedLeases,
+              { leaseId: registered.lease.leaseId, restoreState: "HOT_IDLE" as const },
+            ],
+          }));
           const verifiedDesc = yield* verifyAndHealWarmSlot(registered.slot, registered.lease, {
             ttlSeconds: validated.ttlSeconds,
             keepSimulator: options.keepSimulator,
@@ -1766,16 +1793,31 @@ export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcqu
         ));
       }
       return { verifiedDescriptors, descriptorOutPath };
-    });
+    }).pipe(
+      Effect.onExit((exit) => {
+        if (Exit.isSuccess(exit)) return Effect.void;
+        const wasInterrupted = Exit.hasInterrupts(exit);
+        return Effect.uninterruptible(
+          Effect.gen(function* () {
+            const st = yield* SynchronizedRef.get(rollbackStateRef);
+            for (const reqId of st.pendingColdReservations) {
+              yield* Effect.ignore(poolStore.clearColdReservation(reqId, true));
+            }
+            if (st.newlyCreatedLeases.length > 0 || (wasInterrupted && st.preemptedLeaseIds.length > 0)) {
+              yield* Effect.ignore(
+                poolStore.rollbackFailedAcquireLeases(
+                  st.newlyCreatedLeases,
+                  undefined,
+                  wasInterrupted ? st.preemptedLeaseIds : [],
+                ),
+              );
+            }
+          }),
+        );
+      }),
+    );
 
-    const allocated = yield* Effect.result(runRemoteAllocation);
-    if (allocated._tag === "Failure") {
-      if (newlyCreatedLeases.length > 0) {
-        yield* Effect.ignore(poolStore.rollbackFailedAcquireLeases(newlyCreatedLeases));
-      }
-      return yield* Effect.fail(allocated.failure);
-    }
-    const { verifiedDescriptors, descriptorOutPath } = allocated.success;
+    const { verifiedDescriptors, descriptorOutPath } = yield* runRemoteAllocation;
 
     let delegationInfo: DelegationPublicInfo | undefined;
     if (delegationSpec && verifiedDescriptors.length > 0) {
@@ -1783,86 +1825,116 @@ export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcqu
       const activeLeases = yield* poolStore.listActiveLeases(validated.ownerId);
       const parentLease = activeLeases.find((l) => l.agentId === parentDesc.agentId && l.slotId === parentDesc.slotId);
       const effectiveStateDir = poolStore.stateDir ?? defaultStateDir();
-      const dlgStore = makePoolDelegationStore(effectiveStateDir);
-      const minted = yield* dlgStore.mint({
-        endpoint: delegationSpec.endpoint,
-        maxVms: delegationSpec.maxVms,
-        allowedEnvs: delegationSpec.allowedEnvs,
-        parentAgentId: parentDesc.agentId,
-        parentLeaseId: parentLease?.leaseId,
-        slidingTtlSeconds: delegationSpec.slidingTtlSeconds,
-        parentTtlSeconds: validated.ttlSeconds,
-      });
-      let effectiveEndpoint = delegationSpec.endpoint;
-      if (parentDesc.host && !parentDesc.selfCompute) {
-        if (effectiveEndpoint === "reverse") {
-          const bridgeRes = yield* Effect.result(startReversePoolBridge({
-            stateDir: effectiveStateDir,
-            delegationId: minted.info.delegationId,
-            vmHost: parentDesc.host,
-            sshUser: parentDesc.sshUser,
-            agentId: parentDesc.agentId,
+      const dlgStore = yield* resolvePoolDelegationStore(poolStore.stateDir);
+      delegationInfo = yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const minted = yield* dlgStore.mint({
+            endpoint: delegationSpec.endpoint,
+            maxVms: delegationSpec.maxVms,
+            allowedEnvs: delegationSpec.allowedEnvs,
+            parentAgentId: parentDesc.agentId,
+            parentLeaseId: parentLease?.leaseId,
+            slidingTtlSeconds: delegationSpec.slidingTtlSeconds,
+            parentTtlSeconds: validated.ttlSeconds,
+          });
+          yield* SynchronizedRef.update(rollbackStateRef, (cur) => ({
+            ...cur,
+            mintedDelegationId: minted.info.delegationId,
           }));
-          if (bridgeRes._tag === "Failure") {
+          const revokeMinted = Effect.gen(function* () {
             yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
-            return yield* Effect.fail(bridgeRes.failure);
+            const st = yield* SynchronizedRef.get(rollbackStateRef);
+            if (st.newlyCreatedLeases.length > 0) {
+              yield* Effect.ignore(poolStore.rollbackFailedAcquireLeases(st.newlyCreatedLeases));
+            }
+          });
+          let effectiveEndpoint = delegationSpec.endpoint;
+          if (parentDesc.host && !parentDesc.selfCompute) {
+            if (effectiveEndpoint === "reverse") {
+              const bridgeRes = yield* Effect.result(
+                restore(
+                  startReversePoolBridge({
+                    stateDir: effectiveStateDir,
+                    delegationId: minted.info.delegationId,
+                    vmHost: parentDesc.host,
+                    sshUser: parentDesc.sshUser,
+                    agentId: parentDesc.agentId,
+                  }),
+                ).pipe(Effect.onInterrupt(() => revokeMinted)),
+              );
+              if (bridgeRes._tag === "Failure") {
+                yield* revokeMinted;
+                return yield* Effect.fail(bridgeRes.failure);
+              }
+              effectiveEndpoint = bridgeRes.success.endpoint;
+              yield* Effect.ignore(dlgStore.updateEndpoint(minted.info.delegationId, effectiveEndpoint));
+            }
+            const transport = yield* VmTransport;
+            const injectRes = yield* Effect.result(
+              restore(
+                transport.sshExec({
+                  host: parentDesc.host,
+                  user: parentDesc.sshUser,
+                  remoteCommand: buildPoolDelegationInjectScript({
+                    rawToken: minted.rawToken,
+                    endpoint: effectiveEndpoint,
+                    ephemeralRoot: parentDesc.ephemeralRoot,
+                  }),
+                  connectTimeoutSeconds: 5,
+                  timeoutSeconds: 20,
+                }),
+              ).pipe(Effect.onInterrupt(() => revokeMinted)),
+            );
+            if (injectRes._tag === "Failure" || injectRes.success.exitCode !== 0) {
+              yield* revokeMinted;
+              return yield* Effect.fail(
+                new Fault({
+                  code: "POOL_DELEGATION_INJECT_FAILED",
+                  message: `Failed to inject delegated pool credentials into parent VM "${parentDesc.agentId}".`,
+                }),
+              );
+            }
           }
-          effectiveEndpoint = bridgeRes.success.endpoint;
-          yield* Effect.ignore(dlgStore.updateEndpoint(minted.info.delegationId, effectiveEndpoint));
-        }
-        const transport = yield* VmTransport;
-        const injectRes = yield* Effect.result(transport.sshExec({
-          host: parentDesc.host,
-          user: parentDesc.sshUser,
-          remoteCommand: buildPoolDelegationInjectScript({
-            rawToken: minted.rawToken,
-            endpoint: effectiveEndpoint,
-            ephemeralRoot: parentDesc.ephemeralRoot,
-          }),
-          connectTimeoutSeconds: 5,
-          timeoutSeconds: 20,
-        }));
-        if (injectRes._tag === "Failure" || injectRes.success.exitCode !== 0) {
-          yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
-          return yield* Effect.fail(new Fault({
-            code: "POOL_DELEGATION_INJECT_FAILED",
-            message: `Failed to inject delegated pool credentials into parent VM "${parentDesc.agentId}".`,
-          }));
-        }
-      }
-      delegationInfo = { ...minted.info, endpoint: effectiveEndpoint };
-      if (effectiveEndpoint !== delegationSpec.endpoint) {
-        yield* Effect.ignore(dlgStore.updateEndpoint(minted.info.delegationId, effectiveEndpoint));
-      }
-      if (!options.noAutoPin && parentDesc.host && !parentDesc.selfCompute) {
-        yield* Effect.ignore(upsertDelegatedMasterPin({
-          agentId: parentDesc.agentId,
-          vmName: parentDesc.agentId,
-          host: parentDesc.host,
-          sshUser: parentDesc.sshUser,
-          envName: parentDesc.envName,
-          requestId: parentDesc.requestId,
-          ttlSeconds: validated.ttlSeconds,
-          maxHours: options.maxHours ?? 48,
-          rolloverAfterSeconds: options.rolloverAfterSeconds,
-          callerKeyLabel: options.callerKeyLabel,
-          callerKeyTtlSeconds: options.callerKeyTtlSeconds,
-          callerKeyHelper: options.callerKeyHelper,
-          delegationEphemeralRoot: options.delegationEphemeralRoot ?? parentDesc.ephemeralRoot,
-        }));
-      }
+          if (effectiveEndpoint !== delegationSpec.endpoint) {
+            yield* Effect.ignore(dlgStore.updateEndpoint(minted.info.delegationId, effectiveEndpoint));
+          }
+          if (!options.noAutoPin && parentDesc.host && !parentDesc.selfCompute) {
+            yield* Effect.ignore(
+              upsertDelegatedMasterPin({
+                agentId: parentDesc.agentId,
+                vmName: parentDesc.agentId,
+                host: parentDesc.host,
+                sshUser: parentDesc.sshUser,
+                envName: parentDesc.envName,
+                requestId: parentDesc.requestId,
+                ttlSeconds: validated.ttlSeconds,
+                maxHours: options.maxHours ?? 48,
+                rolloverAfterSeconds: options.rolloverAfterSeconds,
+                callerKeyLabel: options.callerKeyLabel,
+                callerKeyTtlSeconds: options.callerKeyTtlSeconds,
+                callerKeyHelper: options.callerKeyHelper,
+                delegationEphemeralRoot: options.delegationEphemeralRoot ?? parentDesc.ephemeralRoot,
+              }),
+            );
+          }
+          return { ...minted.info, endpoint: effectiveEndpoint };
+        }),
+      );
     }
 
     for (const event of events) {
       if (event.reason === "warm-pool-pickup" || event.reason === "cold-launch" || event.reason === "local-self") {
-        recordLifecycleEventBestEffort(poolStore.stateDir, {
-          eventType: "lease_acquire",
-          agentId: event.agentId,
-          slotId: event.slotId,
-          requestId: event.descriptor?.requestId,
-          vmName: event.descriptor?.host,
-          details: { reason: event.reason, envName: event.envName },
-        });
+        yield* emitLifecycleEventBestEffort(
+          {
+            eventType: "lease_acquire",
+            agentId: event.agentId,
+            slotId: event.slotId,
+            requestId: event.descriptor?.requestId,
+            vmName: event.descriptor?.host,
+            details: { reason: event.reason, envName: event.envName },
+          },
+          poolStore.stateDir,
+        );
       }
     }
 
@@ -2372,57 +2444,68 @@ export function poolRenew(options: {
       const maxRemaining = VM_MAX_RUN_HARD_TIMEOUT_SECONDS - runAgeSeconds;
       ttlSeconds = maxRemaining > 0 ? Math.min(requestedTtl, maxRemaining) : 1;
     }
-    const renewed = yield* poolStore.renewLease({
-      slotId: options.slotId,
-      agentId: options.agentId,
-      ownerId: options.ownerId,
-      leaseId: options.leaseId,
-      ttlSeconds,
-      enforceDelegatedOwner: options.enforceDelegatedOwner,
-      nowMs,
-    });
-    const expiresAtEpoch = Math.floor(renewed.lease.expiresAtMs / 1000);
-    if (renewed.slot.host) {
-      const transportOpt = yield* Effect.serviceOption(VmTransport);
-      if (transportOpt._tag === "Some") {
-        yield* Effect.ignore(transportOpt.value.sshExec({
-          host: renewed.slot.host,
-          user: renewed.slot.sshUser,
-          remoteCommand: buildPoolLeaseExpiresStampScript(expiresAtEpoch),
-          connectTimeoutSeconds: 4,
-          timeoutSeconds: 8,
-        }));
-      }
-    }
-    const threshold = recommendRolloverThreshold(options.recommendRolloverAfterSeconds);
-    const result: PoolRenewResult = {
-      leaseId: renewed.lease.leaseId,
-      slotId: renewed.lease.slotId,
-      agentId: renewed.lease.agentId,
-      expiresAt: new Date(renewed.lease.expiresAtMs).toISOString(),
-      expiresAtEpoch,
-      ttlSeconds,
-      preempted: renewed.lease.preempted,
-      runAgeSeconds,
-      rolloverRecommended: runAgeSeconds >= threshold,
-      ...(renewed.lease.preempted ? { reason: "tier_preempted_by_high" as const } : {}),
-    };
-    recordLifecycleEventBestEffort(poolStore.stateDir, {
-      eventType: "lease_renew",
-      createdAtMs: nowMs,
-      agentId: result.agentId,
-      slotId: result.slotId,
-      leaseId: result.leaseId,
-      requestId: renewed.lease.requestId,
-      details: {
-        ttlSeconds,
-        expiresAtEpoch,
-        runAgeSeconds,
-        rolloverRecommended: result.rolloverRecommended,
-        preempted: result.preempted,
-      },
-    });
-    return result;
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const renewed = yield* poolStore.renewLease({
+          slotId: options.slotId,
+          agentId: options.agentId,
+          ownerId: options.ownerId,
+          leaseId: options.leaseId,
+          ttlSeconds,
+          enforceDelegatedOwner: options.enforceDelegatedOwner,
+          nowMs,
+        });
+        const expiresAtEpoch = Math.floor(renewed.lease.expiresAtMs / 1000);
+        if (renewed.slot.host) {
+          const transportOpt = yield* Effect.serviceOption(VmTransport);
+          if (transportOpt._tag === "Some") {
+            yield* Effect.ignore(
+              restore(
+                transportOpt.value.sshExec({
+                  host: renewed.slot.host,
+                  user: renewed.slot.sshUser,
+                  remoteCommand: buildPoolLeaseExpiresStampScript(expiresAtEpoch),
+                  connectTimeoutSeconds: 4,
+                  timeoutSeconds: 8,
+                }),
+              ),
+            );
+          }
+        }
+        const threshold = recommendRolloverThreshold(options.recommendRolloverAfterSeconds);
+        const result: PoolRenewResult = {
+          leaseId: renewed.lease.leaseId,
+          slotId: renewed.lease.slotId,
+          agentId: renewed.lease.agentId,
+          expiresAt: new Date(renewed.lease.expiresAtMs).toISOString(),
+          expiresAtEpoch,
+          ttlSeconds,
+          preempted: renewed.lease.preempted,
+          runAgeSeconds,
+          rolloverRecommended: runAgeSeconds >= threshold,
+          ...(renewed.lease.preempted ? { reason: "tier_preempted_by_high" as const } : {}),
+        };
+        yield* emitLifecycleEventBestEffort(
+          {
+            eventType: "lease_renew",
+            createdAtMs: nowMs,
+            agentId: result.agentId,
+            slotId: result.slotId,
+            leaseId: result.leaseId,
+            requestId: renewed.lease.requestId,
+            details: {
+              ttlSeconds,
+              expiresAtEpoch,
+              runAgeSeconds,
+              rolloverRecommended: result.rolloverRecommended,
+              preempted: result.preempted,
+            },
+          },
+          poolStore.stateDir,
+        );
+        return result;
+      }),
+    );
   });
 }
 
@@ -2449,7 +2532,7 @@ export function poolHeartbeat(options: {
           : undefined,
       });
     }
-    recordLifecycleEventBestEffort(undefined, {
+    yield* emitLifecycleEventBestEffort({
       eventType: "liveness_intent",
       details: { state: "heartbeat", ...(options.pid !== undefined ? { pid: options.pid } : {}), local: true },
     });
@@ -2524,106 +2607,134 @@ export function poolComplete(options: {
       ?? (poolStoreOpt._tag === "Some" ? poolStoreOpt.value.stateDir : undefined)
       ?? defaultStateDir();
     const poolStore = poolStoreOpt._tag === "Some" ? poolStoreOpt.value : makePoolStore(effectiveStateDir);
-    const nowMs = yield* Clock.currentTimeMillis;
-    recordLifecycleEventBestEffort(effectiveStateDir, {
-      eventType: "liveness_intent",
-      createdAtMs: nowMs,
-      delegationId: options.delegationId,
-      agentId: options.parentAgentId,
-      details: { state: "complete", ...(options.pid !== undefined ? { pid: options.pid } : {}) },
-    });
-
-    let releasedChildCount = 0;
-    if (options.ownerId) {
-      const released = yield* poolStore.releaseLeases({
-        ownerId: options.ownerId,
-        nextSlotState: "HOT_IDLE",
-        reason: "workload-complete",
-        nowMs,
-      });
-      releasedChildCount = released.length;
-      yield* releaseWarmChildRemoteLocks(released, nowMs);
-      if (released.length > 0) {
-        recordLifecycleEventBestEffort(effectiveStateDir, {
-          eventType: "cascade_reap",
-          createdAtMs: nowMs,
-          delegationId: options.delegationId,
-          agentId: options.parentAgentId,
-          details: {
-            releasedChildCount,
-            leaseIds: released.map((item) => item.lease.leaseId),
-            reason: "workload-complete",
+    const traceFallbackDir = options.stateDir ?? poolStore.stateDir;
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        yield* emitLifecycleEventBestEffort(
+          {
+            eventType: "liveness_intent",
+            createdAtMs: nowMs,
+            delegationId: options.delegationId,
+            agentId: options.parentAgentId,
+            details: { state: "complete", ...(options.pid !== undefined ? { pid: options.pid } : {}) },
           },
-        });
-      }
-    }
+          traceFallbackDir,
+        );
 
-    const dlgStore = makePoolDelegationStore(effectiveStateDir);
-    const bridgeIds = new Set<string>();
-    if (options.delegationId) bridgeIds.add(options.delegationId);
-    if (options.parentAgentId) {
-      const parentRows = yield* Effect.orElseSucceed(
-        dlgStore.listActiveForParent({ parentAgentId: options.parentAgentId, includeExpired: true }),
-        () => [],
-      );
-      for (const row of parentRows) bridgeIds.add(row.delegationId);
-    }
-    for (const bridgeId of bridgeIds) stopReversePoolBridge(effectiveStateDir, bridgeId);
-    const revoked = options.delegationId || options.parentAgentId
-      ? yield* dlgStore.revokeForParent({
-        delegationId: options.delegationId,
-        parentAgentId: options.parentAgentId,
-        nowMs,
-      })
-      : [];
-
-    let unpinned = false;
-    if (options.parentAgentId) {
-      const receiptOpt = yield* Effect.serviceOption(ReceiptStore);
-      if (receiptOpt._tag === "Some") {
-        const pin = yield* Effect.orElseSucceed(receiptOpt.value.getPin(options.parentAgentId), () => undefined);
-        if (pin) {
-          revokePinCallerKeys(pin);
-          const transportOpt = yield* Effect.serviceOption(VmTransport);
-          if (transportOpt._tag === "Some" && pin.host && pin.sshUser) {
-            yield* Effect.ignore(transportOpt.value.sshExec({
-              host: pin.host,
-              user: pin.sshUser,
-              remoteCommand: "rm -f /tmp/cursor-use-lease.expires",
-              connectTimeoutSeconds: 4,
-              timeoutSeconds: 8,
-            }));
+        let releasedChildCount = 0;
+        let releasedItems: ReadonlyArray<{ readonly lease: PoolLeaseRecord; readonly slot: PoolSlotRecord }> = [];
+        if (options.ownerId) {
+          releasedItems = yield* poolStore.releaseLeases({
+            ownerId: options.ownerId,
+            nextSlotState: "HOT_IDLE",
+            reason: "workload-complete",
+            nowMs,
+          });
+          releasedChildCount = releasedItems.length;
+          if (releasedItems.length > 0) {
+            yield* emitLifecycleEventBestEffort(
+              {
+                eventType: "cascade_reap",
+                createdAtMs: nowMs,
+                delegationId: options.delegationId,
+                agentId: options.parentAgentId,
+                details: {
+                  releasedChildCount,
+                  leaseIds: releasedItems.map((item) => item.lease.leaseId),
+                  reason: "workload-complete",
+                },
+              },
+              traceFallbackDir,
+            );
           }
         }
-        const unpinnedRows = yield* receiptOpt.value.unpin({
-          agentId: options.parentAgentId,
-          reason: "workload-complete",
-        });
-        unpinned = unpinnedRows.length > 0;
-      }
-    }
 
-    if (releasedChildCount === 0 && (revoked.length > 0 || unpinned)) {
-      recordLifecycleEventBestEffort(effectiveStateDir, {
-        eventType: "cascade_reap",
-        createdAtMs: nowMs,
-        delegationId: options.delegationId ?? revoked[0]?.delegationId,
-        agentId: options.parentAgentId,
-        details: {
-          releasedChildCount: 0,
-          reason: "workload-complete",
-          ...(options.pid !== undefined ? { pid: options.pid } : {}),
-        },
-      });
-    }
+        const dlgStore = yield* resolvePoolDelegationStore(traceFallbackDir);
+        const bridgeIds = new Set<string>();
+        if (options.delegationId) bridgeIds.add(options.delegationId);
+        if (options.parentAgentId) {
+          const parentRows = yield* Effect.orElseSucceed(
+            dlgStore.listActiveForParent({ parentAgentId: options.parentAgentId, includeExpired: true }),
+            () => [],
+          );
+          for (const row of parentRows) bridgeIds.add(row.delegationId);
+        }
+        for (const bridgeId of bridgeIds) stopReversePoolBridge(dlgStore.stateDir, bridgeId);
+        const revoked = options.delegationId || options.parentAgentId
+          ? yield* dlgStore.revokeForParent({
+              delegationId: options.delegationId,
+              parentAgentId: options.parentAgentId,
+              nowMs,
+            })
+          : [];
 
-    return {
-      schema: "v1" as const,
-      completed: true as const,
-      releasedChildCount,
-      revokedDelegationIds: revoked.map((row) => row.delegationId),
-      unpinned,
-    };
+        let unpinned = false;
+        let pinRemoteClear: { readonly host: string; readonly sshUser: string } | undefined;
+        if (options.parentAgentId) {
+          const receiptOpt = yield* Effect.serviceOption(ReceiptStore);
+          if (receiptOpt._tag === "Some") {
+            const pin = yield* Effect.orElseSucceed(receiptOpt.value.getPin(options.parentAgentId), () => undefined);
+            if (pin) {
+              revokePinCallerKeys(pin);
+              if (pin.host && pin.sshUser) {
+                pinRemoteClear = { host: pin.host, sshUser: pin.sshUser };
+              }
+            }
+            const unpinnedRows = yield* receiptOpt.value.unpin({
+              agentId: options.parentAgentId,
+              reason: "workload-complete",
+            });
+            unpinned = unpinnedRows.length > 0;
+          }
+        }
+
+        if (releasedChildCount === 0 && (revoked.length > 0 || unpinned)) {
+          yield* emitLifecycleEventBestEffort(
+            {
+              eventType: "cascade_reap",
+              createdAtMs: nowMs,
+              delegationId: options.delegationId ?? revoked[0]?.delegationId,
+              agentId: options.parentAgentId,
+              details: {
+                releasedChildCount: 0,
+                reason: "workload-complete",
+                ...(options.pid !== undefined ? { pid: options.pid } : {}),
+              },
+            },
+            traceFallbackDir,
+          );
+        }
+
+        if (releasedItems.length > 0) {
+          yield* Effect.ignore(restore(releaseWarmChildRemoteLocks(releasedItems, nowMs)));
+        }
+        if (pinRemoteClear) {
+          const transportOpt = yield* Effect.serviceOption(VmTransport);
+          if (transportOpt._tag === "Some") {
+            yield* Effect.ignore(
+              restore(
+                transportOpt.value.sshExec({
+                  host: pinRemoteClear.host,
+                  user: pinRemoteClear.sshUser,
+                  remoteCommand: "rm -f /tmp/cursor-use-lease.expires",
+                  connectTimeoutSeconds: 4,
+                  timeoutSeconds: 8,
+                }),
+              ),
+            );
+          }
+        }
+
+        return {
+          schema: "v1" as const,
+          completed: true as const,
+          releasedChildCount,
+          revokedDelegationIds: revoked.map((row) => row.delegationId),
+          unpinned,
+        };
+      }),
+    );
   });
 }
 
@@ -2642,57 +2753,93 @@ export function cascadeRevokeDelegationsForParent(input: {
     if (!input.parentAgentId && !input.parentLeaseId && !input.delegationId) {
       return { revokedDelegationIds: [], releasedChildCount: 0 };
     }
-    const poolStoreOpt = yield* Effect.serviceOption(PoolStore);
-    const effectiveStateDir = input.stateDir
-      ?? (poolStoreOpt._tag === "Some" ? poolStoreOpt.value.stateDir : undefined)
-      ?? defaultStateDir();
-    const dlgStore = makePoolDelegationStore(effectiveStateDir);
-    const revokedRes = yield* Effect.result(dlgStore.revokeForParent({
-      parentAgentId: input.parentAgentId,
-      parentLeaseId: input.parentLeaseId,
-      delegationId: input.delegationId,
-      nowMs: input.nowMs,
-    }));
-    if (revokedRes._tag === "Failure" || revokedRes.success.length === 0) {
-      return { revokedDelegationIds: [], releasedChildCount: 0 };
-    }
-    const revokedDelegationIds = revokedRes.success.map((r) => r.delegationId);
-    const poolStore = poolStoreOpt._tag === "Some" ? poolStoreOpt.value : makePoolStore(effectiveStateDir);
-    let releasedChildCount = 0;
-
-    for (const rec of revokedRes.success) {
-      const childLeasesRes = yield* Effect.result(poolStore.listActiveLeases(rec.ownerId, input.nowMs));
-      if (childLeasesRes._tag === "Failure" || childLeasesRes.success.length === 0) continue;
-      const releaseRes = yield* Effect.result(poolRelease({
-        ownerId: rec.ownerId,
-        keepWarm: input.keepWarm ?? "15m",
-        allowDirty: true,
-        __bypassDelegationProxy: true,
-      }).pipe(Effect.provideService(PoolStore, poolStore)));
-      if (releaseRes._tag === "Success") {
-        releasedChildCount += releaseRes.success.releasedCount;
-        recordLifecycleEventBestEffort(effectiveStateDir, {
-          eventType: "cascade_reap",
-          delegationId: rec.delegationId,
-          agentId: input.parentAgentId,
-          details: { releasedChildCount: releaseRes.success.releasedCount, reason: "parent-delegation-revoked" },
-        });
-      } else {
-        // Fallback: ensure SQLite child leases are released to HOT_IDLE even if SSH teardown is unreachable
-        const fallback = yield* Effect.result(poolStore.releaseLeases({
-          ownerId: rec.ownerId,
-          nextSlotState: "HOT_IDLE",
-          reason: "parent-delegation-revoked",
-          nowMs: input.nowMs,
-        }));
-        if (fallback._tag === "Success") {
-          releasedChildCount += fallback.success.length;
-          const fenceNowMs = input.nowMs ?? (yield* Clock.currentTimeMillis);
-          yield* releaseWarmChildRemoteLocks(fallback.success, fenceNowMs);
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const poolStoreOpt = yield* Effect.serviceOption(PoolStore);
+        const traceFallbackDir = input.stateDir
+          ?? (poolStoreOpt._tag === "Some" ? poolStoreOpt.value.stateDir : undefined);
+        const dlgStore = yield* resolvePoolDelegationStore(traceFallbackDir);
+        const revokedRes = yield* Effect.result(
+          dlgStore.revokeForParent({
+            parentAgentId: input.parentAgentId,
+            parentLeaseId: input.parentLeaseId,
+            delegationId: input.delegationId,
+            nowMs: input.nowMs,
+          }),
+        );
+        if (revokedRes._tag === "Failure" || revokedRes.success.length === 0) {
+          return { revokedDelegationIds: [], releasedChildCount: 0 };
         }
-      }
-    }
-    return { revokedDelegationIds, releasedChildCount };
+        const revokedDelegationIds = revokedRes.success.map((r) => r.delegationId);
+        const poolStore = poolStoreOpt._tag === "Some"
+          ? poolStoreOpt.value
+          : makePoolStore(traceFallbackDir ?? defaultStateDir());
+        let releasedChildCount = 0;
+
+        for (const rec of revokedRes.success) {
+          const childLeasesRes = yield* Effect.result(poolStore.listActiveLeases(rec.ownerId, input.nowMs));
+          if (childLeasesRes._tag === "Failure" || childLeasesRes.success.length === 0) continue;
+          const releaseRes = yield* Effect.result(
+            restore(
+              poolRelease({
+                ownerId: rec.ownerId,
+                keepWarm: input.keepWarm ?? "15m",
+                allowDirty: true,
+                __bypassDelegationProxy: true,
+              }).pipe(Effect.provideService(PoolStore, poolStore)),
+            ).pipe(
+              Effect.onInterrupt(() =>
+                Effect.ignore(
+                  poolStore.releaseLeases({
+                    ownerId: rec.ownerId,
+                    nextSlotState: "HOT_IDLE",
+                    reason: "parent-delegation-revoked",
+                    nowMs: input.nowMs,
+                  }),
+                ),
+              ),
+            ),
+          );
+          if (releaseRes._tag === "Success") {
+            releasedChildCount += releaseRes.success.releasedCount;
+            yield* emitLifecycleEventBestEffort(
+              {
+                eventType: "cascade_reap",
+                delegationId: rec.delegationId,
+                agentId: input.parentAgentId,
+                details: { releasedChildCount: releaseRes.success.releasedCount, reason: "parent-delegation-revoked" },
+              },
+              traceFallbackDir,
+            );
+          } else {
+            // Fallback: ensure SQLite child leases are released to HOT_IDLE even if SSH teardown or cancellation occurred
+            const fallback = yield* Effect.result(
+              poolStore.releaseLeases({
+                ownerId: rec.ownerId,
+                nextSlotState: "HOT_IDLE",
+                reason: "parent-delegation-revoked",
+                nowMs: input.nowMs,
+              }),
+            );
+            if (fallback._tag === "Success") {
+              releasedChildCount += fallback.success.length;
+              const fenceNowMs = input.nowMs ?? (yield* Clock.currentTimeMillis);
+              yield* Effect.ignore(restore(releaseWarmChildRemoteLocks(fallback.success, fenceNowMs)));
+              yield* emitLifecycleEventBestEffort(
+                {
+                  eventType: "cascade_reap",
+                  delegationId: rec.delegationId,
+                  agentId: input.parentAgentId,
+                  details: { releasedChildCount: fallback.success.length, reason: "parent-delegation-revoked" },
+                },
+                traceFallbackDir,
+              );
+            }
+          }
+        }
+        return { revokedDelegationIds, releasedChildCount };
+      }),
+    );
   });
 }
 
@@ -2702,11 +2849,24 @@ export function buildPoolServeDeps(
     readonly nowMs?: number | undefined;
   },
 ): PoolServeDeps<PoolRuntimeEnv> {
-  const poolStore = makePoolStore(stateDir);
+  let fallbackStore: typeof PoolStore.Service | undefined;
+  const getFallbackStore = () => {
+    fallbackStore ??= makePoolStore(stateDir);
+    return fallbackStore;
+  };
+  const withResolvedPoolStore = <A, E, R>(eff: Effect.Effect<A, E, R | PoolStore>): Effect.Effect<A, E, Exclude<R, PoolStore>> =>
+    Effect.gen(function* () {
+      const opt = yield* Effect.serviceOption(PoolStore);
+      const store = Option.isSome(opt) && (opt.value.stateDir === undefined || opt.value.stateDir === stateDir)
+        ? opt.value
+        : getFallbackStore();
+      return yield* eff.pipe(Effect.provideService(PoolStore, store));
+    }) as Effect.Effect<A, E, Exclude<R, PoolStore>>;
+
   return {
     stateDir,
     nowMs: overrides?.nowMs,
-    acquire: (params) => poolAcquire({
+    acquire: (params) => withResolvedPoolStore(poolAcquire({
       env: params.env,
       min: params.min,
       max: params.max,
@@ -2720,8 +2880,8 @@ export function buildPoolServeDeps(
       includeSelf: false,
       allowHostSlot0: false,
       __bypassDelegationProxy: true,
-    }).pipe(Effect.provideService(PoolStore, poolStore)),
-    release: (params) => poolRelease({
+    })),
+    release: (params) => withResolvedPoolStore(poolRelease({
       slotId: params.slotId,
       agentId: params.agentId,
       ownerId: params.ownerId,
@@ -2729,10 +2889,12 @@ export function buildPoolServeDeps(
       archive: false,
       allowDirty: true,
       __bypassDelegationProxy: true,
-    }).pipe(Effect.provideService(PoolStore, poolStore)),
-    listActiveLeases: (ownerId, nowMs) => poolStore.listActiveLeases(ownerId, nowMs),
-    listSlots: (nowMs) => poolStore.listSlots({ nowMs }),
-    renew: (params) => poolRenew({
+    })),
+    listActiveLeases: (ownerId, nowMs) =>
+      withResolvedPoolStore(Effect.flatMap(PoolStore, (s) => s.listActiveLeases(ownerId, nowMs))),
+    listSlots: (nowMs) =>
+      withResolvedPoolStore(Effect.flatMap(PoolStore, (s) => s.listSlots({ nowMs }))),
+    renew: (params) => withResolvedPoolStore(poolRenew({
       slotId: params.slotId,
       agentId: params.agentId,
       ownerId: params.ownerId,
@@ -2742,15 +2904,15 @@ export function buildPoolServeDeps(
       enforceDelegatedOwner: true,
       nowMs: overrides?.nowMs,
       __bypassDelegationProxy: true,
-    }).pipe(Effect.provideService(PoolStore, poolStore)),
-    complete: (params) => poolComplete({
+    })),
+    complete: (params) => withResolvedPoolStore(poolComplete({
       delegationId: params.delegationId,
       ownerId: params.ownerId,
       parentAgentId: params.parentAgentId,
       pid: params.pid,
       stateDir,
       __bypassDelegationProxy: true,
-    }).pipe(Effect.provideService(PoolStore, poolStore)),
+    })),
   };
 }
 

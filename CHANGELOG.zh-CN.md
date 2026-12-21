@@ -6,6 +6,7 @@
 
 ## Unreleased
 
+- 状态存储、SQLite 资源门禁与温池结构化并发原生化（`effect@4.2.1`）：新增 `StateDb`（`src/platform/sqlite.ts`）统一托管 `bun:sqlite` WAL/PRAGMA、单次 schema 迁移、进程内 `Semaphore` 写串行与跨进程 `LOCAL_STORE_BUSY` 重试，在 `src/host/layers.ts` 提供统一 `RuntimeLiveLayer` 与纯内存 `:memory:` / 隔离目录 `makeRuntimeTestLayer`（涵盖 `IdGen`、`TraceStore`、`ReceiptStore`、`QuotaStore`、`PoolStore`、`PoolDelegationStore`、`JobStore`、`PoolBridgeRegistry`），以 `Semaphore` 与 `Effect.uninterruptibleMask` 收编 `vm reconcile` 有界并发、换班与 `cascade_reap` 收束，以 `SynchronizedRef` + `Effect.onExit` 保障 Fiber 中断时原子回滚温池租约与 `tier_preempted_by_high` 抢占标记，并以 `Scope` + `Latch` + `FiberMap.makeRuntime` 托管反向桥看门狗与入站 RPC Fiber。
 - 将 HTTP 传输、SSE/NDJSON 流式管道与子进程托管收编至 `effect@4.2.1` 原生原语（`effect/http` `HttpClient.withScope` + `FetchHttpClient` + 严守付费 POST 零重试红线的声明式 `Schedule`、`effect/encoding` `Sse` / `Ndjson` 有界流式编解码，以及 `effect/process` `ChildProcess` + `ChildProcessSpawner` 作用域化子进程生命周期与 Fiber 中断阶梯清理）。
 - 将 `src/host/cli` 深度原生化为 `effect/cli` 4.2.1 声明式组合子架构（`Flag.Literals` 封闭枚举、有界整数/人性化时长/受限文件与 JSON Flag 组合子、`Flag.withAlias` 与 `Command.withAlias("ls")`、`CURSOR_USE_COMPACT` / `CURSOR_USE_HOST` / `CURSOR_USE_POOL_ENDPOINT` 的 `Flag.withFallbackConfig`、`GlobalFlag.Setting` 与 `--completions <shell>`、`CommandSpec` 技能零漂移契约自省以及基于 `Command.runWith` + `Stdio.layerTest` 的进程内快速单测）。
 - 将 `src/` 重组为严格五层单向无环依赖拓扑（`host -> workflows -> modules -> platform -> kernel`），彻底破除 `operations <-> pool <-> vm <-> run-task` 循环依赖簇并新增 `test/architecture-dag.test.ts` 架构门禁单测。

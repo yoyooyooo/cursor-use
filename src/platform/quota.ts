@@ -1,11 +1,11 @@
-import { Database } from "bun:sqlite";
-import { chmodSync, mkdirSync } from "node:fs";
+import type { Database } from "bun:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { Context, Effect, Layer, Schedule } from "effect";
+import { Context, Effect, Layer, Option } from "effect";
 import { tryLoadQuotaConfigSync, type QuotaPoolConfig, type UserConfig } from "./config.ts";
 import { assertInput, Fault } from "../kernel/errors.ts";
-import { recordLifecycleEventBestEffort } from "./trace.ts";
+import { resolveStateDbTarget, StateDb, type StateDbService } from "./sqlite.ts";
+import { makeTraceStore } from "./trace.ts";
 import type { ModelSelectionPlan, ResolvedCandidate } from "../kernel/model-roles.ts";
 
 export const QUOTA_BAR_IDS = ["bar1", "bar2"] as const;
@@ -270,63 +270,42 @@ function resolveEnvInt(name: string, fallback: number, min: number, max: number)
   return parsed;
 }
 
-export function makeQuotaStore(directory: string, config: QuotaLimitsConfig = {}): typeof QuotaStore.Service {
-  const databasePath = join(directory, "state.sqlite");
+function ensureQuotaSchema(db: Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS quota_bars (
+      bar_id TEXT PRIMARY KEY,
+      status TEXT NOT NULL,
+      tripped_at_ms INTEGER,
+      cooldown_until_ms INTEGER,
+      last_error_code TEXT,
+      last_model_id TEXT,
+      trip_count INTEGER NOT NULL DEFAULT 0,
+      success_count INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS api_rate_window (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts_ms INTEGER NOT NULL,
+      method TEXT NOT NULL,
+      endpoint TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_api_rate_window_ts ON api_rate_window(ts_ms);
+  `);
+}
+
+export function makeQuotaStore(
+  target: string | StateDbService = resolveQuotaDefaultStateDir(),
+  config: QuotaLimitsConfig = {},
+): typeof QuotaStore.Service {
+  const stateDb = resolveStateDbTarget(target);
+  const traceStore = makeTraceStore(stateDb);
   const perMinuteLimit = config.perMinuteLimit ?? resolveEnvInt("CURSOR_USE_RATE_LIMIT_PER_MIN", DEFAULT_RATE_LIMIT_PER_MINUTE, 1, 10_000);
   const perHourLimit = config.perHourLimit ?? resolveEnvInt("CURSOR_USE_RATE_LIMIT_PER_HOUR", DEFAULT_RATE_LIMIT_PER_HOUR, 1, 100_000);
   const defaultCooldownSeconds = config.cooldownSeconds ?? resolveEnvInt("CURSOR_USE_QUOTA_COOLDOWN_SEC", DEFAULT_QUOTA_COOLDOWN_SECONDS, 5, 86_400);
   const maxAutoWaitMs = config.maxAutoWaitMs ?? DEFAULT_RATE_AUTO_WAIT_MS;
 
-  const storageFault = (error: unknown) => {
-    if (error instanceof Fault) return error;
-    const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "UNKNOWN";
-    return new Fault({
-      code: code.startsWith("SQLITE_BUSY") || code === "SQLITE_LOCKED" ? "LOCAL_STORE_BUSY" : "LOCAL_STORE_ERROR",
-      message: "Unable to read or update cursor-use quota ledger.",
-      uncertain: false,
-      details: { storageCode: code },
-    });
-  };
-
-  const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> => Effect.acquireUseRelease(
-    Effect.try({
-      try: () => {
-        mkdirSync(directory, { recursive: true, mode: 0o700 });
-        const db = new Database(databasePath, { create: true });
-        try {
-          chmodSync(databasePath, 0o600);
-          db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
-          db.exec(`
-            CREATE TABLE IF NOT EXISTS quota_bars (
-              bar_id TEXT PRIMARY KEY,
-              status TEXT NOT NULL,
-              tripped_at_ms INTEGER,
-              cooldown_until_ms INTEGER,
-              last_error_code TEXT,
-              last_model_id TEXT,
-              trip_count INTEGER NOT NULL DEFAULT 0,
-              success_count INTEGER NOT NULL DEFAULT 0,
-              updated_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS api_rate_window (
-              id INTEGER PRIMARY KEY AUTOINCREMENT,
-              ts_ms INTEGER NOT NULL,
-              method TEXT NOT NULL,
-              endpoint TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_api_rate_window_ts ON api_rate_window(ts_ms);
-          `);
-          return db;
-        } catch (error) {
-          db.close();
-          throw error;
-        }
-      },
-      catch: storageFault,
-    }),
-    (db) => Effect.try({ try: () => body(db), catch: storageFault }),
-    (db) => Effect.sync(() => db.close()),
-  ).pipe(Effect.retry({ times: 4, while: (error) => error.code === "LOCAL_STORE_BUSY", schedule: Schedule.spaced("50 millis") }));
+  const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> =>
+    stateDb.using("Unable to read or update cursor-use quota ledger.", "quota_v1", ensureQuotaSchema, body);
 
   const readBarSnapshot = (db: Database, bar: QuotaBarId, nowMs: number): QuotaBarSnapshot => {
     const row = db.query<QuotaBarRow, [string]>("SELECT * FROM quota_bars WHERE bar_id = ?").get(bar);
@@ -449,13 +428,15 @@ export function makeQuotaStore(directory: string, config: QuotaLimitsConfig = {}
           updated_at = excluded.updated_at
       `).run(input.bar, nowMs, cooldownUntilMs, input.errorCode ?? "quota_exceeded", input.modelId ?? null, nowIso);
       return { report: buildReport(db, nowMs), cooldownSec };
-    }).immediate()).pipe(Effect.map(({ report, cooldownSec }) => {
-      recordLifecycleEventBestEffort(directory, {
-        eventType: "quota_bar_trip",
-        details: { bar: input.bar, cooldownSeconds: cooldownSec, errorCode: input.errorCode, modelId: input.modelId },
-      });
-      return report;
-    })),
+    }).immediate()).pipe(
+      Effect.tap(({ cooldownSec }) =>
+        traceStore.recordBestEffort({
+          eventType: "quota_bar_trip",
+          details: { bar: input.bar, cooldownSeconds: cooldownSec, errorCode: input.errorCode, modelId: input.modelId },
+        }),
+      ),
+      Effect.map(({ report }) => report),
+    ),
     recordSuccess: (bar, modelId, startedAtMs, nowMs = Date.now()) => using((db) => db.transaction(() => {
       const nowIso = new Date(nowMs).toISOString();
       const cutoffMs = startedAtMs ?? nowMs;
@@ -530,6 +511,16 @@ export function makeQuotaStore(directory: string, config: QuotaLimitsConfig = {}
   };
 }
 
-export const defaultStateDir = () => process.env.CURSOR_USE_STATE_DIR ?? join(homedir(), ".local", "state", "cursor-use");
+function resolveQuotaDefaultStateDir(): string {
+  return process.env.CURSOR_USE_STATE_DIR ?? join(homedir(), ".local", "state", "cursor-use");
+}
 
-export const QuotaStoreLive = Layer.sync(QuotaStore, () => makeQuotaStore(defaultStateDir(), tryLoadQuotaConfigSync()));
+export const defaultStateDir = () => resolveQuotaDefaultStateDir();
+
+export const QuotaStoreLive: Layer.Layer<QuotaStore> = Layer.effect(
+  QuotaStore,
+  Effect.gen(function* () {
+    const dbOpt = yield* Effect.serviceOption(StateDb);
+    return makeQuotaStore(Option.isSome(dbOpt) ? dbOpt.value : defaultStateDir(), tryLoadQuotaConfigSync());
+  }),
+);

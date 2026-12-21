@@ -1,10 +1,8 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import {
-  chmodSync,
   existsSync,
   lstatSync,
-  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -13,10 +11,10 @@ import {
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
-import { Clock, Context, Effect, Layer, Schedule, Schema } from "effect";
+import { Clock, Context, Effect, Layer, Option, Schema } from "effect";
 import {
   buildDelegationEnvSnippetForPrompt,
-  makePoolDelegationStore,
+  resolvePoolDelegationStore,
   validateDelegatePoolOptions,
   type DelegationPublicInfo,
 } from "../modules/bridge/delegation.ts";
@@ -38,6 +36,7 @@ import { CursorApi } from "../platform/cursor-api.ts";
 import { assertInput, Fault, redact } from "../kernel/errors.ts";
 import * as operations from "../modules/agents/operations.ts";
 import { defaultStateDir, QuotaStore } from "../platform/quota.ts";
+import { resolveStateDbTarget, StateDb, type StateDbService } from "../platform/sqlite.ts";
 import { prepareArtifactsRoot, resolveSafeArtifactOutput } from "./run-task.ts";
 import { shellQuote, vmSync, vmUp } from "../modules/vm/service.ts";
 import { vmDown } from "./vm-lifecycle.ts";
@@ -206,60 +205,34 @@ export class JobStore extends Context.Service<JobStore, {
   readonly list: (options?: { readonly state?: JobState | undefined; readonly limit?: number | undefined }) => Effect.Effect<ReadonlyArray<JobRecord>, Fault>;
 }>()("cursor-use/JobStore") {}
 
-export function makeJobStore(directory: string): typeof JobStore.Service {
-  const databasePath = join(directory, "state.sqlite");
+function ensureJobsSchema(db: Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS jobs (
+      job_id TEXT PRIMARY KEY,
+      request_id TEXT NOT NULL UNIQUE,
+      account TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      run_id TEXT,
+      state TEXT NOT NULL,
+      platform TEXT NOT NULL DEFAULT 'unknown',
+      bundle_name TEXT NOT NULL,
+      epoch_current INTEGER NOT NULL DEFAULT 1,
+      epoch_max INTEGER NOT NULL DEFAULT 1,
+      epoch_fence TEXT NOT NULL,
+      resume_count INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      data TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_jobs_agent ON jobs(agent_id);
+  `);
+}
 
-  const storageFault = (error: unknown) => {
-    if (error instanceof Fault) return error;
-    const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "UNKNOWN";
-    return new Fault({
-      code: code.startsWith("SQLITE_BUSY") || code === "SQLITE_LOCKED" ? "LOCAL_STORE_BUSY" : "LOCAL_STORE_ERROR",
-      message: "Unable to read or update cursor-use job ledger.",
-      uncertain: false,
-      details: { storageCode: code },
-    });
-  };
-
-  const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> => Effect.acquireUseRelease(
-    Effect.try({
-      try: () => {
-        mkdirSync(directory, { recursive: true, mode: 0o700 });
-        const db = new Database(databasePath, { create: true });
-        try {
-          chmodSync(databasePath, 0o600);
-          db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
-          db.exec(`
-            CREATE TABLE IF NOT EXISTS jobs (
-              job_id TEXT PRIMARY KEY,
-              request_id TEXT NOT NULL UNIQUE,
-              account TEXT NOT NULL,
-              fingerprint TEXT NOT NULL,
-              agent_id TEXT NOT NULL,
-              run_id TEXT,
-              state TEXT NOT NULL,
-              platform TEXT NOT NULL DEFAULT 'unknown',
-              bundle_name TEXT NOT NULL,
-              epoch_current INTEGER NOT NULL DEFAULT 1,
-              epoch_max INTEGER NOT NULL DEFAULT 1,
-              epoch_fence TEXT NOT NULL,
-              resume_count INTEGER NOT NULL DEFAULT 0,
-              updated_at TEXT NOT NULL,
-              data TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, updated_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_jobs_agent ON jobs(agent_id);
-          `);
-          return db;
-        } catch (error) {
-          db.close();
-          throw error;
-        }
-      },
-      catch: storageFault,
-    }),
-    (db) => Effect.try({ try: () => body(db), catch: storageFault }),
-    (db) => Effect.sync(() => db.close()),
-  ).pipe(Effect.retry({ times: 4, while: (e) => e.code === "LOCAL_STORE_BUSY", schedule: Schedule.spaced("50 millis") }));
+export function makeJobStore(target: string | StateDbService = defaultStateDir()): typeof JobStore.Service {
+  const stateDb = resolveStateDbTarget(target);
+  const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> =>
+    stateDb.using("Unable to read or update cursor-use job ledger.", "jobs_v1", ensureJobsSchema, body);
 
   const decodeRow = (row: JobRow): JobRecord => Schema.decodeUnknownSync(JobRecordSchema)(JSON.parse(row.data));
 
@@ -374,7 +347,13 @@ export function makeJobStore(directory: string): typeof JobStore.Service {
   };
 }
 
-export const JobStoreLive = Layer.sync(JobStore, () => makeJobStore(defaultStateDir()));
+export const JobStoreLive: Layer.Layer<JobStore> = Layer.effect(
+  JobStore,
+  Effect.gen(function* () {
+    const dbOpt = yield* Effect.serviceOption(StateDb);
+    return makeJobStore(Option.isSome(dbOpt) ? dbOpt.value : defaultStateDir());
+  }),
+);
 
 function packInlinePushDirectory(srcDir: string): { readonly base64TarGz: string; readonly rawBytes: number } | null {
   const target = resolve(srcDir);
@@ -1371,7 +1350,7 @@ export function jobSubmit(options: JobSubmitOptions) {
           message: "Detached `job submit --delegate-pool` requires a direct `--delegate-endpoint ssh://user@host` (reverse SSH loopback bridges apply to `vm up` and `pool acquire`).",
         }));
       }
-      const dlgStore = makePoolDelegationStore(defaultStateDir());
+      const dlgStore = yield* resolvePoolDelegationStore();
       const minted = yield* dlgStore.mint({
         endpoint: dlgSpec.endpoint,
         maxVms: dlgSpec.maxVms,
@@ -2041,7 +2020,7 @@ export function jobPull(options: {
       yield* operations.archiveAgent(job.agentId);
       archived = true;
       job = yield* jobStore.update(job.jobId, { state: "archived", archived: true });
-      const dlgStore = makePoolDelegationStore(defaultStateDir());
+      const dlgStore = yield* resolvePoolDelegationStore();
       const activeForJob = yield* Effect.orElseSucceed(
         dlgStore.listActiveForParent({ parentAgentId: job.agentId, parentLeaseId: job.jobId }),
         () => [] as const,
@@ -2050,7 +2029,7 @@ export function jobPull(options: {
         yield* cascadeRevokeDelegationsForParent({
           parentAgentId: job.agentId,
           parentLeaseId: job.jobId,
-          stateDir: defaultStateDir(),
+          ...(dlgStore.stateDir ? { stateDir: dlgStore.stateDir } : {}),
         });
       }
     }
@@ -2108,7 +2087,7 @@ export function jobCancel(options: {
     }
     job = yield* jobStore.update(job.jobId, { state: "cancelled" });
     {
-      const dlgStore = makePoolDelegationStore(defaultStateDir());
+      const dlgStore = yield* resolvePoolDelegationStore();
       const activeForJob = yield* Effect.orElseSucceed(
         dlgStore.listActiveForParent({ parentAgentId: job.agentId, parentLeaseId: job.jobId }),
         () => [] as const,
@@ -2117,7 +2096,7 @@ export function jobCancel(options: {
         yield* cascadeRevokeDelegationsForParent({
           parentAgentId: job.agentId,
           parentLeaseId: job.jobId,
-          stateDir: defaultStateDir(),
+          ...(dlgStore.stateDir ? { stateDir: dlgStore.stateDir } : {}),
         });
       }
     }
