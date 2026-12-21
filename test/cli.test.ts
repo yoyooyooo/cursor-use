@@ -535,6 +535,13 @@ describe("in-process Command.runWith declarative combinators (effect/cli 4.2.1)"
 
   test("Flag.withFallbackConfig and GlobalFlag.Setting read ConfigProvider values and preserve local --host on vm pin", async () => {
     // 1. CURSOR_USE_POOL_ENDPOINT fallback on `job submit --delegate-pool`
+    const validPoolEndpointFromEnv = await invokeInProcess(
+      ["job", "submit", "--env", "common", "--cmd", "echo ok", "--delegate-pool", "2", "--dry-run"],
+      { configEnv: { CURSOR_USE_POOL_ENDPOINT: "ssh://hub@100.64.0.10" } },
+    );
+    expect(validPoolEndpointFromEnv.ok).toBe(true);
+    expect(JSON.parse(validPoolEndpointFromEnv.stdout)).toMatchObject({ ok: true, data: { dryRun: true } });
+
     const invalidPoolEndpointFromEnv = await invokeInProcess(
       ["job", "submit", "--env", "common", "--cmd", "echo ok", "--delegate-pool", "4", "--dry-run"],
       { configEnv: { CURSOR_USE_POOL_ENDPOINT: "http://not-an-ssh-endpoint" } },
@@ -566,9 +573,9 @@ describe("in-process Command.runWith declarative combinators (effect/cli 4.2.1)"
     expect(withPoolEndpoint.ok).toBe(true);
     expect(JSON.parse(withPoolEndpoint.stdout)).toMatchObject({ ok: true, data: { dryRun: true } });
 
-    // Empty CURSOR_USE_POOL_ENDPOINT="" cleanly falls through to undefined
+    // Empty CURSOR_USE_POOL_ENDPOINT="" cleanly falls through to undefined (reverse bridge default on vm up)
     const withEmptyEndpoint = await invokeInProcess(
-      ["job", "submit", "--env", "common", "--cmd", "echo ok", "--delegate-pool", "2", "--dry-run"],
+      ["vm", "up", "--env", "common", "--delegate-pool", "2", "--dry-run"],
       { configEnv: { CURSOR_USE_POOL_ENDPOINT: "" } },
     );
     expect(withEmptyEndpoint.ok).toBe(true);
