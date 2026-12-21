@@ -8,7 +8,7 @@ import {
   loadCursorUseEnv,
   readCursorUseEnvSync,
 } from "./env-config.ts";
-import { formatIsoTimestamp, resolveNowMillis } from "../kernel/clock.ts";
+import { formatIsoTimestamp } from "../kernel/clock.ts";
 import { assertInput, Fault } from "../kernel/errors.ts";
 import { resolveStateDbTarget, StateDb, type StateDbService } from "./sqlite.ts";
 import { makeTraceStore } from "./trace.ts";
@@ -303,13 +303,11 @@ export function makeQuotaStore(
   const defaultCooldownSeconds = config.cooldownSeconds ?? envDefaults.quotaCooldownSeconds;
   const maxAutoWaitMs = config.maxAutoWaitMs ?? DEFAULT_RATE_AUTO_WAIT_MS;
 
-  const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> =>
-    stateDb.using("Unable to read or update cursor-use quota ledger.", "quota_v1", ensureQuotaSchema, body);
-
-  const withNow = <A>(
+  const usingAt = <A>(
     explicitNowMs: number | undefined,
-    fn: (nowMs: number) => Effect.Effect<A, Fault>,
-  ): Effect.Effect<A, Fault> => Effect.flatMap(resolveNowMillis(explicitNowMs), fn);
+    body: (db: Database, nowMs: number) => A,
+  ): Effect.Effect<A, Fault> =>
+    stateDb.usingAt("Unable to read or update cursor-use quota ledger.", "quota_v1", ensureQuotaSchema, explicitNowMs, body);
 
   const readBarSnapshot = (db: Database, bar: QuotaBarId, nowMs: number): QuotaBarSnapshot => {
     const row = db.query<QuotaBarRow, [string]>("SELECT * FROM quota_bars WHERE bar_id = ?").get(bar);
@@ -413,29 +411,27 @@ export function makeQuotaStore(
 
   return {
     inspect: (explicitNowMs) =>
-      withNow(explicitNowMs, (nowMs) => using((db) => db.transaction(() => buildReport(db, nowMs)).immediate())),
+      usingAt(explicitNowMs, (db, nowMs) => db.transaction(() => buildReport(db, nowMs)).immediate()),
     tripBar: (input) =>
-      withNow(input.nowMs, (nowMs) =>
-        using((db) => db.transaction(() => {
-          const cooldownSec = input.cooldownSeconds ?? defaultCooldownSeconds;
-          assertInput(Number.isInteger(cooldownSec) && cooldownSec >= 1 && cooldownSec <= 86_400, "Quota cooldown must be between 1 and 86400 seconds.");
-          const cooldownUntilMs = nowMs + cooldownSec * 1000;
-          const nowIso = formatIsoTimestamp(nowMs);
-          db.query(`
-            INSERT INTO quota_bars (bar_id, status, tripped_at_ms, cooldown_until_ms, last_error_code, last_model_id, trip_count, success_count, updated_at)
-            VALUES (?, 'tripped', ?, ?, ?, ?, 1, 0, ?)
-            ON CONFLICT(bar_id) DO UPDATE SET
-              status = 'tripped',
-              tripped_at_ms = excluded.tripped_at_ms,
-              cooldown_until_ms = MAX(COALESCE(quota_bars.cooldown_until_ms, 0), excluded.cooldown_until_ms),
-              last_error_code = COALESCE(excluded.last_error_code, quota_bars.last_error_code),
-              last_model_id = COALESCE(excluded.last_model_id, quota_bars.last_model_id),
-              trip_count = quota_bars.trip_count + 1,
-              updated_at = excluded.updated_at
-          `).run(input.bar, nowMs, cooldownUntilMs, input.errorCode ?? "quota_exceeded", input.modelId ?? null, nowIso);
-          return { report: buildReport(db, nowMs), cooldownSec };
-        }).immediate()),
-      ).pipe(
+      usingAt(input.nowMs, (db, nowMs) => db.transaction(() => {
+        const cooldownSec = input.cooldownSeconds ?? defaultCooldownSeconds;
+        assertInput(Number.isInteger(cooldownSec) && cooldownSec >= 1 && cooldownSec <= 86_400, "Quota cooldown must be between 1 and 86400 seconds.");
+        const cooldownUntilMs = nowMs + cooldownSec * 1000;
+        const nowIso = formatIsoTimestamp(nowMs);
+        db.query(`
+          INSERT INTO quota_bars (bar_id, status, tripped_at_ms, cooldown_until_ms, last_error_code, last_model_id, trip_count, success_count, updated_at)
+          VALUES (?, 'tripped', ?, ?, ?, ?, 1, 0, ?)
+          ON CONFLICT(bar_id) DO UPDATE SET
+            status = 'tripped',
+            tripped_at_ms = excluded.tripped_at_ms,
+            cooldown_until_ms = MAX(COALESCE(quota_bars.cooldown_until_ms, 0), excluded.cooldown_until_ms),
+            last_error_code = COALESCE(excluded.last_error_code, quota_bars.last_error_code),
+            last_model_id = COALESCE(excluded.last_model_id, quota_bars.last_model_id),
+            trip_count = quota_bars.trip_count + 1,
+            updated_at = excluded.updated_at
+        `).run(input.bar, nowMs, cooldownUntilMs, input.errorCode ?? "quota_exceeded", input.modelId ?? null, nowIso);
+        return { report: buildReport(db, nowMs), cooldownSec };
+      }).immediate()).pipe(
       Effect.tap(({ cooldownSec }) =>
         traceStore.recordBestEffort({
           eventType: "quota_bar_trip",
@@ -445,50 +441,45 @@ export function makeQuotaStore(
       Effect.map(({ report }) => report),
     ),
     recordSuccess: (bar, modelId, startedAtMs, explicitNowMs) =>
-      withNow(explicitNowMs, (nowMs) =>
-        using((db) => db.transaction(() => {
-          const nowIso = formatIsoTimestamp(nowMs);
-          const cutoffMs = startedAtMs ?? nowMs;
+      usingAt(explicitNowMs, (db, nowMs) => db.transaction(() => {
+        const nowIso = formatIsoTimestamp(nowMs);
+        const cutoffMs = startedAtMs ?? nowMs;
+        db.query(`
+          INSERT INTO quota_bars (bar_id, status, tripped_at_ms, cooldown_until_ms, last_error_code, last_model_id, trip_count, success_count, updated_at)
+          VALUES (?, 'healthy', NULL, NULL, NULL, ?, 0, 1, ?)
+          ON CONFLICT(bar_id) DO UPDATE SET
+            status = CASE
+              WHEN quota_bars.status = 'tripped' AND COALESCE(quota_bars.tripped_at_ms, 0) > ? THEN quota_bars.status
+              ELSE 'healthy'
+            END,
+            cooldown_until_ms = CASE
+              WHEN quota_bars.status = 'tripped' AND COALESCE(quota_bars.tripped_at_ms, 0) > ? THEN quota_bars.cooldown_until_ms
+              ELSE NULL
+            END,
+            last_model_id = excluded.last_model_id,
+            success_count = quota_bars.success_count + 1,
+            updated_at = excluded.updated_at
+        `).run(bar, modelId, nowIso, cutoffMs, cutoffMs);
+      }).immediate()),
+    resetBars: (target, explicitNowMs) =>
+      usingAt(explicitNowMs, (db, nowMs) => db.transaction(() => {
+        const nowIso = formatIsoTimestamp(nowMs);
+        const bars: ReadonlyArray<QuotaBarId> = target === "all" ? ["bar1", "bar2"] : [target];
+        for (const bar of bars) {
           db.query(`
             INSERT INTO quota_bars (bar_id, status, tripped_at_ms, cooldown_until_ms, last_error_code, last_model_id, trip_count, success_count, updated_at)
-            VALUES (?, 'healthy', NULL, NULL, NULL, ?, 0, 1, ?)
+            VALUES (?, 'healthy', NULL, NULL, NULL, NULL, 0, 0, ?)
             ON CONFLICT(bar_id) DO UPDATE SET
-              status = CASE
-                WHEN quota_bars.status = 'tripped' AND COALESCE(quota_bars.tripped_at_ms, 0) > ? THEN quota_bars.status
-                ELSE 'healthy'
-              END,
-              cooldown_until_ms = CASE
-                WHEN quota_bars.status = 'tripped' AND COALESCE(quota_bars.tripped_at_ms, 0) > ? THEN quota_bars.cooldown_until_ms
-                ELSE NULL
-              END,
-              last_model_id = excluded.last_model_id,
-              success_count = quota_bars.success_count + 1,
+              status = 'healthy',
+              cooldown_until_ms = NULL,
               updated_at = excluded.updated_at
-          `).run(bar, modelId, nowIso, cutoffMs, cutoffMs);
-        }).immediate()),
-      ),
-    resetBars: (target, explicitNowMs) =>
-      withNow(explicitNowMs, (nowMs) =>
-        using((db) => db.transaction(() => {
-          const nowIso = formatIsoTimestamp(nowMs);
-          const bars: ReadonlyArray<QuotaBarId> = target === "all" ? ["bar1", "bar2"] : [target];
-          for (const bar of bars) {
-            db.query(`
-              INSERT INTO quota_bars (bar_id, status, tripped_at_ms, cooldown_until_ms, last_error_code, last_model_id, trip_count, success_count, updated_at)
-              VALUES (?, 'healthy', NULL, NULL, NULL, NULL, 0, 0, ?)
-              ON CONFLICT(bar_id) DO UPDATE SET
-                status = 'healthy',
-                cooldown_until_ms = NULL,
-                updated_at = excluded.updated_at
-            `).run(bar, nowIso);
-          }
-          return buildReport(db, nowMs);
-        }).immediate()),
-      ),
+          `).run(bar, nowIso);
+        }
+        return buildReport(db, nowMs);
+      }).immediate()),
     acquireRateSlot: (method, path, explicitNowMs) => Effect.gen(function* () {
       while (true) {
-        const nowMs = yield* resolveNowMillis(explicitNowMs);
-        const attempt = yield* using((db) => db.transaction(() => {
+        const attempt = yield* usingAt(explicitNowMs, (db, nowMs) => db.transaction(() => {
           const { snapshot, waitMs } = readRateSnapshot(db, nowMs);
           if (waitMs > 0) {
             return { acquired: false as const, waitMs, snapshot };

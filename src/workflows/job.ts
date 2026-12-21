@@ -14,7 +14,7 @@ import { gzipSync } from "node:zlib";
 import { Clock, Context, Effect, Layer, Option, Schema } from "effect";
 import {
   currentEpochSeconds,
-  currentIsoTimestamp,
+  formatIsoTimestamp,
   liveClockEpochSecondsSync,
   liveClockMillisSync,
 } from "../kernel/clock.ts";
@@ -239,6 +239,10 @@ export function makeJobStore(target: string | StateDbService = defaultStateDir()
   const stateDb = resolveStateDbTarget(target);
   const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> =>
     stateDb.using("Unable to read or update cursor-use job ledger.", "jobs_v1", ensureJobsSchema, body);
+  const usingIso = <A>(body: (db: Database, nowIso: string) => A): Effect.Effect<A, Fault> =>
+    stateDb.usingAt("Unable to read or update cursor-use job ledger.", "jobs_v1", ensureJobsSchema, undefined, (db, nowMs) =>
+      body(db, formatIsoTimestamp(nowMs)),
+    );
 
   const decodeRow = (row: JobRow): JobRecord => Schema.decodeUnknownSync(JobRecordSchema)(JSON.parse(row.data));
 
@@ -291,9 +295,8 @@ export function makeJobStore(target: string | StateDbService = defaultStateDir()
     }),
 
     update: (jobId, patch, allowedFrom) =>
-      Effect.flatMap(currentIsoTimestamp, (nowIso) =>
-        using((db) => db.transaction(() => {
-          const row = db.query<JobRow, [string]>("SELECT * FROM jobs WHERE job_id = ?").get(jobId);
+      usingIso((db, nowIso) => db.transaction(() => {
+        const row = db.query<JobRow, [string]>("SELECT * FROM jobs WHERE job_id = ?").get(jobId);
       if (!row) throw new Fault({ code: "JOB_NOT_FOUND", message: `Job "${jobId}" was not found in local ledger.` });
       const current = decodeRow(row);
       if (allowedFrom && !allowedFrom.includes(current.state)) {
@@ -343,8 +346,7 @@ export function makeJobStore(target: string | StateDbService = defaultStateDir()
         jobId,
       );
       return merged;
-        }).immediate()),
-      ),
+      }).immediate()),
 
     list: (options = {}) => using((db) => {
       const limit = options.limit ?? 50;

@@ -13,7 +13,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Clock, Effect, Exit, Layer, Option, Schema, SynchronizedRef } from "effect";
-import { currentIsoTimestamp, formatIsoTimestamp, resolveNowMillis } from "../../kernel/clock.ts";
+import { currentIsoTimestamp, formatIsoTimestamp } from "../../kernel/clock.ts";
 import { tryLoadUserConfigSync } from "../../platform/config.ts";
 import type { ArtifactDownloader } from "../../platform/artifact-downloader.ts";
 import type { CursorApi } from "../../platform/cursor-api.ts";
@@ -465,7 +465,13 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
     explicitNowMs: number | undefined,
     body: (db: Database, nowMs: number) => A,
   ): Effect.Effect<A, Fault> =>
-    Effect.flatMap(resolveNowMillis(explicitNowMs), (nowMs) => using((db) => body(db, nowMs)));
+    stateDb.usingAt(
+      "Unable to read or update cursor-use warm-pool ledger.",
+      "pool_v1",
+      ensurePoolSchema,
+      explicitNowMs,
+      body,
+    );
 
   return {
     stateDir: stateDb.stateDir,

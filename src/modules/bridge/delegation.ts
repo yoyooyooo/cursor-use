@@ -604,7 +604,13 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
     explicitNowMs: number | undefined,
     body: (db: Database, nowMs: number) => A,
   ): Effect.Effect<A, Fault> =>
-    Effect.flatMap(resolveNowMillis(explicitNowMs), (nowMs) => using((db) => body(db, nowMs)));
+    stateDb.usingAt(
+      "Unable to read or update cursor-use pool delegations ledger.",
+      "pool_delegations_v1",
+      ensurePoolDelegationsSchema,
+      explicitNowMs,
+      body,
+    );
 
   return {
     stateDir: stateDb.stateDir,
