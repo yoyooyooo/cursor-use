@@ -3,6 +3,7 @@ import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, 
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { Clock, Context, Deferred, Effect, Fiber, Layer, Option, Redacted, Semaphore, Stdio, Stream } from "effect";
+import { currentEpochSeconds, currentIsoTimestamp, liveClockEpochSecondsSync } from "../../kernel/clock.ts";
 import { ArtifactDownloader, downloadArtifact, prepareArtifactsRoot, resolveSafeArtifactOutput, type DownloadOptions, type DownloadReceipt } from "../artifacts/download.ts";
 import { loadUserConfig, SSH_USER_RE, tryLoadUserConfigSync, validateSshUser, validateTailscaleTag, type UserConfig } from "../../platform/config.ts";
 import { resolveEnvironmentCapabilities } from "../env/environments.ts";
@@ -19,7 +20,7 @@ import {
   buildDelegationEndpointHealScript,
   buildPoolDelegationInjectScript,
   isDelegationProxyEnvActive,
-  isReverseBridgeHealthy,
+  isReverseBridgeHealthyEffect,
   readReverseBridgeMetadata,
   resolvePoolDelegationStore,
   startReversePoolBridge,
@@ -1048,7 +1049,8 @@ function probePeerOverSsh(host: string, sshUser: string, connectTimeoutSeconds: 
       const eq = line.indexOf("=");
       if (eq > 0) kv.set(line.slice(0, eq).trim(), line.slice(eq + 1).trim());
     }
-    const nowEpoch = Number(kv.get("NOW")) || Math.floor(Date.now() / 1000);
+    const fallbackNowEpoch = yield* currentEpochSeconds;
+    const nowEpoch = Number(kv.get("NOW")) || fallbackNowEpoch;
     const remoteHostname = kv.get("HOST") || host;
     const remoteHasRsync = kv.get("RSYNC") === "1";
     const expRaw = kv.get("EXP") ?? "";
@@ -1184,7 +1186,8 @@ function stampVmLeaseOverSsh(options: {
       const eq = line.indexOf("=");
       if (eq > 0) kv.set(line.slice(0, eq).trim(), line.slice(eq + 1).trim());
     }
-    const nowEpoch = Number(kv.get("NOW")) || Math.floor(Date.now() / 1000);
+    const fallbackNowEpoch = yield* currentEpochSeconds;
+    const nowEpoch = Number(kv.get("NOW")) || fallbackNowEpoch;
     const expiresAtEpoch = Number(kv.get("EXP")) || nowEpoch + options.ttlSeconds;
     const remoteHostname = kv.get("HOST") || options.host;
     const remoteHasRsync = kv.get("RSYNC") === "1";
@@ -1508,7 +1511,7 @@ export const listVms = Effect.fn("vm.list")(function* (options: VmListOptions = 
       onlineCount: items.filter((v) => v.online).length,
       leasedCount: items.filter((v) => v.leased).length,
       items,
-      observedAt: new Date().toISOString(),
+      observedAt: yield* currentIsoTimestamp,
     };
 });
 
@@ -2470,7 +2473,8 @@ export const vmUp = Effect.fn("vm.up")(
         }
       }
 
-      const fallbackExpires = ready.readyMeta?.expiresAtEpoch ?? (Math.floor(Date.now() / 1000) + ttlSeconds);
+      const fallbackNowEpoch = yield* currentEpochSeconds;
+      const fallbackExpires = ready.readyMeta?.expiresAtEpoch ?? (fallbackNowEpoch + ttlSeconds);
       yield* Effect.ignore(store.recordVmByAgent(agentId, {
         ...(ready.readyMeta?.hostname ? { hostname: ready.readyMeta.hostname } : {}),
         sshUser: launchedSshUser,
@@ -2493,7 +2497,7 @@ export const vmUp = Effect.fn("vm.up")(
         ttlSeconds,
         expiresAtEpoch: fallbackExpires,
         expiresAt: new Date(fallbackExpires * 1000).toISOString(),
-        remainingSeconds: Math.max(0, fallbackExpires - Math.floor(Date.now() / 1000)),
+        remainingSeconds: Math.max(0, fallbackExpires - fallbackNowEpoch),
       };
     }
 
@@ -2630,7 +2634,7 @@ export const vmUp = Effect.fn("vm.up")(
     upCtx.ids = extractVmIdent({ vmName: effectiveName, labels: effectiveLabels });
     const prePeers = yield* transport.tailscalePeers();
     const preExistingHosts = new Set(prePeers.filter((p) => p.online && p.ip !== target.host).map((p) => p.ip));
-    const minStartedAtEpoch = Math.floor(Date.now() / 1000) - 5;
+    const minStartedAtEpoch = (yield* currentEpochSeconds) - 5;
     const wakeNonce = randomUUID();
     const wakePrompt = buildVmLeasePrompt({
       ttlSeconds,
@@ -2719,7 +2723,8 @@ export const vmUp = Effect.fn("vm.up")(
         };
       }
     }
-    const fallbackExpires = ready.readyMeta?.expiresAtEpoch ?? (Math.floor(Date.now() / 1000) + ttlSeconds);
+    const wokenNowEpoch = yield* currentEpochSeconds;
+    const fallbackExpires = ready.readyMeta?.expiresAtEpoch ?? (wokenNowEpoch + ttlSeconds);
     return {
       mode: "woken" as const,
       agentId: target.agentId,
@@ -2731,7 +2736,7 @@ export const vmUp = Effect.fn("vm.up")(
       ttlSeconds,
       expiresAtEpoch: fallbackExpires,
       expiresAt: new Date(fallbackExpires * 1000).toISOString(),
-      remainingSeconds: Math.max(0, fallbackExpires - Math.floor(Date.now() / 1000)),
+      remainingSeconds: Math.max(0, fallbackExpires - wokenNowEpoch),
     };
   },
   (upEffect, options) => upEffect.pipe(
@@ -4096,8 +4101,6 @@ export const vmDownCore = Effect.fn("vm.down")(function* <RHook = never>(
     };
 });
 
-const currentEpochSeconds = Effect.map(Clock.currentTimeMillis, (ms) => Math.floor(ms / 1000));
-
 function stampAndRecordVmLease(options: {
   readonly host: string;
   readonly sshUser: string;
@@ -4204,7 +4207,7 @@ export type MintedCallerKey = {
   readonly expiresAt: string;
 };
 
-export function mintCallerKey(helperPath: string, label: string, ttlSec: number, nowEpoch = Math.floor(Date.now() / 1000)): MintedCallerKey {
+export function mintCallerKey(helperPath: string, label: string, ttlSec: number, nowEpoch = liveClockEpochSecondsSync()): MintedCallerKey {
   const ttl = Math.max(60, Math.floor(ttlSec));
   const minted = runCallerKeyHelper(helperPath, ["mint", "--label", label, "--ttl", String(ttl)]);
   if (!minted.ok || minted.stdout.length === 0) {
@@ -4280,7 +4283,7 @@ export function updateDelegatedMasterPinCallerKey(
       ...pin,
       callerKeyActiveLabel: patch.activeKeyId,
       ...(expiresAtEpoch !== undefined ? { callerKeyExpiresAtEpoch: expiresAtEpoch } : {}),
-      updatedAt: new Date().toISOString(),
+      updatedAt: yield* currentIsoTimestamp,
     });
   });
 }
@@ -4752,7 +4755,7 @@ function maintainPinnedDelegation(input: {
       const meta = dlgStore.stateDir
         ? readReverseBridgeMetadata(dlgStore.stateDir, delegation.delegationId)
         : undefined;
-      const healthy = yield* Effect.promise(() => isReverseBridgeHealthy(meta));
+      const healthy = yield* isReverseBridgeHealthyEffect(meta);
       if (healthy) continue;
       stopReversePoolBridge(dlgStore.stateDir, delegation.delegationId);
       const launcher = input.bridgeLauncher ?? ((spec) => startReversePoolBridge(spec));

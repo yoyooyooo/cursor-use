@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { Context, Effect, Layer, Option } from "effect";
+import { liveClockMillisSync, resolveNowMillis } from "../kernel/clock.ts";
 import { loadCursorUseEnv, readCursorUseEnvSync } from "./env-config.ts";
 import { Fault, type SecretInput, unwrapSecret } from "../kernel/errors.ts";
 import { resolveStateDbTarget, StateDb, type StateDbService } from "./sqlite.ts";
@@ -188,7 +189,7 @@ function insertLifecycleEventOnDb(
   event: LifecycleEventInput,
   extraSecrets: ReadonlyArray<SecretInput> = [],
 ): number {
-  const createdAtMs = event.createdAtMs ?? Date.now();
+  const createdAtMs = event.createdAtMs ?? liveClockMillisSync();
   const detailsJson = redactLifecycleText(
     JSON.stringify(redactLifecycleValue(event.details ?? {}, extraSecrets)),
     extraSecrets,
@@ -251,6 +252,7 @@ export function makeTraceStore(target?: string | StateDbService | undefined): Tr
   const stateDb = resolveStateDbTarget(target);
   const record = (event: LifecycleEventInput): Effect.Effect<number, Fault> =>
     Effect.gen(function* () {
+      const createdAtMs = yield* resolveNowMillis(event.createdAtMs);
       const envCfg = yield* loadCursorUseEnv;
       const secrets: ReadonlyArray<SecretInput> = [
         Option.getOrUndefined(envCfg.apiKey),
@@ -260,7 +262,7 @@ export function makeTraceStore(target?: string | StateDbService | undefined): Tr
         "Unable to append cursor-use lifecycle trace.",
         "trace_v1",
         ensureLifecycleSchema,
-        (db) => insertLifecycleEventOnDb(db, event, secrets),
+        (db) => insertLifecycleEventOnDb(db, { ...event, createdAtMs }, secrets),
       );
     });
   return {

@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { open, readdir, lstat, stat, mkdir, rename, rm, chmod, realpath } from "node:fs/promises";
 import { basename, dirname, join, posix, resolve } from "node:path";
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 import { ArtifactDownloader, downloadArtifact, MAX_ARTIFACT_DOWNLOAD_BYTES } from "./download.ts";
 import type { CursorApi } from "../../platform/cursor-api.ts";
+import { formatIsoTimestamp } from "../../kernel/clock.ts";
 import { assertInput, Fault, validateAgentId } from "../../kernel/errors.ts";
 import { validate } from "../agents/operations.ts";
 
@@ -465,6 +466,7 @@ export const bundlePush: (input: BundlePushInput) => Effect.Effect<{
   readonly destDir: string;
   readonly manifest: BundleManifest;
 }, Fault> = Effect.fn("artifacts.bundlePush")(function* (input: BundlePushInput) {
+  const startedAtMs = yield* Clock.currentTimeMillis;
   return yield* Effect.tryPromise({
     try: async () => {
       process.env.COPYFILE_DISABLE = "1";
@@ -490,7 +492,7 @@ export const bundlePush: (input: BundlePushInput) => Effect.Effect<{
       }
 
       const artifactPrefix = computeArtifactRelPrefix(destDir);
-      const generationTag = `g${Date.now().toString(36)}${randomUUID().slice(0, 6)}`;
+      const generationTag = `g${startedAtMs.toString(36)}${randomUUID().slice(0, 6)}`;
       const splitter = new PartStreamSplitter(destDir, bundleName, chunkBytes, artifactPrefix, generationTag);
       let payloadBytes = 0;
       const readBuf = new Uint8Array(256 * 1024);
@@ -541,7 +543,7 @@ export const bundlePush: (input: BundlePushInput) => Effect.Effect<{
           tarSha256: finished.tarSha256,
           entryCount: collected.entries.length,
           partCount: finished.parts.length,
-          createdAt: new Date().toISOString(),
+          createdAt: formatIsoTimestamp(startedAtMs),
           parts: [...finished.parts],
         };
 

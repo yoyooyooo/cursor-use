@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Effect } from "effect";
 import { parseSshHostUrl, userConfigPath } from "../../../../src/platform/config.ts";
 
 export interface LiveE2eCase {
@@ -284,9 +285,7 @@ function traceEvents(value: unknown): TraceEvent[] {
 }
 
 function sleep(ms: number): Promise<void> {
-  return new Promise((resolvePromise) => {
-    setTimeout(resolvePromise, ms);
-  });
+  return Effect.runPromise(Effect.sleep(ms));
 }
 
 function b64(text: string): string {

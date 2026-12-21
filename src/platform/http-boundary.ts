@@ -6,6 +6,7 @@ import {
   HttpClientRequest,
   type HttpClientResponse,
 } from "effect/http";
+import { liveClockMillisSync } from "../kernel/clock.ts";
 import { Fault, redact, type SecretInput, toRedactedSecret, unwrapSecret } from "../kernel/errors.ts";
 
 export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -176,7 +177,7 @@ export function httpResponseFailure(
   path: string,
   text: string,
   key?: SecretInput,
-  nowMs = Date.now(),
+  nowMs = liveClockMillisSync(),
 ): Fault {
   let message = `HTTP ${response.status}`;
   let providerCode: string | undefined;

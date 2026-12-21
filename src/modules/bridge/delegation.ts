@@ -5,14 +5,15 @@ import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, rea
 import { createConnection, createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
-import { Context, Effect, Exit, FiberMap, Latch, Layer, Option, Redacted, Schedule, Stream, SynchronizedRef } from "effect";
+import { Clock, Context, Effect, Exit, FiberMap, Latch, Layer, Option, Redacted, Schedule, Stream, SynchronizedRef } from "effect";
 import { Ndjson } from "effect/encoding";
+import { formatIsoTimestamp, resolveNowMillis } from "../../kernel/clock.ts";
 import { assertInput, Fault, redact, type SecretInput, unwrapSecret } from "../../kernel/errors.ts";
 import { loadCursorUseEnv } from "../../platform/env-config.ts";
 import { defaultStateDir } from "../../platform/quota.ts";
 import { resolveStateDbTarget, StateDb, type StateDbService } from "../../platform/sqlite.ts";
 import { runScopedCommand } from "../../platform/subprocess.ts";
-import { emitLifecycleEventBestEffort, recordLifecycleEventBestEffort } from "../../platform/trace.ts";
+import { emitLifecycleEventBestEffort } from "../../platform/trace.ts";
 
 export const POOL_RPC_SCHEMA = "cursor-use.pool.rpc.v1" as const;
 export const POOL_RPC_MAX_REQUEST_BYTES = 64 * 1024;
@@ -599,6 +600,11 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
       ensurePoolDelegationsSchema,
       body,
     );
+  const withNow = <A>(
+    explicitNowMs: number | undefined,
+    body: (db: Database, nowMs: number) => A,
+  ): Effect.Effect<A, Fault> =>
+    Effect.flatMap(resolveNowMillis(explicitNowMs), (nowMs) => using((db) => body(db, nowMs)));
 
   return {
     stateDir: stateDb.stateDir,
@@ -614,7 +620,7 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
       readonly parentTtlSeconds?: number | undefined;
       readonly hardTtlMs?: number | undefined;
       readonly nowMs?: number | undefined;
-    }): Effect.Effect<MintedDelegation, Fault> => using((db) => db.transaction(() => {
+    }): Effect.Effect<MintedDelegation, Fault> => withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
       assertInput(
         Number.isInteger(input.maxVms) && input.maxVms >= MIN_DELEGATION_MAX_VMS && input.maxVms <= MAX_DELEGATION_MAX_VMS,
         `maxVms must be ${MIN_DELEGATION_MAX_VMS}..${MAX_DELEGATION_MAX_VMS}.`,
@@ -627,7 +633,6 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
           && slidingTtlSeconds <= MAX_DELEGATION_SLIDING_TTL_SECONDS,
         `slidingTtlSeconds must be ${MIN_DELEGATION_SLIDING_TTL_SECONDS}..${MAX_DELEGATION_SLIDING_TTL_SECONDS}.`,
       );
-      const nowMs = input.nowMs ?? Date.now();
       const hardTtlMs = input.hardTtlMs ?? DEFAULT_HARD_TTL_MS;
       assertInput(
         Number.isInteger(hardTtlMs) && hardTtlMs >= 60_000 && hardTtlMs <= 86_400 * 30 * 1000,
@@ -639,7 +644,7 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
       const rawToken = mintDelegationToken();
       const tokenHash = sha256Hex(rawToken);
       const ownerId = `${DELEGATION_OWNER_PREFIX}${delegationId}`;
-      const createdAt = new Date(nowMs).toISOString();
+      const createdAt = formatIsoTimestamp(nowMs);
 
       db.query(`
         INSERT INTO pool_delegations (
@@ -678,8 +683,8 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
       };
     }).immediate()),
 
-    authenticateAndSlide: (rawToken: SecretInput, nowMs = Date.now()): Effect.Effect<PoolDelegationRecord, Fault> =>
-      using((db) => db.transaction(() => {
+    authenticateAndSlide: (rawToken: SecretInput, nowMs?: number | undefined): Effect.Effect<PoolDelegationRecord, Fault> =>
+      withNow(nowMs, (db, resolvedNowMs) => db.transaction(() => {
         const trimmed = (unwrapSecret(rawToken) ?? "").trim();
         if (!trimmed || !trimmed.startsWith(DELEGATION_TOKEN_PREFIX)) {
           throw new Fault({
@@ -703,20 +708,20 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
             message: `Pool delegation "${row.delegation_id}" has been revoked.`,
           });
         }
-        if (nowMs >= row.expires_at_ms || nowMs >= row.hard_expires_at_ms) {
+        if (resolvedNowMs >= row.expires_at_ms || resolvedNowMs >= row.hard_expires_at_ms) {
           throw new Fault({
             code: "POOL_DELEGATION_EXPIRED",
             message: `Pool delegation "${row.delegation_id}" has expired.`,
           });
         }
-        const nextExpiresAtMs = Math.min(row.hard_expires_at_ms, nowMs + row.sliding_ttl_seconds * 1000);
+        const nextExpiresAtMs = Math.min(row.hard_expires_at_ms, resolvedNowMs + row.sliding_ttl_seconds * 1000);
         db.query(
           "UPDATE pool_delegations SET expires_at_ms = ?, last_renewed_at_ms = ? WHERE delegation_id = ?",
-        ).run(nextExpiresAtMs, nowMs, row.delegation_id);
+        ).run(nextExpiresAtMs, resolvedNowMs, row.delegation_id);
         return rowToDelegation({
           ...row,
           expires_at_ms: nextExpiresAtMs,
-          last_renewed_at_ms: nowMs,
+          last_renewed_at_ms: resolvedNowMs,
         });
       }).immediate()),
 
@@ -727,9 +732,8 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
       readonly extendMs?: number | undefined;
       readonly allowExpiredIfNotRevoked?: boolean | undefined;
       readonly nowMs?: number | undefined;
-    }): Effect.Effect<ReadonlyArray<PoolDelegationRecord>, Fault> => using((db) => db.transaction(() => {
+    }): Effect.Effect<ReadonlyArray<PoolDelegationRecord>, Fault> => withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
       if (!input.parentAgentId && !input.parentLeaseId) return [];
-      const nowMs = input.nowMs ?? Date.now();
       const clauses = ["revoked_at_ms IS NULL"];
       const params: Array<string | number> = [];
       if (!input.allowExpiredIfNotRevoked) {
@@ -778,9 +782,8 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
       readonly parentLeaseId?: string | undefined;
       readonly delegationId?: string | undefined;
       readonly nowMs?: number | undefined;
-    }): Effect.Effect<ReadonlyArray<PoolDelegationRecord>, Fault> => using((db) => db.transaction(() => {
+    }): Effect.Effect<ReadonlyArray<PoolDelegationRecord>, Fault> => withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
       if (!input.parentAgentId && !input.parentLeaseId && !input.delegationId) return [];
-      const nowMs = input.nowMs ?? Date.now();
       const orClauses: string[] = [];
       const params: string[] = [];
       if (input.parentAgentId) {
@@ -826,26 +829,27 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
       readonly parentLeaseId?: string | undefined;
       readonly nowMs?: number | undefined;
       readonly includeExpired?: boolean | undefined;
-    } | string): Effect.Effect<ReadonlyArray<PoolDelegationRecord>, Fault> => using((db) => db.transaction(() => {
+    } | string): Effect.Effect<ReadonlyArray<PoolDelegationRecord>, Fault> => {
       const normalized = typeof input === "string" ? { parentAgentId: input } : input;
-      if (!normalized.parentAgentId && !normalized.parentLeaseId) return [];
-      const nowMs = normalized.nowMs ?? Date.now();
-      const orClauses: string[] = [];
-      const params: Array<string | number> = [];
-      if (normalized.parentAgentId) {
-        orClauses.push("parent_agent_id = ?");
-        params.push(normalized.parentAgentId);
-      }
-      if (normalized.parentLeaseId) {
-        orClauses.push("parent_lease_id = ?");
-        params.push(normalized.parentLeaseId);
-      }
-      const expirySql = normalized.includeExpired ? "" : " AND expires_at_ms > ?";
-      if (!normalized.includeExpired) params.push(nowMs);
-      return db.query<DelegationRow, Array<string | number>>(
-        `SELECT * FROM pool_delegations WHERE revoked_at_ms IS NULL AND (${orClauses.join(" OR ")})${expirySql}`,
-      ).all(...params).map(rowToDelegation);
-    }).immediate()),
+      return withNow(normalized.nowMs, (db, nowMs) => db.transaction(() => {
+        if (!normalized.parentAgentId && !normalized.parentLeaseId) return [];
+        const orClauses: string[] = [];
+        const params: Array<string | number> = [];
+        if (normalized.parentAgentId) {
+          orClauses.push("parent_agent_id = ?");
+          params.push(normalized.parentAgentId);
+        }
+        if (normalized.parentLeaseId) {
+          orClauses.push("parent_lease_id = ?");
+          params.push(normalized.parentLeaseId);
+        }
+        const expirySql = normalized.includeExpired ? "" : " AND expires_at_ms > ?";
+        if (!normalized.includeExpired) params.push(nowMs);
+        return db.query<DelegationRow, Array<string | number>>(
+          `SELECT * FROM pool_delegations WHERE revoked_at_ms IS NULL AND (${orClauses.join(" OR ")})${expirySql}`,
+        ).all(...params).map(rowToDelegation);
+      }).immediate());
+    },
 
     updateEndpoint: (delegationId: string, endpoint: string): Effect.Effect<void, Fault> => using((db) => db.transaction(() => {
       const validated = validatePoolDelegationEndpoint(endpoint);
@@ -875,8 +879,7 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
       readonly nowMs?: number | undefined;
       readonly reservationTtlMs?: number | undefined;
     }): Effect.Effect<{ readonly reservationId: string; readonly effectiveMax: number }, Fault> =>
-      using((db) => db.transaction(() => {
-        const nowMs = input.nowMs ?? Date.now();
+      withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
         const ttlMs = input.reservationTtlMs ?? 120_000;
         db.query("DELETE FROM pool_delegation_reservations WHERE expires_at_ms <= ?").run(nowMs);
 
@@ -923,13 +926,13 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
         db.query("DELETE FROM pool_delegation_reservations WHERE reservation_id = ?").run(reservationId);
       }).immediate()),
 
-    isDelegationLive: (delegationId: string, nowMs = Date.now()): Effect.Effect<boolean, Fault> =>
-      using((db) => {
+    isDelegationLive: (delegationId: string, nowMs?: number | undefined): Effect.Effect<boolean, Fault> =>
+      withNow(nowMs, (db, resolvedNowMs) => {
         const row = db.query<{ revoked_at_ms: number | null; expires_at_ms: number; hard_expires_at_ms: number }, [string]>(
           "SELECT revoked_at_ms, expires_at_ms, hard_expires_at_ms FROM pool_delegations WHERE delegation_id = ?",
         ).get(delegationId);
         if (!row || row.revoked_at_ms !== null) return false;
-        return nowMs < Math.min(row.expires_at_ms, row.hard_expires_at_ms);
+        return resolvedNowMs < Math.min(row.expires_at_ms, row.hard_expires_at_ms);
       }),
   };
 }
@@ -1206,53 +1209,60 @@ export function callDelegatedPoolRpc<R = never>(input: {
     } else if (input.endpoint.startsWith("tcp://")) {
       const { host, port } = parseLoopbackTcpEndpoint(input.endpoint);
       const timeoutMs = input.timeoutMs ?? 300_000;
-      rawResp = yield* Effect.tryPromise({
-        try: () => new Promise<string>((resolvePromise, rejectPromise) => {
-          const sock = createConnection({ host, port });
-          let buf = "";
-          let settled = false;
-          const finishErr = (err: Error) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            sock.destroy();
-            rejectPromise(err);
-          };
-          const timer = setTimeout(() => {
-            finishErr(new Error(`Delegated pool loopback TCP RPC timed out after ${timeoutMs}ms.`));
-          }, timeoutMs);
-          sock.on("connect", () => {
-            sock.write(`${reqJson}\n`);
-          });
-          sock.on("data", (chunk: Buffer) => {
-            buf += chunk.toString("utf8");
-            const nl = buf.indexOf("\n");
-            if (nl !== -1 && !settled) {
-              settled = true;
-              clearTimeout(timer);
-              const line = buf.slice(0, nl);
-              sock.end();
-              resolvePromise(line);
-            }
-          });
-          sock.on("error", finishErr);
-          sock.on("close", () => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            const trimmed = buf.trim();
-            if (trimmed.length > 0) {
-              resolvePromise(trimmed);
-            } else {
-              rejectPromise(new Error(`Delegated pool loopback TCP bridge closed without response on ${host}:${port}.`));
-            }
-          });
+      rawResp = yield* Effect.callback<string, Fault>((resume) => {
+        const sock = createConnection({ host, port });
+        let buf = "";
+        let settled = false;
+        const finishOk = (line: string) => {
+          if (settled) return;
+          settled = true;
+          resume(Effect.succeed(line));
+        };
+        const finishErr = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          try { sock.destroy(); } catch { /* ignore */ }
+          resume(Effect.fail(new Fault({
+            code: "POOL_RPC_ERROR",
+            message: `Delegated pool loopback TCP RPC failed: ${redact(String(err), input.token)}`,
+          })));
+        };
+        sock.on("connect", () => {
+          sock.write(`${reqJson}\n`);
+        });
+        sock.on("data", (chunk: Buffer) => {
+          buf += chunk.toString("utf8");
+          const nl = buf.indexOf("\n");
+          if (nl !== -1 && !settled) {
+            const line = buf.slice(0, nl);
+            sock.end();
+            finishOk(line);
+          }
+        });
+        sock.on("error", finishErr);
+        sock.on("close", () => {
+          if (settled) return;
+          const trimmed = buf.trim();
+          if (trimmed.length > 0) {
+            finishOk(trimmed);
+          } else {
+            finishErr(new Error(`Delegated pool loopback TCP bridge closed without response on ${host}:${port}.`));
+          }
+        });
+        return Effect.sync(() => {
+          settled = true;
+          try { sock.destroy(); } catch { /* ignore */ }
+        });
+      }).pipe(
+        Effect.timeoutOrElse({
+          duration: timeoutMs,
+          orElse: () =>
+            Effect.fail(new Fault({
+              code: "POOL_RPC_ERROR",
+              message: `Delegated pool loopback TCP RPC failed: Delegated pool loopback TCP RPC timed out after ${timeoutMs}ms.`,
+            })),
         }),
-        catch: (err) => new Fault({
-          code: "POOL_RPC_ERROR",
-          message: `Delegated pool loopback TCP RPC failed: ${redact(String(err), input.token)}`,
-        }),
-      });
+      );
     } else {
       const { args } = buildSshArgsForEndpoint(input.endpoint);
       const timeoutMs = input.timeoutMs ?? 300_000;
@@ -1418,7 +1428,7 @@ export function handlePoolRpcRequest<R = never>(
       } satisfies PoolRpcResponse;
     }
     const params = (typeof req.params === "object" && req.params !== null ? req.params : {}) as Record<string, unknown>;
-    const nowMs = deps.nowMs ?? Date.now();
+    const nowMs = yield* resolveNowMillis(deps.nowMs);
     const dlgStore = yield* resolvePoolDelegationStore(deps.stateDir);
 
     const authRes = yield* Effect.result(dlgStore.authenticateAndSlide(req.token, nowMs));
@@ -1494,13 +1504,16 @@ export function handlePoolRpcRequest<R = never>(
         } satisfies PoolRpcResponse;
       }
       if (delegation.parentAgentId) {
-        recordLifecycleEventBestEffort(deps.stateDir, {
-          eventType: "lease_renew",
-          createdAtMs: nowMs,
-          agentId: delegation.parentAgentId,
-          delegationId: delegation.delegationId,
-          details: { via: "delegated-rpc" },
-        });
+        yield* emitLifecycleEventBestEffort(
+          {
+            eventType: "lease_renew",
+            createdAtMs: nowMs,
+            agentId: delegation.parentAgentId,
+            delegationId: delegation.delegationId,
+            details: { via: "delegated-rpc" },
+          },
+          deps.stateDir,
+        );
       }
       const renewed = renewRes.success;
       const renewedRecord = renewed !== null && typeof renewed === "object" ? renewed as Record<string, unknown> : {};
@@ -1654,13 +1667,16 @@ export function handlePoolRpcRequest<R = never>(
         } satisfies PoolRpcResponse;
       }
       if (delegation.parentAgentId) {
-        recordLifecycleEventBestEffort(deps.stateDir, {
-          eventType: "lease_acquire",
-          createdAtMs: nowMs,
-          agentId: delegation.parentAgentId,
-          delegationId: delegation.delegationId,
-          details: { via: "delegated-rpc" },
-        });
+        yield* emitLifecycleEventBestEffort(
+          {
+            eventType: "lease_acquire",
+            createdAtMs: nowMs,
+            agentId: delegation.parentAgentId,
+            delegationId: delegation.delegationId,
+            details: { via: "delegated-rpc" },
+          },
+          deps.stateDir,
+        );
       }
       return { ok: true, data: acqRes.success } satisfies PoolRpcResponse;
     }
@@ -1857,25 +1873,36 @@ export function isPidAlive(pid: number | undefined): boolean {
   }
 }
 
-export function probeLoopbackTcp(port: number, timeoutMs = 250): Promise<boolean> {
-  return new Promise((resolve) => {
-    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-      resolve(false);
-      return;
-    }
+export function probeLoopbackTcpEffect(port: number, timeoutMs = 250): Effect.Effect<boolean> {
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    return Effect.succeed(false);
+  }
+  return Effect.callback<boolean>((resume) => {
     const socket = createConnection({ host: "127.0.0.1", port });
     let settled = false;
     const finish = (ok: boolean) => {
       if (settled) return;
       settled = true;
       try { socket.destroy(); } catch { /* ignore */ }
-      resolve(ok);
+      resume(Effect.succeed(ok));
     };
-    socket.setTimeout(timeoutMs);
     socket.once("connect", () => finish(true));
-    socket.once("timeout", () => finish(false));
     socket.once("error", () => finish(false));
-  });
+    socket.once("close", () => finish(false));
+    return Effect.sync(() => {
+      settled = true;
+      try { socket.destroy(); } catch { /* ignore */ }
+    });
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: timeoutMs,
+      orElse: () => Effect.succeed(false),
+    }),
+  );
+}
+
+export function probeLoopbackTcp(port: number, timeoutMs = 250): Promise<boolean> {
+  return Effect.runPromise(probeLoopbackTcpEffect(port, timeoutMs));
 }
 
 export function readReverseBridgeMetadata(stateDir: string, delegationId: string): ReverseBridgeMetadata | undefined {
@@ -1890,11 +1917,15 @@ export function readReverseBridgeMetadata(stateDir: string, delegationId: string
 }
 
 /** A bridge is healthy only when both the daemon and the ssh -R child are alive and the local port accepts. */
-export async function isReverseBridgeHealthy(meta: ReverseBridgeMetadata | undefined): Promise<boolean> {
-  if (!meta?.ok) return false;
-  if (!isPidAlive(meta.bridgePid) || !isPidAlive(meta.sshPid)) return false;
-  if (typeof meta.localPort !== "number") return false;
-  return probeLoopbackTcp(meta.localPort);
+export function isReverseBridgeHealthyEffect(meta: ReverseBridgeMetadata | undefined): Effect.Effect<boolean> {
+  if (!meta?.ok) return Effect.succeed(false);
+  if (!isPidAlive(meta.bridgePid) || !isPidAlive(meta.sshPid)) return Effect.succeed(false);
+  if (typeof meta.localPort !== "number") return Effect.succeed(false);
+  return probeLoopbackTcpEffect(meta.localPort);
+}
+
+export function isReverseBridgeHealthy(meta: ReverseBridgeMetadata | undefined): Promise<boolean> {
+  return Effect.runPromise(isReverseBridgeHealthyEffect(meta));
 }
 
 function ensureSafeBridgesDir(stateDir: string): string {
@@ -1959,79 +1990,105 @@ export function startReversePoolBridge(input: {
   readonly timeoutMs?: number | undefined;
   readonly sshBin?: string | undefined;
 }): Effect.Effect<{ readonly endpoint: string; readonly bridgePid: number }, Fault> {
-  return Effect.tryPromise({
-    try: async () => {
-      const bridgesDir = ensureSafeBridgesDir(input.stateDir);
-      const readyFile = join(bridgesDir, `.ready-${input.delegationId}-${process.pid}-${randomBytes(4).toString("hex")}.json`);
-      const selfArgv = resolveSelfCliArgv();
-      const childEnv: NodeJS.ProcessEnv = {
-        ...process.env,
-        ...(input.sshBin ? { CURSOR_USE_SSH_BIN: input.sshBin } : {}),
-      };
-      const daemonArgs = [
-        ...selfArgv.slice(1),
-        "--local",
-        "pool",
-        "serve",
-        "--bridge-host",
-        input.vmHost,
-        "--bridge-user",
-        input.sshUser,
-        "--delegation-id",
-        input.delegationId,
-        "--state-dir",
-        input.stateDir,
-        "--ready-file",
-        readyFile,
-      ];
-      const child = spawn(selfArgv[0]!, daemonArgs, {
-        detached: true,
-        stdio: "ignore",
-        env: childEnv,
-      });
-      child.unref();
+  const wrapErr = (err: unknown) =>
+    new Fault({
+      code: "POOL_DELEGATION_BRIDGE_FAILED",
+      message: `Failed to start reverse loopback pool RPC bridge to ${input.sshUser}@${input.vmHost}: ${err instanceof Error ? err.message : String(err)}`,
+    });
 
-      const deadline = Date.now() + (input.timeoutMs ?? 25_000);
-      try {
-        while (Date.now() < deadline) {
-          if (existsSync(readyFile)) {
-            const raw = readFileSync(readyFile, "utf8");
-            const parsed = JSON.parse(raw) as ReverseBridgeMetadata;
-            if (!parsed.ok || !parsed.endpoint) {
-              throw new Error(parsed.error || "Reverse loopback pool bridge failed to establish SSH -R forward.");
-            }
-            recordLifecycleEventBestEffort(input.stateDir, {
+  return Effect.gen(function* () {
+    const setup = yield* Effect.try({
+      try: () => {
+        const bridgesDir = ensureSafeBridgesDir(input.stateDir);
+        const readyFile = join(bridgesDir, `.ready-${input.delegationId}-${process.pid}-${randomBytes(4).toString("hex")}.json`);
+        const selfArgv = resolveSelfCliArgv();
+        const childEnv: NodeJS.ProcessEnv = {
+          ...process.env,
+          ...(input.sshBin ? { CURSOR_USE_SSH_BIN: input.sshBin } : {}),
+        };
+        const daemonArgs = [
+          ...selfArgv.slice(1),
+          "--local",
+          "pool",
+          "serve",
+          "--bridge-host",
+          input.vmHost,
+          "--bridge-user",
+          input.sshUser,
+          "--delegation-id",
+          input.delegationId,
+          "--state-dir",
+          input.stateDir,
+          "--ready-file",
+          readyFile,
+        ];
+        const child = spawn(selfArgv[0]!, daemonArgs, {
+          detached: true,
+          stdio: "ignore",
+          env: childEnv,
+        });
+        child.unref();
+        return { readyFile, child };
+      },
+      catch: wrapErr,
+    });
+
+    const { readyFile, child } = setup;
+    let succeeded = false;
+    return yield* Effect.gen(function* () {
+      const startMs = yield* Clock.currentTimeMillis;
+      const deadline = startMs + (input.timeoutMs ?? 25_000);
+      while ((yield* Clock.currentTimeMillis) < deadline) {
+        if (existsSync(readyFile)) {
+          const parsed = yield* Effect.try({
+            try: () => JSON.parse(readFileSync(readyFile, "utf8")) as ReverseBridgeMetadata,
+            catch: wrapErr,
+          });
+          if (!parsed.ok || !parsed.endpoint) {
+            return yield* Effect.fail(
+              wrapErr(new Error(parsed.error || "Reverse loopback pool bridge failed to establish SSH -R forward.")),
+            );
+          }
+          const bridgePid = parsed.bridgePid ?? child.pid ?? 0;
+          yield* emitLifecycleEventBestEffort(
+            {
               eventType: "bridge_spawn",
               delegationId: input.delegationId,
               ...(input.agentId ? { agentId: input.agentId } : {}),
               details: {
                 endpoint: parsed.endpoint,
-                bridgePid: parsed.bridgePid ?? child.pid ?? 0,
+                bridgePid,
                 sshPid: parsed.sshPid,
                 localPort: parsed.localPort,
                 remotePort: parsed.remotePort,
               },
-            });
-            return {
-              endpoint: parsed.endpoint,
-              bridgePid: parsed.bridgePid ?? child.pid ?? 0,
-            };
-          }
-          if (child.exitCode !== null) {
-            throw new Error(`Reverse loopback pool bridge daemon exited early with code ${child.exitCode}.`);
-          }
-          await new Promise((r) => setTimeout(r, 80));
+            },
+            input.stateDir,
+          );
+          succeeded = true;
+          return {
+            endpoint: parsed.endpoint,
+            bridgePid,
+          };
         }
-        try { if (child.pid) process.kill(child.pid, "SIGTERM"); } catch { /* ignore */ }
-        throw new Error("Timed out waiting for reverse loopback pool bridge readiness.");
-      } finally {
-        try { rmSync(readyFile, { force: true }); } catch { /* ignore */ }
+        if (child.exitCode !== null) {
+          return yield* Effect.fail(
+            wrapErr(new Error(`Reverse loopback pool bridge daemon exited early with code ${child.exitCode}.`)),
+          );
+        }
+        yield* Effect.sleep("80 millis");
       }
-    },
-    catch: (err) => new Fault({
-      code: "POOL_DELEGATION_BRIDGE_FAILED",
-      message: `Failed to start reverse loopback pool RPC bridge to ${input.sshUser}@${input.vmHost}: ${err instanceof Error ? err.message : String(err)}`,
-    }),
+      return yield* Effect.fail(wrapErr(new Error("Timed out waiting for reverse loopback pool bridge readiness.")));
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (!succeeded && child.pid) {
+            try { process.kill(child.pid, "SIGTERM"); } catch { /* ignore */ }
+          }
+          try { rmSync(readyFile, { force: true }); } catch { /* ignore */ }
+        }),
+      ),
+    );
   });
 }
 
@@ -2049,7 +2106,8 @@ export function servePoolReverseBridge<R = never>(
   return Effect.scoped(
     Effect.gen(function* () {
       const shutdownLatch = yield* Latch.make(false);
-      const runSupervised = yield* FiberMap.makeRuntime<R, string>();
+      const fiberMap = yield* FiberMap.make<string>();
+      const runSupervised = yield* FiberMap.runtime(fiberMap)<R>();
       const regOpt = yield* Effect.serviceOption(PoolBridgeRegistry);
       const registry = Option.isSome(regOpt) ? regOpt.value : defaultPoolBridgeRegistry;
 
@@ -2112,17 +2170,32 @@ export function servePoolReverseBridge<R = never>(
                   const sockets = new Set<Socket>();
                   const server = createServer((socket) => {
                     sockets.add(socket);
+                    const idleKey = `idle-${++connSeq}`;
+                    const armIdleTimeout = () => {
+                      void runSupervised(
+                        idleKey,
+                        Effect.sleep("300 seconds").pipe(
+                          Effect.andThen(
+                            Effect.sync(() => {
+                              if (!socket.destroyed) {
+                                socket.destroy();
+                              }
+                            }),
+                          ),
+                        ),
+                      );
+                    };
+                    armIdleTimeout();
                     socket.once("close", () => {
                       sockets.delete(socket);
-                    });
-                    socket.setTimeout(300_000, () => {
-                      socket.destroy();
+                      Effect.runFork(FiberMap.remove(fiberMap, idleKey));
                     });
                     let buffer = "";
                     let bufferBytes = 0;
                     let handled = false;
                     socket.on("data", (chunk: Buffer) => {
                       if (handled) return;
+                      armIdleTimeout();
                       bufferBytes += chunk.byteLength;
                       const nlInChunk = chunk.indexOf(0x0a);
                       if (nlInChunk === -1 && bufferBytes > POOL_RPC_MAX_REQUEST_BYTES) {
@@ -2243,19 +2316,22 @@ export function servePoolReverseBridge<R = never>(
       const envCfg = yield* loadCursorUseEnv;
       const sshBin = options.sshBin ?? envCfg.sshBin;
 
-      const terminateChild = (child: ChildProcess) => {
-        if (child.exitCode !== null) return;
-        try {
-          child.stdin?.end();
-        } catch {
-          /* ignore */
-        }
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          /* ignore */
-        }
-        setTimeout(() => {
+      const terminateChildEffect = (child: ChildProcess): Effect.Effect<void> =>
+        Effect.gen(function* () {
+          if (child.exitCode !== null) return;
+          try {
+            child.stdin?.end();
+          } catch {
+            /* ignore */
+          }
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            /* ignore */
+          }
+          for (let i = 0; i < 10 && child.exitCode === null; i += 1) {
+            yield* Effect.sleep("20 millis");
+          }
           if (child.exitCode === null) {
             try {
               child.kill("SIGKILL");
@@ -2263,85 +2339,94 @@ export function servePoolReverseBridge<R = never>(
               /* ignore */
             }
           }
-        }, 200).unref();
-      };
+        });
 
       const tunnelResult = yield* Effect.result(
         Effect.acquireRelease(
-          Effect.tryPromise({
-            try: async () => {
-              let lastErr = "Unable to bind remote loopback port over SSH.";
-              for (let attempt = 0; attempt < 6; attempt += 1) {
-                if (Latch.isOpen(shutdownLatch)) {
-                  throw new Error("Reverse loopback pool bridge was stopped during startup.");
-                }
-                const candidatePort = 24_000 + randomInt(32_000);
-                const sshArgs = [
-                  "-T",
-                  "-o", "BatchMode=yes",
-                  "-o", "ControlMaster=no",
-                  "-o", "ControlPath=none",
-                  "-o", "ExitOnForwardFailure=yes",
-                  "-o", "ConnectTimeout=10",
-                  "-o", "ServerAliveInterval=20",
-                  "-o", "ServerAliveCountMax=3",
-                  "-o", "StrictHostKeyChecking=accept-new",
-                  "-R", `127.0.0.1:${candidatePort}:127.0.0.1:${localPort}`,
-                  `${options.sshUser}@${options.vmHost}`,
-                  'printf "CU_BRIDGE_READY\\n"; cat >/dev/null',
-                ];
-                const attemptRes = await new Promise<
-                  { readonly ok: true; readonly child: ChildProcess } | { readonly ok: false; readonly err: string }
-                >((resAttempt) => {
-                  const child = spawn(sshBin, sshArgs, { stdio: ["pipe", "pipe", "pipe"] });
-                  child.stdin?.on("error", () => { /* ignore EPIPE on teardown */ });
-                  let out = "";
-                  let errOut = "";
-                  let settled = false;
-                  const timer = setTimeout(() => {
-                    if (!settled) {
-                      settled = true;
-                      terminateChild(child);
-                      resAttempt({ ok: false, err: `SSH -R timed out waiting for CU_BRIDGE_READY (${errOut.trim()})` });
-                    }
-                  }, 15_000);
-                  child.stdout?.on("data", (c: Buffer) => {
-                    out += c.toString("utf8");
-                    if (!settled && out.includes("CU_BRIDGE_READY")) {
-                      settled = true;
-                      clearTimeout(timer);
-                      resAttempt({ ok: true, child });
-                    }
-                  });
-                  child.stderr?.on("data", (c: Buffer) => {
-                    errOut += c.toString("utf8");
-                  });
-                  child.on("error", (e) => {
-                    if (!settled) {
-                      settled = true;
-                      clearTimeout(timer);
-                      resAttempt({ ok: false, err: e.message });
-                    }
-                  });
-                  child.on("close", (code) => {
-                    if (!settled) {
-                      settled = true;
-                      clearTimeout(timer);
-                      resAttempt({ ok: false, err: `SSH exited ${code}: ${errOut.trim()}` });
-                    }
-                  });
-                });
-
-                if (attemptRes.ok) {
-                  return { child: attemptRes.child, boundPort: candidatePort };
-                }
-                lastErr = attemptRes.err;
+          Effect.gen(function* () {
+            let lastErr = "Unable to bind remote loopback port over SSH.";
+            for (let attempt = 0; attempt < 6; attempt += 1) {
+              if (Latch.isOpen(shutdownLatch)) {
+                return yield* Effect.fail("Reverse loopback pool bridge was stopped during startup.");
               }
-              throw new Error(lastErr);
-            },
-            catch: (err) => (err instanceof Error ? err.message : String(err)),
+              const candidatePort = 24_000 + randomInt(32_000);
+              const sshArgs = [
+                "-T",
+                "-o", "BatchMode=yes",
+                "-o", "ControlMaster=no",
+                "-o", "ControlPath=none",
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "ConnectTimeout=10",
+                "-o", "ServerAliveInterval=20",
+                "-o", "ServerAliveCountMax=3",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-R", `127.0.0.1:${candidatePort}:127.0.0.1:${localPort}`,
+                `${options.sshUser}@${options.vmHost}`,
+                'printf "CU_BRIDGE_READY\\n"; cat >/dev/null',
+              ];
+              let spawnedChild: ChildProcess | undefined;
+              let errOut = "";
+              const attemptRes = yield* Effect.callback<
+                { readonly ok: true; readonly child: ChildProcess } | { readonly ok: false; readonly err: string }
+              >((resume) => {
+                const child = spawn(sshBin, sshArgs, { stdio: ["pipe", "pipe", "pipe"] });
+                spawnedChild = child;
+                child.stdin?.on("error", () => { /* ignore EPIPE on teardown */ });
+                let out = "";
+                let settled = false;
+                const finish = (
+                  val: { readonly ok: true; readonly child: ChildProcess } | { readonly ok: false; readonly err: string },
+                ) => {
+                  if (settled) return;
+                  settled = true;
+                  resume(Effect.succeed(val));
+                };
+                child.stdout?.on("data", (c: Buffer) => {
+                  out += c.toString("utf8");
+                  if (!settled && out.includes("CU_BRIDGE_READY")) {
+                    finish({ ok: true, child });
+                  }
+                });
+                child.stderr?.on("data", (c: Buffer) => {
+                  errOut += c.toString("utf8");
+                });
+                child.on("error", (e) => {
+                  finish({ ok: false, err: e.message });
+                });
+                child.on("close", (code) => {
+                  finish({ ok: false, err: `SSH exited ${code}: ${errOut.trim()}` });
+                });
+                return Effect.sync(() => {
+                  if (!settled) {
+                    settled = true;
+                    try { child.stdin?.end(); } catch { /* ignore */ }
+                    try { child.kill("SIGTERM"); } catch { /* ignore */ }
+                  }
+                });
+              }).pipe(
+                Effect.timeoutOrElse({
+                  duration: "15 seconds",
+                  orElse: () =>
+                    Effect.gen(function* () {
+                      if (spawnedChild) {
+                        yield* terminateChildEffect(spawnedChild);
+                      }
+                      return {
+                        ok: false as const,
+                        err: `SSH -R timed out waiting for CU_BRIDGE_READY (${errOut.trim()})`,
+                      };
+                    }),
+                }),
+              );
+
+              if (attemptRes.ok) {
+                return { child: attemptRes.child, boundPort: candidatePort };
+              }
+              lastErr = attemptRes.err;
+            }
+            return yield* Effect.fail(lastErr);
           }),
-          ({ child }) => Effect.sync(() => terminateChild(child)),
+          ({ child }) => terminateChildEffect(child),
         ),
       );
 

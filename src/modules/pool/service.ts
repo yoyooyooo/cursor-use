@@ -13,6 +13,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Clock, Effect, Exit, Layer, Option, Schema, SynchronizedRef } from "effect";
+import { currentIsoTimestamp, formatIsoTimestamp, resolveNowMillis } from "../../kernel/clock.ts";
 import { tryLoadUserConfigSync } from "../../platform/config.ts";
 import type { ArtifactDownloader } from "../../platform/artifact-downloader.ts";
 import type { CursorApi } from "../../platform/cursor-api.ts";
@@ -460,6 +461,11 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
     const saved = db.query<SlotRow, [string]>("SELECT * FROM pool_slots WHERE agent_id = ?").get(slot.agentId)!;
     return rowToSlot(saved);
   };
+  const withNow = <A>(
+    explicitNowMs: number | undefined,
+    body: (db: Database, nowMs: number) => A,
+  ): Effect.Effect<A, Fault> =>
+    Effect.flatMap(resolveNowMillis(explicitNowMs), (nowMs) => using((db) => body(db, nowMs)));
 
   return {
     stateDir: stateDb.stateDir,
@@ -477,8 +483,8 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       return writeSlotRow(db, { ...slot, state: discoveryState }, { passiveDiscovery: true });
     }).immediate()),
 
-    listSlots: (filter = {}) => using((db) => db.transaction(() => {
-      reapInline(db, filter.nowMs ?? Date.now());
+    listSlots: (filter = {}) => withNow(filter.nowMs, (db, nowMs) => db.transaction(() => {
+      reapInline(db, nowMs);
       const clauses: string[] = [];
       const params: Array<string> = [];
       if (filter.envName) {
@@ -493,16 +499,15 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       return db.query<SlotRow, string[]>(`SELECT * FROM pool_slots ${where} ORDER BY slot_id ASC`).all(...params).map(rowToSlot);
     }).immediate()),
 
-    listActiveLeases: (ownerId, nowMs) => using((db) => db.transaction(() => {
-      reapInline(db, nowMs ?? Date.now());
+    listActiveLeases: (ownerId, nowMs) => withNow(nowMs, (db, resolvedNowMs) => db.transaction(() => {
+      reapInline(db, resolvedNowMs);
       const rows = ownerId
         ? db.query<LeaseRow, [string]>("SELECT * FROM pool_leases WHERE released_at_ms IS NULL AND owner_id = ? ORDER BY acquired_at_ms ASC").all(ownerId)
         : db.query<LeaseRow, []>("SELECT * FROM pool_leases WHERE released_at_ms IS NULL ORDER BY acquired_at_ms ASC").all();
       return rows.map(rowToLease);
     }).immediate()),
 
-    claimWarmSlots: (input) => using((db) => db.transaction(() => {
-      const nowMs = input.nowMs ?? Date.now();
+    claimWarmSlots: (input) => withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
       reapInline(db, nowMs);
 
       const explicitIds = input.requestIds ?? (() => {
@@ -572,8 +577,8 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
 
         for (const cand of candidates) {
           if (remainingUnfilled.length === 0 || activeCloudLeases >= input.maxActiveVms) break;
-          const claimNowMs = input.nowMs ?? Date.now();
-          const claimNowIso = new Date(claimNowMs).toISOString();
+          const claimNowMs = nowMs;
+          const claimNowIso = formatIsoTimestamp(claimNowMs);
           const prevState = cand.slot.state;
           const upd = db.query(
             "UPDATE pool_slots SET state = 'LEASED', updated_at = ? WHERE slot_id = ? AND state IN ('HOT_IDLE','IDLE_WARM','FROZEN')",
@@ -649,8 +654,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       ),
     ),
 
-    reserveColdLaunch: (input) => using((db) => db.transaction(() => {
-      const nowMs = input.nowMs ?? Date.now();
+    reserveColdLaunch: (input) => withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
       reapInline(db, nowMs);
 
       const existingLease = db.query<LeaseRow, [string]>("SELECT * FROM pool_leases WHERE request_id = ?").get(input.requestId);
@@ -713,22 +717,23 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       }
     }).immediate()),
 
-    registerColdSlotLease: (input) => using((db) => db.transaction(() => {
-      const nowMs = input.nowMs ?? Date.now();
+    registerColdSlotLease: (input) => withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
       db.query("DELETE FROM pool_reservations WHERE request_id = ?").run(input.requestId);
       const checkedDesc = assertZeroKeyDescriptor(input.descriptor);
-      const savedSlot = writeSlotRow(db, { ...input.slot, state: "LEASED", updatedAt: new Date(nowMs).toISOString() });
+      const nowIso = formatIsoTimestamp(nowMs);
+      const savedSlot = writeSlotRow(db, { ...input.slot, state: "LEASED", updatedAt: nowIso });
       db.query("UPDATE pool_slots SET state = 'LEASED', updated_at = ? WHERE slot_id = ?").run(
-        new Date(nowMs).toISOString(),
+        nowIso,
         savedSlot.slotId,
       );
       const leaseId = `lease_${nowMs.toString(36)}_${randomBytes(4).toString("hex")}`;
       const expiresAtMs = nowMs + input.ttlSeconds * 1000;
+      const expiresIso = formatIsoTimestamp(expiresAtMs);
       const finalDesc = assertZeroKeyDescriptor({
         ...checkedDesc,
         slotId: savedSlot.slotId,
-        expiresAt: new Date(expiresAtMs).toISOString(),
-        leaseExpiresAt: new Date(expiresAtMs).toISOString(),
+        expiresAt: expiresIso,
+        leaseExpiresAt: expiresIso,
       });
       db.query(`
         INSERT INTO pool_leases (
@@ -752,8 +757,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       return { slot: slotOut, lease: leaseOut };
     }).immediate()),
 
-    updateLeaseDescriptor: (leaseId, patch) => using((db) => db.transaction(() => {
-      const nowMs = patch.nowMs ?? Date.now();
+    updateLeaseDescriptor: (leaseId, patch) => withNow(patch.nowMs, (db, nowMs) => db.transaction(() => {
       const checked = assertZeroKeyDescriptor(patch.descriptor);
       const lease = db.query<LeaseRow, [string]>("SELECT * FROM pool_leases WHERE lease_id = ?").get(leaseId);
       if (!lease || lease.released_at_ms !== null || lease.expires_at_ms <= nowMs) {
@@ -780,13 +784,12 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
         patch.ephemeralRoot ?? null,
         patch.syncDriver ?? null,
         nowMs,
-        new Date(nowMs).toISOString(),
+        formatIsoTimestamp(nowMs),
         lease.slot_id,
       );
     }).immediate()),
 
-    selectLeasesForRelease: (input) => using((db) => db.transaction(() => {
-      const nowMs = input.nowMs ?? Date.now();
+    selectLeasesForRelease: (input) => withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
       reapInline(db, nowMs);
       const clauses = ["released_at_ms IS NULL"];
       const params: string[] = [];
@@ -818,9 +821,8 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       return selected;
     }).immediate()),
 
-    finalizeLeaseRelease: (input) => using((db) => db.transaction(() => {
-      const nowMs = input.nowMs ?? Date.now();
-      const nowIso = new Date(nowMs).toISOString();
+    finalizeLeaseRelease: (input) => withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
+      const nowIso = formatIsoTimestamp(nowMs);
       const lease = db.query<LeaseRow, [string]>("SELECT * FROM pool_leases WHERE lease_id = ? AND released_at_ms IS NULL").get(input.leaseId);
       if (!lease) return false;
       db.query("UPDATE pool_leases SET released_at_ms = ?, release_reason = ? WHERE lease_id = ?").run(
@@ -839,13 +841,13 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       return true;
     }).immediate()),
 
-    rollbackFailedAcquireLeases: (items, nowMs = Date.now(), unpreemptLeaseIds = []) => using((db) => db.transaction(() => {
-      const nowIso = new Date(nowMs).toISOString();
+    rollbackFailedAcquireLeases: (items, nowMs, unpreemptLeaseIds = []) => withNow(nowMs, (db, resolvedNowMs) => db.transaction(() => {
+      const nowIso = formatIsoTimestamp(resolvedNowMs);
       let count = 0;
       for (const item of items) {
         const lease = db.query<LeaseRow, [string]>("SELECT * FROM pool_leases WHERE lease_id = ? AND released_at_ms IS NULL").get(item.leaseId);
         if (!lease) continue;
-        db.query("UPDATE pool_leases SET released_at_ms = ?, release_reason = 'acquire-rollback' WHERE lease_id = ?").run(nowMs, item.leaseId);
+        db.query("UPDATE pool_leases SET released_at_ms = ?, release_reason = 'acquire-rollback' WHERE lease_id = ?").run(resolvedNowMs, item.leaseId);
         const otherActive = db.query<{ c: number }, [string]>(
           "SELECT COUNT(*) AS c FROM pool_leases WHERE slot_id = ? AND released_at_ms IS NULL",
         ).get(lease.slot_id)?.c ?? 0;
@@ -861,9 +863,8 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       return count;
     }).immediate()),
 
-    releaseLeases: (input) => using((db) => db.transaction(() => {
-      const nowMs = input.nowMs ?? Date.now();
-      const nowIso = new Date(nowMs).toISOString();
+    releaseLeases: (input) => withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
+      const nowIso = formatIsoTimestamp(nowMs);
       const clauses = ["released_at_ms IS NULL"];
       const params: string[] = [];
       if (input.slotId) {
@@ -902,25 +903,24 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       return released;
     }).immediate()),
 
-    markArchivedByAgent: (agentId, nowMs = Date.now()) => using((db) => db.transaction(() => {
-      const nowIso = new Date(nowMs).toISOString();
-      db.query("UPDATE pool_leases SET released_at_ms = ?, release_reason = 'archived' WHERE agent_id = ? AND released_at_ms IS NULL").run(nowMs, agentId);
+    markArchivedByAgent: (agentId, nowMs) => withNow(nowMs, (db, resolvedNowMs) => db.transaction(() => {
+      const nowIso = formatIsoTimestamp(resolvedNowMs);
+      db.query("UPDATE pool_leases SET released_at_ms = ?, release_reason = 'archived' WHERE agent_id = ? AND released_at_ms IS NULL").run(resolvedNowMs, agentId);
       const res = db.query("UPDATE pool_slots SET state = 'ARCHIVED', updated_at = ? WHERE agent_id = ?").run(nowIso, agentId);
       return res.changes;
     }).immediate()),
 
-    markUnarchivedByAgent: (agentId, nowMs = Date.now()) => using((db) => db.transaction(() => {
-      const nowIso = new Date(nowMs).toISOString();
+    markUnarchivedByAgent: (agentId, nowMs) => withNow(nowMs, (db, resolvedNowMs) => db.transaction(() => {
+      const nowIso = formatIsoTimestamp(resolvedNowMs);
       const res = db.query(
         "UPDATE pool_slots SET state = 'FROZEN', updated_at = ? WHERE agent_id = ? AND state = 'ARCHIVED'",
       ).run(nowIso, agentId);
       return res.changes;
     }).immediate()),
 
-    reapExpiredLeases: (nowMs = Date.now()) => using((db) => db.transaction(() => reapInline(db, nowMs)).immediate()),
+    reapExpiredLeases: (nowMs) => withNow(nowMs, (db, resolvedNowMs) => db.transaction(() => reapInline(db, resolvedNowMs)).immediate()),
 
-    renewLease: (input) => using((db) => db.transaction(() => {
-      const nowMs = input.nowMs ?? Date.now();
+    renewLease: (input) => withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
       reapInline(db, nowMs);
       const clauses = ["released_at_ms IS NULL", "expires_at_ms > ?"];
       const params: Array<string | number> = [nowMs];
@@ -1593,7 +1593,7 @@ export const poolAcquire: (
           events.push({
             schema: "v1",
             type: "READY",
-            observedAt: new Date().toISOString(),
+            observedAt: yield* currentIsoTimestamp,
             slotId: healedDesc.slotId,
             agentId: healedDesc.agentId,
             envName: healedDesc.envName,
@@ -1654,7 +1654,7 @@ export const poolAcquire: (
             events.push({
               schema: "v1",
               type: "READY",
-              observedAt: new Date().toISOString(),
+              observedAt: yield* currentIsoTimestamp,
               slotId: healedReplay.slotId,
               agentId: healedReplay.agentId,
               envName: healedReplay.envName,
@@ -1769,7 +1769,7 @@ export const poolAcquire: (
           events.push({
             schema: "v1",
             type: "READY",
-            observedAt: new Date().toISOString(),
+            observedAt: yield* currentIsoTimestamp,
             slotId: verifiedDesc.slotId,
             agentId: verifiedDesc.agentId,
             envName: verifiedDesc.envName,
