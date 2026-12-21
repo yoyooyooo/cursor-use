@@ -459,13 +459,13 @@ function computeArtifactRelPrefix(destDir: string): string {
   return "artifacts";
 }
 
-export function bundlePush(input: BundlePushInput): Effect.Effect<{
+export const bundlePush: (input: BundlePushInput) => Effect.Effect<{
   readonly schema: "v1";
   readonly manifestPath: string;
   readonly destDir: string;
   readonly manifest: BundleManifest;
-}, Fault> {
-  return Effect.tryPromise({
+}, Fault> = Effect.fn("artifacts.bundlePush")(function* (input: BundlePushInput) {
+  return yield* Effect.tryPromise({
     try: async () => {
       process.env.COPYFILE_DISABLE = "1";
       assertInput(input.src.trim().length > 0, "--src is required.");
@@ -571,7 +571,7 @@ export function bundlePush(input: BundlePushInput): Effect.Effect<{
       ? error
       : new Fault({ code: "BUNDLE_PUSH_ERROR", message: error instanceof Error ? error.message : "Unable to create artifact bundle.", uncertain: false }),
   });
-}
+});
 
 function parseOctalField(block: Uint8Array, offset: number, length: number): number {
   let str = "";
@@ -923,7 +923,7 @@ function downloadWithTransientRetry(
   });
 }
 
-export function bundlePull(input: BundlePullInput): Effect.Effect<{
+export const bundlePull: (input: BundlePullInput) => Effect.Effect<{
   readonly schema: "v1";
   readonly agentId: string;
   readonly name: string;
@@ -933,8 +933,7 @@ export function bundlePull(input: BundlePullInput): Effect.Effect<{
   readonly totalBytes: number;
   readonly payloadBytes: number;
   readonly tarSha256: string;
-}, Fault, CursorApi | ArtifactDownloader> {
-  return Effect.gen(function* () {
+}, Fault, CursorApi | ArtifactDownloader> = Effect.fn("artifacts.bundlePull")(function* (input: BundlePullInput) {
     const validated = yield* validate(() => {
       validateAgentId(input.agentId);
       const bundleName = validateBundleName(input.name.trim());
@@ -1052,5 +1051,4 @@ export function bundlePull(input: BundlePullInput): Effect.Effect<{
         Effect.promise(() => rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)),
       ),
     );
-  });
-}
+});

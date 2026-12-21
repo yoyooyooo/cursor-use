@@ -70,6 +70,7 @@ cursor-use/
       config.ts
       cursor-api.ts
       cursor-events.ts
+      env-config.ts
       http-boundary.ts
       id-gen.ts
       quota.ts
@@ -93,6 +94,8 @@ cursor-use/
     stream.test.ts
     artifact-download.test.ts
     errors.test.ts
+    redacted-tracing-config.test.ts
+    state-pool-concurrency.test.ts
     skill.test.ts
     docs.test.ts
     package.test.ts
@@ -147,6 +150,7 @@ cursor-use/
 - [src/platform/subprocess.ts](../../src/platform/subprocess.ts) 基于 `effect/process`（`ChildProcess`、`ChildProcessSpawner`）与 `Effect.scoped` 托管 SSH、rsync、scp、Tailscale 探测与委托池 SSH RPC 子进程（Fiber 中断或超时自动触发 `SIGTERM` 至 `SIGKILL` 阶梯清理）；委托池 stdio JSON-RPC 通过 `Stream` 与 `effect/encoding` `Ndjson` 有界帧管道编解码。
 - [src/modules/env/launch-input.ts](../../src/modules/env/launch-input.ts) 是纯输入规范化与 dry-run，不访问远端；模型目录校验由提交操作负责。
 - [src/platform/config.ts](../../src/platform/config.ts) 在 CLI 边界读取并严格解析 `~/.cursor-use/config.json`，只保存版本化的模型和等待偏好。缺文件使用内置默认值，坏文件直接失败；不读 Key，不移动状态库。
+- [src/platform/env-config.ts](../../src/platform/env-config.ts) 基于 Effect `Config` 与 `ConfigProvider` 统一解析 `CURSOR_API_KEY`、`CURSOR_USE_POOL_TOKEN` 与 `CURSOR_USE_*` 环境变量及默认阈值，将 API 密钥、委托令牌与 `mk_ephem_*` 临时调用密钥在类型层封装为 `Redacted.Redacted<string>`（序列化自动输出 `<redacted>`，且 `mk_ephem_*` 管道注入远端内存盘后立即通过 `Redacted.wipeUnsafe` 从宿主内存抹除）；核心用例入口统一通过 `Effect.fn("module.operation")` 挂载分层追踪 Span。
 - [src/kernel/schemas.ts](../../src/kernel/schemas.ts) 在边界用 Effect Schema 验证关键字段，保留提供方附加结果信息。
 - [src/modules/agents/operations.ts](../../src/modules/agents/operations.ts) 负责目标约束、创建、回查、续派、等待、取消及资源观察，通过 [src/modules/pool/ports.ts](../../src/modules/pool/ports.ts) 服务端口解耦池状态通知；跨 `vm` 与 `pool` 的复合编排统一收敛于 [src/workflows/](../../src/workflows/vm-lifecycle.ts)。
 - [src/platform/sqlite.ts](../../src/platform/sqlite.ts) 统一托管 `bun:sqlite` 资源生命周期、WAL PRAGMA、按连接单次 schema 迁移门禁、进程内 `Semaphore` 串行写门禁、跨进程 `LOCAL_STORE_BUSY` 退避重试与 `IMMEDIATE` 写事务，向下支撑 [src/platform/receipts.ts](../../src/platform/receipts.ts)、[src/platform/quota.ts](../../src/platform/quota.ts)、[src/platform/trace.ts](../../src/platform/trace.ts)、[src/modules/pool/service.ts](../../src/modules/pool/service.ts)、[src/modules/bridge/delegation.ts](../../src/modules/bridge/delegation.ts) 与 [src/workflows/job.ts](../../src/workflows/job.ts) 六大存储服务，并支持 `:memory:` 纯内存测试装配。
@@ -171,7 +175,7 @@ cursor-use/
 
 [HTTP 测试](../../test/cursor-api.test.ts) 验证认证、重定向、响应约束、读重试与写不重试；[业务测试](../../test/operations.test.ts) 验证恢复、账号和目标一致性、续派、分页与等待；[进程测试](../../test/process-io.test.ts) 验证大 JSON 与多进程状态初始化。测试不继承真实 Key，不创建付费任务。
 
-[SSE 测试](../../test/stream.test.ts) 与[下载测试](../../test/artifact-download.test.ts) 验证故障、中断和资源释放；[错误测试](../../test/errors.test.ts) 防止诊断丢失；[配置测试](../../test/config.test.ts) 验证严格解析、缺省和大小限制；[skill 测试](../../test/skill.test.ts) 和[文档测试](../../test/docs.test.ts) 校验发现元数据、显式本地链接及入口可达性。
+[SSE 测试](../../test/stream.test.ts) 与[下载测试](../../test/artifact-download.test.ts) 验证故障、中断和资源释放；[错误测试](../../test/errors.test.ts) 防止诊断丢失；[配置测试](../../test/config.test.ts) 与[脱敏追踪时钟测试](../../test/redacted-tracing-config.test.ts) 验证严格解析、`ConfigProvider` 纯内存环境变量隔离、`Redacted` 零明文泄漏与 `wipeUnsafe` 擦除、`Effect.fn` 树状追踪 Span 以及基于 `effect/testing` `TestClock` 的确定性虚拟时钟驱动；[状态并发测试](../../test/state-pool-concurrency.test.ts) 验证 `:memory:` 存储隔离、`Semaphore` 限流与 Fiber 中断回滚；[skill 测试](../../test/skill.test.ts) 和[文档测试](../../test/docs.test.ts) 校验发现元数据、显式本地链接及入口可达性。
 
 [CI 配置](../../.github/workflows/check.yml) 从 package.json 读取 Bun 版本，在 Ubuntu 和 macOS 上执行 frozen 安装、`bun run check` 和 `bun run package:check`。[发布包工作流](../../.github/workflows/release.yml) 只在版本 tag 上构建包产物，不自动发布 npm。本地配置了流程不等于远端 CI 已经运行。
 

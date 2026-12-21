@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { Effect, Layer } from "effect";
+import { Effect, Layer, Redacted } from "effect";
 import { ArtifactDownloader } from "../../../../src/modules/artifacts/download.ts";
 import { parseSshHostUrl, parseUserConfig } from "../../../../src/platform/config.ts";
 import { CursorApi, makeCursorApi } from "../../../../src/platform/cursor-api.ts";
@@ -1098,7 +1098,13 @@ async function runTwin07DelegatedPoolLifecycle(): Promise<Record<string, boolean
     writeFileSync(helperPath, "#!/bin/sh\nif [ \"$1\" = \"mint\" ]; then printf '%s\\n' 'mk_ephem_twin'; exit 0; fi\nexit 0\n");
     chmodSync(helperPath, 0o755);
     const mintedKey = mintCallerKey(helperPath, "twin-label", 90, 1_700_000_000);
-    assertCondition(mintedKey.apiKey === "mk_ephem_twin", "T=0 caller-key mint did not return the helper key");
+    assertCondition(
+      Redacted.isRedacted(mintedKey.apiKey)
+        && String(mintedKey.apiKey) === "<redacted>"
+        && !JSON.stringify(mintedKey).includes("mk_ephem_twin")
+        && Redacted.value(mintedKey.apiKey) === "mk_ephem_twin",
+      "T=0 caller-key mint did not return a Redacted helper key",
+    );
     assertCondition(mintedKey.keyId === "twin-label", "T=0 caller-key mint did not keep the label as key id");
     assertCondition(callerKeyGraceSeconds(90) === 30, "compressed caller-key grace must be 30s");
     assertCondition(callerKeyGraceSeconds(86_400) === 120, "24h caller-key grace must stay 120s");

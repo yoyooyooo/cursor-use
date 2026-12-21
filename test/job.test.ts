@@ -24,6 +24,7 @@ import {
 import { makeQuotaStore, QuotaStore } from "../src/platform/quota.ts";
 import { makeReceiptStore, ReceiptStore } from "../src/platform/receipts.ts";
 import { VmTransport } from "../src/modules/vm/service.ts";
+import { driveWithTestClock } from "./helpers/virtual-clock.ts";
 
 describe("AH-1678 single-turn Exit-0 detached job runner", () => {
   test("parseDurationSeconds and FSM transition table enforce bounded invariants", () => {
@@ -533,12 +534,15 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
       try {
         // Case 1: exitCode 0 arrives on poll #2 inside grace window -> transitions running -> succeeded cleanly
         const submitted = await Effect.runPromise(
-          jobSubmit({
-            command: "exit 0",
-            env: "env-windows",
-            requestId: "req-win-s3-grace-1",
-            wait: true,
-          }).pipe(Effect.provide(testLayer)),
+          driveWithTestClock(
+            jobSubmit({
+              command: "exit 0",
+              env: "env-windows",
+              requestId: "req-win-s3-grace-1",
+              wait: true,
+            }),
+            { initialTimeMs: 1_800_000_000_000, stepMs: 500 },
+          ).pipe(Effect.provide(testLayer)),
         );
         if (submitted.dryRun) throw new Error("expected non-dryRun");
         expect(artifactPolls).toBe(2);
@@ -551,12 +555,15 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
         emptyPollsBeforeAppear = 4;
         desiredExitCode = 0;
         const lateSubmitted = await Effect.runPromise(
-          jobSubmit({
-            command: "exit 0",
-            env: "env-windows",
-            requestId: "req-win-s3-grace-late-2",
-            wait: true,
-          }).pipe(Effect.provide(testLayer)),
+          driveWithTestClock(
+            jobSubmit({
+              command: "exit 0",
+              env: "env-windows",
+              requestId: "req-win-s3-grace-late-2",
+              wait: true,
+            }),
+            { initialTimeMs: 1_800_000_020_000, stepMs: 500 },
+          ).pipe(Effect.provide(testLayer)),
         );
         if (lateSubmitted.dryRun) throw new Error("expected non-dryRun");
         expect(lateSubmitted.job.state).toBe("failed");

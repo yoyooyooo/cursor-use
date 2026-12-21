@@ -2,12 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
-import { Clock, Context, Deferred, Effect, Fiber, Layer, Option, Semaphore, Stdio, Stream } from "effect";
+import { Clock, Context, Deferred, Effect, Fiber, Layer, Option, Redacted, Semaphore, Stdio, Stream } from "effect";
 import { ArtifactDownloader, downloadArtifact, prepareArtifactsRoot, resolveSafeArtifactOutput, type DownloadOptions, type DownloadReceipt } from "../artifacts/download.ts";
 import { loadUserConfig, SSH_USER_RE, tryLoadUserConfigSync, validateSshUser, validateTailscaleTag, type UserConfig } from "../../platform/config.ts";
 import { resolveEnvironmentCapabilities } from "../env/environments.ts";
 import { CursorApi } from "../../platform/cursor-api.ts";
-import { assertInput, Fault, validateAgentId } from "../../kernel/errors.ts";
+import { hasConfiguredCursorApiKey, readCursorUseEnvSync } from "../../platform/env-config.ts";
+import { assertInput, Fault, type SecretInput, unwrapSecret, validateAgentId } from "../../kernel/errors.ts";
 import * as operations from "../agents/operations.ts";
 import { resolveIdGen } from "../../platform/id-gen.ts";
 import { ReceiptStore, type Receipt, type ReceiptVm, type VmPin } from "../../platform/receipts.ts";
@@ -494,7 +495,7 @@ export function validateRemoteSyncPath(path: string): string {
 
 export function resolveSafeSshMuxArgs(): string[] {
   try {
-    const stateBase = process.env.CURSOR_USE_STATE_DIR ?? join(process.env.HOME || homedir(), ".local", "state", "cursor-use");
+    const stateBase = readCursorUseEnvSync().stateDir;
     const muxDir = join(stateBase, "mux");
     // Require token-safe ASCII (no spaces, quotes, or % tokens) and <= 45 bytes so
     // muxDir + "/" (1) + %C (40) + ".XXXXXXXXXXXXXXXX" (17) + NUL (1) <= 104 bytes (macOS sun_path).
@@ -1295,8 +1296,7 @@ export type VmListOptions = {
   readonly concurrency?: number | undefined;
 };
 
-export function listVms(options: VmListOptions = {}) {
-  return Effect.gen(function* () {
+export const listVms = Effect.fn("vm.list")(function* (options: VmListOptions = {}) {
     const filterName = options.name !== undefined ? yield* validateVmName(options.name) : undefined;
     const filterEnv = options.environmentName?.trim() || undefined;
     const filterLabels = yield* optionalVmLabels(options.labels);
@@ -1510,8 +1510,7 @@ export function listVms(options: VmListOptions = {}) {
       items,
       observedAt: new Date().toISOString(),
     };
-  });
-}
+});
 
 export type ResolvedVmTarget = {
   readonly agentId?: string | undefined;
@@ -2189,7 +2188,7 @@ const checkDuplicateVmName = (
 
 function inspectCloudRunActivity(agentId: string) {
   return Effect.gen(function* () {
-    if (!process.env.CURSOR_API_KEY) {
+    if (!(yield* hasConfiguredCursorApiKey)) {
       return { checked: false as const, active: true as const };
     }
     const agentOpt = yield* Effect.option(operations.getAgent(agentId));
@@ -2225,8 +2224,8 @@ function delegatedMasterLooksLikeMac(envName?: string | undefined, sshUser?: str
   return lower.includes("macos") || lower.includes("darwin");
 }
 
-export function vmUp(options: VmUpLaunchOptions) {
-  return Effect.gen(function* () {
+export const vmUp = Effect.fn("vm.up")(
+  function* (options: VmUpLaunchOptions) {
     if (options.delegatePool !== undefined) {
       yield* operations.validate(() => {
         if (isDelegationProxyEnvActive()) {
@@ -2526,8 +2525,9 @@ export function vmUp(options: VmUpLaunchOptions) {
       ? Math.max(0, sampleNowForTarget - target.startedAtEpoch)
       : undefined;
     const allowFastHotExtend = !options.forceRelock || options.relockReason === "dead-ssh-active-run";
+    const hasApiKeyForUp = yield* hasConfiguredCursorApiKey;
     const shouldCheckUpAgent = allowFastHotExtend
-      && Boolean(target.agentId && process.env.CURSOR_API_KEY)
+      && Boolean(target.agentId && hasApiKeyForUp)
       && (
         options.forceRelock === true
         || options.verifyAgent === true
@@ -2733,7 +2733,8 @@ export function vmUp(options: VmUpLaunchOptions) {
       expiresAt: new Date(fallbackExpires * 1000).toISOString(),
       remainingSeconds: Math.max(0, fallbackExpires - Math.floor(Date.now() / 1000)),
     };
-  }).pipe(
+  },
+  (upEffect, options) => upEffect.pipe(
     Effect.flatMap((res) => Effect.gen(function* () {
       if ("dryRun" in res) return res;
       const { ids } = yield* UpRef;
@@ -2876,13 +2877,19 @@ export function vmUp(options: VmUpLaunchOptions) {
             const mintedKey = mintedKeyRes.success;
             const ephem = options.delegationEphemeralRoot ?? "/dev/shm/cursor-slot";
             const transport = yield* VmTransport;
-            const installed = yield* Effect.result(installCallerKeyOnVm({
-              host: pinHost,
-              sshUser: pinUser,
-              apiKey: mintedKey.apiKey,
-              ephemeralRoot: ephem,
-              transport,
-            }));
+            const installed = yield* Effect.result(
+              installCallerKeyOnVm({
+                host: pinHost,
+                sshUser: pinUser,
+                apiKey: mintedKey.apiKey,
+                ephemeralRoot: ephem,
+                transport,
+              }).pipe(
+                Effect.ensuring(Effect.sync(() => {
+                  Redacted.wipeUnsafe(mintedKey.apiKey);
+                })),
+              ),
+            );
             if (installed._tag === "Failure" || installed.success.exitCode !== 0) {
               yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
               return yield* Effect.fail(new Fault({
@@ -2928,8 +2935,8 @@ export function vmUp(options: VmUpLaunchOptions) {
       };
     })),
     Effect.provideServiceEffect(UpRef, Effect.sync(() => ({ ids: {} }))),
-  );
-}
+  ),
+);
 
 const DEFAULT_ROLLOVER_EPHEMERAL_ROOT = "/dev/shm/cursor-slot";
 
@@ -2978,9 +2985,10 @@ function ensureSshTargetReady(selector: {
   readonly connectTimeoutSeconds: number;
 }) {
   return Effect.gen(function* () {
+    const hasApiKey = yield* hasConfiguredCursorApiKey;
     const resolved = yield* resolveTargetVm({
       ...selector,
-      offOk: selector.offOk ?? Boolean(process.env.CURSOR_API_KEY),
+      offOk: selector.offOk ?? hasApiKey,
     });
     const sshLive = Boolean(resolved.sshReachable && resolved.host);
     if (sshLive && resolved.leased) {
@@ -3006,7 +3014,7 @@ function ensureSshTargetReady(selector: {
         return { target: resolved, woken: false, rolloverGrace: true };
       }
     }
-    if (resolved.agentId && process.env.CURSOR_API_KEY) {
+    if (resolved.agentId && hasApiKey) {
       const agentRes = yield* Effect.result(operations.getAgent(resolved.agentId));
       if (agentRes._tag === "Success" && agentRes.success.latestRunId) {
         const runRes = yield* Effect.result(operations.getRun(resolved.agentId, agentRes.success.latestRunId));
@@ -3360,8 +3368,7 @@ export function runDirtyWorktreeGate(options: {
   });
 }
 
-export function vmExec(options: VmExecOptions) {
-  return Effect.gen(function* () {
+export const vmExec = Effect.fn("vm.exec")(function* (options: VmExecOptions) {
     const config = yield* loadUserConfig();
     const { sshUser, sshUsers, explicitSshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
       resolveVmDefaults(config, { sshUser: options.sshUser, tailscaleTag: options.tailscaleTag }),
@@ -3510,8 +3517,7 @@ export function vmExec(options: VmExecOptions) {
       }));
     }
     return payload;
-  });
-}
+});
 
 export type VmSyncOptions = {
   readonly name?: string | undefined;
@@ -3555,8 +3561,7 @@ export function normalizePushSyncOperands(
   };
 }
 
-export function vmSync(options: VmSyncOptions) {
-  return Effect.gen(function* () {
+export const vmSync = Effect.fn("vm.sync")(function* (options: VmSyncOptions) {
     const config = yield* loadUserConfig();
     const { sshUser, sshUsers, explicitSshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
       resolveVmDefaults(config, { sshUser: options.sshUser, tailscaleTag: options.tailscaleTag }),
@@ -3600,7 +3605,7 @@ export function vmSync(options: VmSyncOptions) {
         : remotePath.startsWith("artifacts/")
           ? remotePath
           : undefined;
-      if (normalizedArtifact && process.env.CURSOR_API_KEY) {
+      if (normalizedArtifact && (yield* hasConfiguredCursorApiKey)) {
         const downloaded = yield* downloadArtifact(initialTarget.agentId, normalizedArtifact, resolve(localPath), options.artifactOptions ?? {});
         return {
           direction: "pull" as const,
@@ -3746,8 +3751,7 @@ export function vmSync(options: VmSyncOptions) {
       ...(!woken ? { tokensBurned: 0 } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
     };
-  });
-}
+});
 
 export type VmSshOptions = {
   readonly name?: string | undefined;
@@ -3869,8 +3873,10 @@ export type VmReconcileLifecycleHooks<RHook = never> = {
   }) => Effect.Effect<unknown, Fault, RHook>;
 };
 
-export function vmDownCore<RHook = never>(options: VmDownOptions, hooks: VmDownLifecycleHooks<RHook>) {
-  return Effect.gen(function* () {
+export const vmDownCore = Effect.fn("vm.down")(function* <RHook = never>(
+  options: VmDownOptions,
+  hooks: VmDownLifecycleHooks<RHook>,
+) {
     const config = yield* loadUserConfig();
     const { sshUser, sshUsers, explicitSshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
       resolveVmDefaults(config, { sshUser: options.sshUser, tailscaleTag: options.tailscaleTag }),
@@ -3895,7 +3901,7 @@ export function vmDownCore<RHook = never>(options: VmDownOptions, hooks: VmDownL
       connectTimeoutSeconds,
     }));
     const targetSshUser = explicitSshUser ? sshUser : (target.sshUser ?? sshUser);
-    const hasApiKey = Boolean(process.env.CURSOR_API_KEY);
+    const hasApiKey = yield* hasConfiguredCursorApiKey;
     if (artifactsRoot !== undefined && (!target.agentId || !hasApiKey)) {
       return yield* Effect.fail(new Fault({
         code: "INVALID_INPUT",
@@ -4088,8 +4094,7 @@ export function vmDownCore<RHook = never>(options: VmDownOptions, hooks: VmDownL
       ...(savedBundles.length > 0 ? { savedBundles } : {}),
       ...(revokedDelegationIds.length > 0 ? { revokedDelegationIds, cascadeReleasedChildCount } : {}),
     };
-  });
-}
+});
 
 const currentEpochSeconds = Effect.map(Clock.currentTimeMillis, (ms) => Math.floor(ms / 1000));
 
@@ -4160,9 +4165,10 @@ function isExecutableRegularFile(path: string): boolean {
 }
 
 export function resolveCallerKeyHelper(explicit?: string | undefined): string | undefined {
+  const fromEnv = Option.getOrUndefined(readCursorUseEnvSync().callerKeyHelper);
   const candidates = [
     explicit?.trim(),
-    process.env.CURSOR_USE_CALLER_KEY_HELPER?.trim(),
+    fromEnv,
     join(homedir(), ".local", "bin", "cursor-use-caller-key"),
     join(homedir(), ".local", "bin", `${["mag", "pie"].join("")}-caller-key`),
   ].filter((value): value is string => Boolean(value));
@@ -4193,7 +4199,7 @@ export function callerKeyGraceSeconds(ttlSec: number | undefined): number {
 }
 
 export type MintedCallerKey = {
-  readonly apiKey: string;
+  readonly apiKey: Redacted.Redacted<string>;
   readonly keyId: string;
   readonly expiresAt: string;
 };
@@ -4213,14 +4219,14 @@ export function mintCallerKey(helperPath: string, label: string, ttlSec: number,
         const expiresAt = typeof parsed.expiresAt === "string" && parsed.expiresAt.length > 0
           ? parsed.expiresAt
           : new Date((nowEpoch + ttl) * 1000).toISOString();
-        return { apiKey: parsed.apiKey, keyId, expiresAt };
+        return { apiKey: Redacted.make(parsed.apiKey), keyId, expiresAt };
       }
     } catch {
       // helper returned a raw key, not a JSON envelope
     }
   }
   return {
-    apiKey: text,
+    apiKey: Redacted.make(text),
     keyId: label,
     expiresAt: new Date((nowEpoch + ttl) * 1000).toISOString(),
   };
@@ -4229,11 +4235,18 @@ export function mintCallerKey(helperPath: string, label: string, ttlSec: number,
 export function installCallerKeyOnVm(input: {
   readonly host: string;
   readonly sshUser: string;
-  readonly apiKey: string;
+  readonly apiKey: SecretInput;
   readonly ephemeralRoot: string;
   readonly transport: typeof VmTransport.Service;
 }) {
-  const body = input.apiKey.endsWith("\n") ? input.apiKey : `${input.apiKey}\n`;
+  const rawApiKey = unwrapSecret(input.apiKey);
+  if (!rawApiKey) {
+    return Effect.fail(new Fault({
+      code: "CALLER_KEY_INSTALL_FAILED",
+      message: "Refusing to install an empty or wiped ephemeral caller key.",
+    }));
+  }
+  const body = rawApiKey.endsWith("\n") ? rawApiKey : `${rawApiKey}\n`;
   return input.transport.sshExec({
     host: input.host,
     user: input.sshUser,
@@ -4361,8 +4374,7 @@ export function upsertDelegatedMasterPin(input: {
   });
 }
 
-export function vmPin(options: VmPinOptions = {}) {
-  return Effect.gen(function* () {
+export const vmPin = Effect.fn("vm.pin")(function* (options: VmPinOptions = {}) {
     const validName = options.name !== undefined ? yield* validateVmName(options.name) : undefined;
     const config = yield* loadUserConfig();
     const ttlSeconds = options.ttlSeconds ?? 3600;
@@ -4508,8 +4520,7 @@ export function vmPin(options: VmPinOptions = {}) {
       ...(hotExtended ? { tokensBurned: 0 } : {}),
       ...(expiresAtEpoch !== undefined ? { expiresAtEpoch, remainingSeconds } : {}),
     };
-  });
-}
+});
 
 export type VmUnpinOptions = {
   readonly name?: string | undefined;
@@ -4519,8 +4530,7 @@ export type VmUnpinOptions = {
   readonly reason?: string | undefined;
 };
 
-export function vmUnpin(options: VmUnpinOptions = {}) {
-  return Effect.gen(function* () {
+export const vmUnpin = Effect.fn("vm.unpin")(function* (options: VmUnpinOptions = {}) {
     const validName = options.name !== undefined ? yield* validateVmName(options.name) : undefined;
     yield* operations.validate(() => {
       const selectorCount = [
@@ -4592,8 +4602,7 @@ export function vmUnpin(options: VmUnpinOptions = {}) {
       }));
     }
     return formatResult(yield* store.unpin({ agentId: activePins[0]!.agentId, reason }));
-  });
-}
+});
 
 export type VmReconcileAction =
   | "healthy"
@@ -4817,13 +4826,19 @@ function rotatePinnedCallerKey(input: {
     }));
     if (minted._tag === "Failure") return;
     const ephem = working.delegationEphemeralRoot ?? "/dev/shm/cursor-slot";
-    const installed = yield* Effect.result(installCallerKeyOnVm({
-      host: working.host,
-      sshUser: working.sshUser,
-      apiKey: minted.success.apiKey,
-      ephemeralRoot: ephem,
-      transport: input.transport,
-    }));
+    const installed = yield* Effect.result(
+      installCallerKeyOnVm({
+        host: working.host,
+        sshUser: working.sshUser,
+        apiKey: minted.success.apiKey,
+        ephemeralRoot: ephem,
+        transport: input.transport,
+      }).pipe(
+        Effect.ensuring(Effect.sync(() => {
+          Redacted.wipeUnsafe(minted.success.apiKey);
+        })),
+      ),
+    );
     if (installed._tag === "Failure" || installed.success.exitCode !== 0) return;
     const previous = working.callerKeyActiveLabel;
     const graceSec = callerKeyGraceSeconds(working.callerKeyTtlSeconds);
@@ -4837,8 +4852,10 @@ function rotatePinnedCallerKey(input: {
   });
 }
 
-export function vmReconcileCore<RHook = never>(options: VmReconcileOptions = {}, hooks: VmReconcileLifecycleHooks<RHook>) {
-  return Effect.gen(function* () {
+export const vmReconcileCore = Effect.fn("vm.reconcile")(function* <RHook = never>(
+  options: VmReconcileOptions = {},
+  hooks: VmReconcileLifecycleHooks<RHook>,
+) {
     const filterName = options.name !== undefined ? yield* validateVmName(options.name) : undefined;
     const concurrency = options.concurrency ?? 5;
     const config = yield* loadUserConfig();
@@ -5059,7 +5076,7 @@ export function vmReconcileCore<RHook = never>(options: VmReconcileOptions = {},
             }
           }
         }
-        const shouldVerifyCloudRun = Boolean(process.env.CURSOR_API_KEY)
+        const shouldVerifyCloudRun = (yield* hasConfiguredCursorApiKey)
           && (
             (!sshVm && Boolean(pin.host))
             || Boolean(
@@ -5428,5 +5445,4 @@ export function vmReconcileCore<RHook = never>(options: VmReconcileOptions = {},
     }
 
     return summary;
-  });
-}
+});

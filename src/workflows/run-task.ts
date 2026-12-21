@@ -52,8 +52,7 @@ export function previewRunTask(input: RunTaskInput) {
   };
 }
 
-export function runTask(input: RunTaskInput) {
-  return Effect.gen(function* () {
+export const runTask = Effect.fn("workflows.runTask")(function* (input: RunTaskInput) {
     const artifactsRoot = input.pullArtifactsDir !== undefined
       ? yield* validate(() => prepareArtifactsRoot(input.pullArtifactsDir!))
       : undefined;
@@ -77,7 +76,7 @@ export function runTask(input: RunTaskInput) {
         parentTtlSeconds: input.timeoutSeconds ?? 900,
       });
       delegationInfo = minted.info;
-      const envSetup = buildDelegationEnvSnippetForPrompt(minted.rawToken, dlgSpec.endpoint);
+      const envSetup = buildDelegationEnvSnippetForPrompt(minted.token, dlgSpec.endpoint);
       effectiveLaunch = {
         ...input.launch,
         prompt: `${input.launch.prompt}\n\nTo use delegated pool capacity (zero CURSOR_API_KEY), run:\n\`\`\`bash\n${envSetup}\n\`\`\``,
@@ -171,5 +170,4 @@ export function runTask(input: RunTaskInput) {
       executionSucceeded: summary.executionSucceeded,
       taskAccepted: !summary.emptyResult,
     };
-  });
-}
+});

@@ -65,11 +65,14 @@ export function resolveSafeArtifactOutput(rootDir: string, artifactPath: string)
   return destination;
 }
 
-export function downloadArtifact(agentId: string, artifactPath: string, output: string, options: DownloadOptions = {}) {
-  return Effect.gen(function* () {
+export const downloadArtifact = Effect.fn("artifacts.download")(function* (
+  agentId: string,
+  artifactPath: string,
+  output: string,
+  options: DownloadOptions = {},
+) {
     const signed = yield* artifacts(agentId, artifactPath);
     if (!("url" in signed) || typeof signed.url !== "string") return yield* Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: "Missing artifact URL." }));
     const downloader = yield* ArtifactDownloader;
     return { agentId, artifactPath, ...(yield* downloader.download(signed.url, output, options)) };
-  });
-}
+});

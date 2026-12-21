@@ -2,9 +2,10 @@ import { vmDown } from "./vm-lifecycle.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { Clock, Effect } from "effect";
+import { Clock, Effect, Option } from "effect";
 import type { DownloadOptions } from "../modules/artifacts/download.ts";
 import { loadUserConfig } from "../platform/config.ts";
+import { hasConfiguredCursorApiKey, loadCursorUseEnv } from "../platform/env-config.ts";
 import { assertInput, Fault } from "../kernel/errors.ts";
 import * as operations from "../modules/agents/operations.ts";
 import { ReceiptStore, type Receipt, type VmPin } from "../platform/receipts.ts";
@@ -151,8 +152,7 @@ export type VmClusterShardItem = {
   readonly error?: string | undefined;
 };
 
-export function vmClusterUp(options: VmClusterUpOptions) {
-  return Effect.gen(function* () {
+export const vmClusterUp = Effect.fn("vmCluster.up")(function* (options: VmClusterUpOptions) {
     const config = yield* loadUserConfig();
     const concurrency = options.concurrency ?? 5;
     const extraLabels = options.labels && options.labels.length > 0
@@ -498,8 +498,7 @@ export function vmClusterUp(options: VmClusterUpOptions) {
     }
 
     return summary;
-  });
-}
+});
 
 export type VmClusterExecOptions = {
   readonly prefix?: string | undefined;
@@ -516,8 +515,7 @@ export type VmClusterExecOptions = {
   readonly stdinFile?: string | undefined;
 };
 
-export function vmClusterExec(options: VmClusterExecOptions) {
-  return Effect.gen(function* () {
+export const vmClusterExec = Effect.fn("vmCluster.exec")(function* (options: VmClusterExecOptions) {
     const config = yield* loadUserConfig();
     const concurrency = options.concurrency ?? 8;
     const timeoutSeconds = options.timeoutSeconds ?? 600;
@@ -593,7 +591,7 @@ export function vmClusterExec(options: VmClusterExecOptions) {
           woken: false,
         };
       }
-      if (vm.agentId && process.env.CURSOR_API_KEY) {
+      if (vm.agentId && (yield* hasConfiguredCursorApiKey)) {
         const woken = yield* vmUp({
           agentId: vm.agentId,
           ...(options.sshUser !== undefined ? { sshUser: options.sshUser } : {}),
@@ -728,8 +726,7 @@ export function vmClusterExec(options: VmClusterExecOptions) {
     }
 
     return summary;
-  });
-}
+});
 
 export type VmClusterDownOptions = {
   readonly prefix?: string | undefined;
@@ -758,8 +755,7 @@ function readSelfAgentIdFile(): string | undefined {
   }
 }
 
-export function vmClusterDown(options: VmClusterDownOptions) {
-  return Effect.gen(function* () {
+export const vmClusterDown = Effect.fn("vmCluster.down")(function* (options: VmClusterDownOptions) {
     const config = yield* loadUserConfig();
     const concurrency = options.concurrency ?? 6;
     const requiredLabels = options.labels && options.labels.length > 0
@@ -871,7 +867,9 @@ export function vmClusterDown(options: VmClusterDownOptions) {
       });
     }
 
-    const effectiveExcludeSelf = options.excludeSelfAgentId ?? process.env.CURSOR_AGENT_ID ?? readSelfAgentIdFile();
+    const envCfg = yield* loadCursorUseEnv;
+    const effectiveExcludeSelf =
+      options.excludeSelfAgentId ?? Option.getOrUndefined(envCfg.agentId) ?? readSelfAgentIdFile();
     let skippedSelfAgentId: string | undefined;
 
     const targets = [...targetMap.values()]
@@ -994,5 +992,4 @@ export function vmClusterDown(options: VmClusterDownOptions) {
     }
 
     return summary;
-  });
-}
+});

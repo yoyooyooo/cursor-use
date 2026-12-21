@@ -1,4 +1,27 @@
-import { Data, Effect } from "effect";
+import { Data, Effect, Redacted } from "effect";
+
+export type SecretInput = string | Redacted.Redacted<string> | undefined;
+
+export function unwrapSecret(secret: SecretInput): string | undefined {
+  if (secret === undefined) return undefined;
+  if (Redacted.isRedacted(secret)) {
+    try {
+      const raw = Redacted.value(secret);
+      return raw.length > 0 ? raw : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return secret.length > 0 ? secret : undefined;
+}
+
+export function toRedactedSecret(secret: SecretInput): Redacted.Redacted<string> | undefined {
+  if (secret === undefined) return undefined;
+  if (Redacted.isRedacted(secret)) {
+    return unwrapSecret(secret) !== undefined ? secret : undefined;
+  }
+  return secret.length > 0 ? Redacted.make(secret) : undefined;
+}
 
 export type FaultFields = {
   readonly code: string;
@@ -24,8 +47,9 @@ export function updateFault(error: Fault, patch: Partial<FaultFields>): Fault {
   });
 }
 
-export function redact(text: string, key = process.env.CURSOR_API_KEY): string {
-  return key ? text.split(key).join("[REDACTED]") : text;
+export function redact(text: string, key: SecretInput = process.env.CURSOR_API_KEY): string {
+  const raw = unwrapSecret(key);
+  return raw ? text.split(raw).join("[REDACTED]") : text;
 }
 
 export function validate<A>(thunk: () => A): Effect.Effect<A, Fault> {

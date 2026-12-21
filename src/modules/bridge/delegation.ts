@@ -5,9 +5,10 @@ import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, rea
 import { createConnection, createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
-import { Context, Effect, Exit, FiberMap, Latch, Layer, Option, Schedule, Stream, SynchronizedRef } from "effect";
+import { Context, Effect, Exit, FiberMap, Latch, Layer, Option, Redacted, Schedule, Stream, SynchronizedRef } from "effect";
 import { Ndjson } from "effect/encoding";
-import { assertInput, Fault, redact } from "../../kernel/errors.ts";
+import { assertInput, Fault, redact, type SecretInput, unwrapSecret } from "../../kernel/errors.ts";
+import { loadCursorUseEnv } from "../../platform/env-config.ts";
 import { defaultStateDir } from "../../platform/quota.ts";
 import { resolveStateDbTarget, StateDb, type StateDbService } from "../../platform/sqlite.ts";
 import { runScopedCommand } from "../../platform/subprocess.ts";
@@ -59,7 +60,13 @@ export type DelegationPublicInfo = {
 export type MintedDelegation = {
   readonly info: DelegationPublicInfo;
   readonly rawToken: string;
+  readonly token: Redacted.Redacted<string>;
   readonly ownerId: string;
+  readonly toJSON?: () => {
+    readonly info: DelegationPublicInfo;
+    readonly token: Redacted.Redacted<string>;
+    readonly ownerId: string;
+  };
 };
 
 export type PoolRpcRequest = {
@@ -660,16 +667,20 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
       const saved = rowToDelegation(
         db.query<DelegationRow, [string]>("SELECT * FROM pool_delegations WHERE delegation_id = ?").get(delegationId)!,
       );
+      const info = toDelegationPublicInfo(saved, input.endpoint);
+      const token = Redacted.make(rawToken);
       return {
-        info: toDelegationPublicInfo(saved, input.endpoint),
+        info,
         rawToken,
+        token,
         ownerId,
+        toJSON: () => ({ info, token, ownerId }),
       };
     }).immediate()),
 
-    authenticateAndSlide: (rawToken: string, nowMs = Date.now()): Effect.Effect<PoolDelegationRecord, Fault> =>
+    authenticateAndSlide: (rawToken: SecretInput, nowMs = Date.now()): Effect.Effect<PoolDelegationRecord, Fault> =>
       using((db) => db.transaction(() => {
-        const trimmed = rawToken.trim();
+        const trimmed = (unwrapSecret(rawToken) ?? "").trim();
         if (!trimmed || !trimmed.startsWith(DELEGATION_TOKEN_PREFIX)) {
           throw new Fault({
             code: "POOL_DELEGATION_UNAUTHORIZED",
@@ -989,13 +1000,14 @@ export function buildDelegationEndpointHealScript(ephemeralRoot: string, endpoin
 }
 
 export function buildPoolDelegationInjectScript(options: {
-  readonly rawToken: string;
+  readonly rawToken: SecretInput;
   readonly endpoint: string;
   readonly ephemeralRoot?: string | undefined;
   readonly startHeartbeat?: boolean | undefined;
   readonly heartbeatIntervalSeconds?: number | undefined;
   readonly watchPid?: number | undefined;
 }): string {
+  const tokenValue = unwrapSecret(options.rawToken) ?? "";
   const ephemExpr = options.ephemeralRoot
     ? shellQuoteDelegation(options.ephemeralRoot)
     : `"\${CURSOR_USE_EPHEM_ROOT:-/dev/shm/cursor-slot}"`;
@@ -1013,7 +1025,7 @@ export function buildPoolDelegationInjectScript(options: {
     'TMP_FILE="${ENV_FILE}.tmp.$$"',
     "{",
     "  printf 'unset CURSOR_API_KEY\\n'",
-    `  printf 'export CURSOR_USE_POOL_TOKEN=%s\\n' ${shellQuoteDelegation(options.rawToken)}`,
+    `  printf 'export CURSOR_USE_POOL_TOKEN=%s\\n' ${shellQuoteDelegation(tokenValue)}`,
     `  printf 'export CURSOR_USE_POOL_ENDPOINT=%s\\n' ${shellQuoteDelegation(options.endpoint)}`,
     "  printf 'export CURSOR_USE_POOL_ENV_FILE=%s\\n' \"$ENV_FILE\"",
     '} > "$TMP_FILE"',
@@ -1802,14 +1814,15 @@ export function servePoolStdio<R = never>(
   });
 }
 
-export function buildDelegationEnvSnippetForPrompt(rawToken: string, endpoint: string): string {
+export function buildDelegationEnvSnippetForPrompt(rawToken: SecretInput, endpoint: string): string {
+  const tokenValue = unwrapSecret(rawToken) ?? "";
   return [
     "umask 077",
     `DELEG_ENV="\${CURSOR_USE_EPHEM_ROOT:-/tmp/cursor-use-delegation}/pool-delegation.env"`,
     'mkdir -p -m 0700 "$(dirname "$DELEG_ENV")"',
     "{",
     "  printf 'unset CURSOR_API_KEY\\n'",
-    `  printf 'export CURSOR_USE_POOL_TOKEN=%s\\n' ${shellQuoteDelegation(rawToken)}`,
+    `  printf 'export CURSOR_USE_POOL_TOKEN=%s\\n' ${shellQuoteDelegation(tokenValue)}`,
     `  printf 'export CURSOR_USE_POOL_ENDPOINT=%s\\n' ${shellQuoteDelegation(endpoint)}`,
     "  printf 'export CURSOR_USE_POOL_ENV_FILE=%s\\n' \"$DELEG_ENV\"",
     '} > "$DELEG_ENV"',
@@ -2227,7 +2240,8 @@ export function servePoolReverseBridge<R = never>(
       }
 
       const { localPort } = listenResult.success;
-      const sshBin = options.sshBin ?? process.env.CURSOR_USE_SSH_BIN ?? "ssh";
+      const envCfg = yield* loadCursorUseEnv;
+      const sshBin = options.sshBin ?? envCfg.sshBin;
 
       const terminateChild = (child: ChildProcess) => {
         if (child.exitCode !== null) return;

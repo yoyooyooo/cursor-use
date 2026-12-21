@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { Context, Effect, Layer, Schedule, Scope, Semaphore, SynchronizedRef } from "effect";
+import { loadCursorUseEnv, readCursorUseEnvSync } from "./env-config.ts";
 import { Fault } from "../kernel/errors.ts";
 
 const STATE_DB_BRAND = Symbol.for("cursor-use/StateDbInstance");
@@ -35,8 +35,7 @@ export function isStateDb(value: unknown): value is StateDbService {
 export function resolveDefaultStateDir(explicit?: string | undefined): string {
   const trimmed = explicit?.trim();
   if (trimmed) return trimmed;
-  const fromEnv = process.env.CURSOR_USE_STATE_DIR?.trim();
-  return fromEnv || join(homedir(), ".local", "state", "cursor-use");
+  return readCursorUseEnvSync().stateDir;
 }
 
 export function toSqliteFault(error: unknown, message: string): Fault {
@@ -177,7 +176,8 @@ export function makeScopedFileStateDbLayer(
     StateDb,
     Effect.gen(function* () {
       const layerScope = yield* Effect.scope;
-      const effectiveDir = resolveDefaultStateDir(explicitDirectory);
+      const envCfg = yield* loadCursorUseEnv;
+      const effectiveDir = explicitDirectory?.trim() || envCfg.stateDir;
       const effectiveDbPath = join(effectiveDir, "state.sqlite");
       const handleRef = yield* SynchronizedRef.make<Database | undefined>(undefined);
 

@@ -22,6 +22,7 @@ import { ReceiptStore } from "../src/platform/receipts.ts";
 import { traceEvents } from "../src/platform/trace.ts";
 import { vmReconcile } from "../src/workflows/vm-lifecycle.ts";
 import { JobStore } from "../src/workflows/job.ts";
+import { driveWithTestClock } from "./helpers/virtual-clock.ts";
 
 const silentVmTransport: typeof VmTransport.Service = {
   tailscalePeers: () => Effect.succeed([]),
@@ -448,8 +449,11 @@ describe("Wave 3B: StateDb resource gate, Context.Service/Layer DI, and structur
               return yield* transport.sshExec(opts);
             }),
         };
-        return yield* vmReconcile({ concurrency: 3, tailscaleTag: "tag:cursor-vm" }).pipe(
-          Effect.provideService(VmTransport, gatedTransport),
+        return yield* driveWithTestClock(
+          vmReconcile({ concurrency: 3, tailscaleTag: "tag:cursor-vm" }).pipe(
+            Effect.provideService(VmTransport, gatedTransport),
+          ),
+          { initialTimeMs: nowSec * 1000, stepMs: 25 },
         );
       }).pipe(Effect.provide(layer)),
     );
