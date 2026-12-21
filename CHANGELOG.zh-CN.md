@@ -6,6 +6,7 @@
 
 ## Unreleased
 
+- 将 HTTP 传输、SSE/NDJSON 流式管道与子进程托管收编至 `effect@4.2.1` 原生原语（`effect/http` `HttpClient.withScope` + `FetchHttpClient` + 严守付费 POST 零重试红线的声明式 `Schedule`、`effect/encoding` `Sse` / `Ndjson` 有界流式编解码，以及 `effect/process` `ChildProcess` + `ChildProcessSpawner` 作用域化子进程生命周期与 Fiber 中断阶梯清理）。
 - 将 `src/host/cli` 深度原生化为 `effect/cli` 4.2.1 声明式组合子架构（`Flag.Literals` 封闭枚举、有界整数/人性化时长/受限文件与 JSON Flag 组合子、`Flag.withAlias` 与 `Command.withAlias("ls")`、`CURSOR_USE_COMPACT` / `CURSOR_USE_HOST` / `CURSOR_USE_POOL_ENDPOINT` 的 `Flag.withFallbackConfig`、`GlobalFlag.Setting` 与 `--completions <shell>`、`CommandSpec` 技能零漂移契约自省以及基于 `Command.runWith` + `Stdio.layerTest` 的进程内快速单测）。
 - 将 `src/` 重组为严格五层单向无环依赖拓扑（`host -> workflows -> modules -> platform -> kernel`），彻底破除 `operations <-> pool <-> vm <-> run-task` 循环依赖簇并新增 `test/architecture-dag.test.ts` 架构门禁单测。
 - 将 `effect`、`@effect/platform-bun` 与 `@effect/platform-node-shared` 升级至稳定版 `4.2.1`（收敛至 `effect/cli` 与 `CliOutput.Presenter`、`effect/encoding` `Sse`、`Schema.StructWithRest` 前向兼容响应解码，并同步零外部依赖核心下的 `THIRD_PARTY_NOTICES.md`）。

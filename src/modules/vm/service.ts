@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
-import { Clock, Context, Deferred, Effect, Fiber, Layer, Stream } from "effect";
+import { Clock, Context, Deferred, Effect, Fiber, Layer, Option, Stdio, Stream } from "effect";
 import { ArtifactDownloader, downloadArtifact, prepareArtifactsRoot, resolveSafeArtifactOutput, type DownloadOptions, type DownloadReceipt } from "../artifacts/download.ts";
 import { loadUserConfig, SSH_USER_RE, tryLoadUserConfigSync, validateSshUser, validateTailscaleTag, type UserConfig } from "../../platform/config.ts";
 import { resolveEnvironmentCapabilities } from "../env/environments.ts";
@@ -11,6 +11,7 @@ import { assertInput, Fault, validateAgentId } from "../../kernel/errors.ts";
 import * as operations from "../agents/operations.ts";
 import { ReceiptStore, type Receipt, type ReceiptVm, type VmPin } from "../../platform/receipts.ts";
 import { defaultStateDir } from "../../platform/quota.ts";
+import { runInteractiveCommand, runScopedCommand } from "../../platform/subprocess.ts";
 import {
   assertDelegatedLinuxMaster,
   buildDelegationEndpointHealScript,
@@ -585,6 +586,34 @@ export function resolveVmExecStdin(options: {
     yield* operations.validate(() => {
       assertInput(!stdinIsTty, "--stdin requires piped or redirected standard input (stdin is a TTY).");
     });
+    const stdioOpt = yield* Effect.serviceOption(Stdio.Stdio);
+    if (Option.isSome(stdioOpt)) {
+      const chunks: Array<Uint8Array> = [];
+      let total = 0;
+      yield* Stream.runForEach(stdioOpt.value.stdin, (chunk) =>
+        Effect.suspend(() => {
+          total += chunk.byteLength;
+          if (total > MAX_VM_EXEC_STDIN_BYTES) {
+            return Effect.fail(
+              new Fault({
+                code: "INVALID_INPUT",
+                message: `Standard input exceeds maximum allowed size (${MAX_VM_EXEC_STDIN_BYTES} bytes).`,
+              }),
+            );
+          }
+          chunks.push(chunk);
+          return Effect.void;
+        }),
+      ).pipe(
+        Effect.mapError((err) =>
+          err instanceof Fault
+            ? err
+            : new Fault({ code: "INVALID_INPUT", message: "Failed to read standard input." }),
+        ),
+      );
+      const merged = Buffer.concat(chunks, total);
+      return new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength);
+    }
     return yield* Effect.tryPromise({
       try: async () => {
         const chunks: Buffer[] = [];
@@ -608,83 +637,6 @@ export function resolveVmExecStdin(options: {
         : new Fault({ code: "INVALID_INPUT", message: "Failed to read standard input." }),
     });
   });
-}
-
-async function runSubprocess(
-  argv: ReadonlyArray<string>,
-  options: {
-    timeoutMs?: number | undefined;
-    streamRaw?: boolean | undefined;
-    stdin?: Uint8Array | undefined;
-  } = {},
-): Promise<ExecResult> {
-  const child = Bun.spawn([...argv], {
-    stdin: options.stdin ?? "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  let timedOut = false;
-  let killTimer: ReturnType<typeof setTimeout> | undefined;
-  let hardReject: ((err: Fault) => void) | undefined;
-  const hardDeadlinePromise = new Promise<never>((_, reject) => {
-    hardReject = reject;
-  });
-  const timer = options.timeoutMs
-    ? setTimeout(() => {
-        timedOut = true;
-        try { child.kill(); } catch { /* ignore */ }
-        killTimer = setTimeout(() => {
-          try { child.kill(9); } catch { /* ignore */ }
-          hardReject?.(new Fault({ code: "WAIT_TIMEOUT", message: "Local command execution timed out." }));
-        }, 1_500);
-      }, options.timeoutMs)
-    : undefined;
-
-  const readAndMirror = async (
-    readable: ReadableStream<Uint8Array> | null,
-    mirror?: NodeJS.WriteStream,
-  ): Promise<string> => {
-    if (!readable) return "";
-    const reader = readable.getReader();
-    const decoder = new TextDecoder();
-    let out = "";
-    try {
-      while (true) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        if (mirror) mirror.write(chunk.value);
-        out += decoder.decode(chunk.value, { stream: true });
-        if (out.length > 16 * 1024 * 1024) {
-          throw new Fault({ code: "VM_OUTPUT_TOO_LARGE", message: "VM command output exceeded 16 MiB." });
-        }
-      }
-      out += decoder.decode();
-      return out;
-    } finally {
-      reader.releaseLock();
-    }
-  };
-
-  try {
-    const [exitCode, stdout, stderr] = await Promise.race([
-      Promise.all([
-        child.exited,
-        readAndMirror(child.stdout, options.streamRaw ? process.stdout : undefined),
-        readAndMirror(child.stderr, options.streamRaw ? process.stderr : undefined),
-      ]),
-      ...(options.timeoutMs ? [hardDeadlinePromise] : []),
-    ]);
-    if (timedOut) {
-      throw new Fault({ code: "WAIT_TIMEOUT", message: "Local command execution timed out." });
-    }
-    return { exitCode, stdout, stderr };
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (killTimer) clearTimeout(killTimer);
-    if (child.exitCode === null) {
-      try { child.kill(9); } catch { /* ignore */ }
-    }
-  }
 }
 
 function parseTailscaleStatusJson(raw: string): ReadonlyArray<TailscalePeer> {
@@ -716,15 +668,16 @@ function parseTailscaleStatusJson(raw: string): ReadonlyArray<TailscalePeer> {
 
 export function makeVmTransport(): typeof VmTransport.Service {
   return {
-    tailscalePeers: () => Effect.tryPromise({
-      try: async () => {
+    tailscalePeers: () =>
+      Effect.gen(function* () {
         if (!Bun.which("tailscale")) return [];
-        const res = await runSubprocess(["tailscale", "status", "--json"], { timeoutMs: 5_000 });
+        const res = yield* runScopedCommand(["tailscale", "status", "--json"], { timeoutMs: 5_000 });
         if (res.exitCode !== 0) return [];
-        return parseTailscaleStatusJson(res.stdout);
-      },
-      catch: () => [] as ReadonlyArray<TailscalePeer>,
-    }).pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<TailscalePeer>)),
+        return yield* Effect.try({
+          try: () => parseTailscaleStatusJson(res.stdout),
+          catch: () => [] as ReadonlyArray<TailscalePeer>,
+        });
+      }).pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<TailscalePeer>)),
 
     hasLocalBinary: (binary) => Effect.sync(() => Boolean(Bun.which(binary))),
 
@@ -743,40 +696,33 @@ export function makeVmTransport(): typeof VmTransport.Service {
           validateVmHost(host);
           validateSshUser(user);
         });
-        return yield* Effect.tryPromise({
-          try: async () => {
-            const stdinFlags = stdin === undefined ? ["-n"] : [];
-            const muxArgs = resolveSafeSshMuxArgs();
-            const tearDownStaleMux = async () => {
-              if (muxArgs.length === 0) return;
-              await runSubprocess(["ssh", ...muxArgs, "-O", "exit", `${user}@${host}`], { timeoutMs: 1_500 }).catch(
-                () => undefined,
-              );
-            };
-            if (disableMux) {
-              await tearDownStaleMux();
-              return await runSubprocess(
-                ["ssh", ...stdinFlags, ...sshBaseArgs(connectTimeoutSeconds, { disableMux: true }), `${user}@${host}`, remoteCommand],
-                { timeoutMs: timeoutSeconds * 1000, streamRaw, stdin },
-              );
-            }
-            const first = await runSubprocess(
-              ["ssh", ...stdinFlags, ...sshBaseArgs(connectTimeoutSeconds), `${user}@${host}`, remoteCommand],
-              { timeoutMs: timeoutSeconds * 1000, streamRaw, stdin },
-            );
-            if (muxArgs.length > 0 && first.exitCode === 255 && /ControlSocket|mux_client|ControlPath/i.test(first.stderr)) {
-              await tearDownStaleMux();
-              return await runSubprocess(
-                ["ssh", ...stdinFlags, ...sshBaseArgs(connectTimeoutSeconds, { disableMux: true }), `${user}@${host}`, remoteCommand],
-                { timeoutMs: timeoutSeconds * 1000, streamRaw, stdin },
-              );
-            }
-            return first;
-          },
-          catch: (error) => error instanceof Fault
-            ? error
-            : new Fault({ code: "VM_SSH_ERROR", message: "Failed to execute SSH command." }),
-        });
+        const stdinFlags = stdin === undefined ? ["-n"] : [];
+        const muxArgs = resolveSafeSshMuxArgs();
+        const tearDownStaleMux = muxArgs.length === 0
+          ? Effect.void
+          : runScopedCommand(["ssh", ...muxArgs, "-O", "exit", `${user}@${host}`], { timeoutMs: 1_500 }).pipe(Effect.ignore);
+        const runSsh = (noMux: boolean) =>
+          runScopedCommand(
+            ["ssh", ...stdinFlags, ...sshBaseArgs(connectTimeoutSeconds, { disableMux: noMux }), `${user}@${host}`, remoteCommand],
+            {
+              timeoutMs: timeoutSeconds * 1000,
+              streamRaw,
+              stdin,
+              errorCode: "VM_SSH_ERROR",
+              errorMessage: "Failed to execute SSH command.",
+            },
+          );
+
+        if (disableMux) {
+          yield* tearDownStaleMux;
+          return yield* runSsh(true);
+        }
+        const first = yield* runSsh(false);
+        if (muxArgs.length > 0 && first.exitCode === 255 && /ControlSocket|mux_client|ControlPath/i.test(first.stderr)) {
+          yield* tearDownStaleMux;
+          return yield* runSsh(true);
+        }
+        return first;
       }),
 
     sshInteractive: ({ host, user, connectTimeoutSeconds = 5 }) =>
@@ -785,75 +731,78 @@ export function makeVmTransport(): typeof VmTransport.Service {
           validateVmHost(host);
           validateSshUser(user);
         });
-        return yield* Effect.tryPromise({
-          try: async () => {
-            const child = Bun.spawn(
-              [
-                "ssh",
-                "-o", "StrictHostKeyChecking=accept-new",
-                "-o", `ConnectTimeout=${connectTimeoutSeconds}`,
-                `${user}@${host}`,
-              ],
-              { stdin: "inherit", stdout: "inherit", stderr: "inherit" },
-            );
-            return await child.exited;
-          },
-          catch: () => new Fault({ code: "VM_SSH_ERROR", message: "Interactive SSH session failed." }),
-        });
+        return yield* runInteractiveCommand(
+          [
+            "ssh",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", `ConnectTimeout=${connectTimeoutSeconds}`,
+            `${user}@${host}`,
+          ],
+          "VM_SSH_ERROR",
+          "Interactive SSH session failed.",
+        );
       }),
 
     rsyncTransfer: ({ source, destination, connectTimeoutSeconds = 8, deleteExtraneous = false, disableMux = false }) =>
-      Effect.tryPromise({
-        try: async () => {
-          if (disableMux) {
-            const muxArgs = resolveSafeSshMuxArgs();
-            const remoteMatch = [source, destination]
-              .map((op) => op.match(/^([A-Za-z_][A-Za-z0-9._-]{0,63}@[A-Za-z0-9.:-]+):/))
-              .find((m) => m !== null);
-            if (muxArgs.length > 0 && remoteMatch?.[1]) {
-              await runSubprocess(["ssh", ...muxArgs, "-O", "exit", remoteMatch[1]], { timeoutMs: 1_500 }).catch(
-                () => undefined,
-              );
-            }
+      Effect.gen(function* () {
+        if (disableMux) {
+          const muxArgs = resolveSafeSshMuxArgs();
+          const remoteMatch = [source, destination]
+            .map((op) => op.match(/^([A-Za-z_][A-Za-z0-9._-]{0,63}@[A-Za-z0-9.:-]+):/))
+            .find((m) => m !== null);
+          if (muxArgs.length > 0 && remoteMatch?.[1]) {
+            yield* runScopedCommand(["ssh", ...muxArgs, "-O", "exit", remoteMatch[1]], { timeoutMs: 1_500 }).pipe(
+              Effect.ignore,
+            );
           }
-          return await runSubprocess(
-            [
-              "rsync",
-              "-az",
-              "--partial",
-              ...(deleteExtraneous ? ["--delete"] : []),
-              "-e",
-              (() => { const a = ["ssh", ...sshBaseArgs(connectTimeoutSeconds, { disableMux })]; if (!a.every((x) => /^[A-Za-z0-9._/%:=-]+$/.test(x))) throw new Error("Unsafe SSH transport option token for rsync -e."); return a.join(" "); })(),
-              "--",
-              source,
-              destination,
-            ],
-            { timeoutMs: 600_000 },
-          );
-        },
-        catch: (error) => error instanceof Fault
-          ? error
-          : new Fault({ code: "VM_SYNC_ERROR", message: "rsync transfer failed." }),
-      }),
-
-    scpTransfer: ({ source, destination, connectTimeoutSeconds = 5 }) =>
-      Effect.tryPromise({
-        try: () => runSubprocess(
+        }
+        const rshCmd = yield* Effect.try({
+          try: () => {
+            const a = ["ssh", ...sshBaseArgs(connectTimeoutSeconds, { disableMux })];
+            if (!a.every((x) => /^[A-Za-z0-9._/%:=-]+$/.test(x))) {
+              throw new Error("Unsafe SSH transport option token for rsync -e.");
+            }
+            return a.join(" ");
+          },
+          catch: () => new Fault({ code: "VM_SYNC_ERROR", message: "rsync transfer failed." }),
+        });
+        return yield* runScopedCommand(
           [
-            "scp",
-            "-r",
-            "-p",
-            ...sshBaseArgs(connectTimeoutSeconds),
+            "rsync",
+            "-az",
+            "--partial",
+            ...(deleteExtraneous ? ["--delete"] : []),
+            "-e",
+            rshCmd,
             "--",
             source,
             destination,
           ],
-          { timeoutMs: 600_000 },
-        ),
-        catch: (error) => error instanceof Fault
-          ? error
-          : new Fault({ code: "VM_SYNC_ERROR", message: "scp transfer failed." }),
+          {
+            timeoutMs: 600_000,
+            errorCode: "VM_SYNC_ERROR",
+            errorMessage: "rsync transfer failed.",
+          },
+        );
       }),
+
+    scpTransfer: ({ source, destination, connectTimeoutSeconds = 5 }) =>
+      runScopedCommand(
+        [
+          "scp",
+          "-r",
+          "-p",
+          ...sshBaseArgs(connectTimeoutSeconds),
+          "--",
+          source,
+          destination,
+        ],
+        {
+          timeoutMs: 600_000,
+          errorCode: "VM_SYNC_ERROR",
+          errorMessage: "scp transfer failed.",
+        },
+      ),
 
     isInteractiveTty: () => Boolean(process.stdin.isTTY && process.stdout.isTTY),
   };

@@ -5,9 +5,11 @@ import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, rea
 import { createConnection, createServer, type AddressInfo } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
-import { Effect, Schedule } from "effect";
+import { Effect, Schedule, Stream } from "effect";
+import { Ndjson } from "effect/encoding";
 import { assertInput, Fault, redact } from "../../kernel/errors.ts";
 import { defaultStateDir } from "../../platform/quota.ts";
+import { runScopedCommand } from "../../platform/subprocess.ts";
 import { recordLifecycleEventBestEffort } from "../../platform/trace.ts";
 
 export const POOL_RPC_SCHEMA = "cursor-use.pool.rpc.v1" as const;
@@ -1149,55 +1151,34 @@ export function callDelegatedPoolRpc<R = never>(input: {
     } else {
       const { args } = buildSshArgsForEndpoint(input.endpoint);
       const timeoutMs = input.timeoutMs ?? 300_000;
-      rawResp = yield* Effect.tryPromise({
-        try: () => new Promise<string>((resolvePromise, rejectPromise) => {
-          const child = spawn("ssh", [...args], { stdio: ["pipe", "pipe", "pipe"] });
-          let stdout = "";
-          let stderr = "";
-          let settled = false;
-          const timer = setTimeout(() => {
-            if (!settled) {
-              settled = true;
-              child.kill("SIGKILL");
-              rejectPromise(new Error(`Delegated pool SSH RPC timed out after ${timeoutMs}ms.`));
-            }
-          }, timeoutMs);
-          child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
-          child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
-          child.on("error", (err) => {
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              rejectPromise(err);
-            }
-          });
-          child.on("close", (code) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            const trimmedOut = stdout.trim();
-            if (trimmedOut.length > 0) {
-              // Prefer structured JSON response even if remote returned non-zero
-              const firstLine = trimmedOut.split(/\r?\n/)[0]!;
-              if (firstLine.startsWith("{")) {
-                resolvePromise(firstLine);
-                return;
-              }
-            }
-            if (code !== 0) {
-              rejectPromise(new Error(`SSH pool serve exited with ${code}: ${stderr.trim() || trimmedOut}`));
-              return;
-            }
-            resolvePromise(trimmedOut);
-          });
-          child.stdin.write(`${reqJson}\n`);
-          child.stdin.end();
-        }),
-        catch: (err) => new Fault({
+      const sshRes = yield* runScopedCommand(["ssh", ...args], {
+        stdin: Buffer.from(`${reqJson}\n`, "utf8"),
+        timeoutMs,
+        timeoutCode: "POOL_RPC_ERROR",
+        timeoutMessage: `Delegated pool SSH RPC failed: Delegated pool SSH RPC timed out after ${timeoutMs}ms.`,
+        errorCode: "POOL_RPC_ERROR",
+      }).pipe(
+        Effect.mapError((err) =>
+          new Fault({
+            code: "POOL_RPC_ERROR",
+            message: err.message.startsWith("Delegated pool SSH RPC failed:")
+              ? redact(err.message, input.token)
+              : `Delegated pool SSH RPC failed: ${redact(err.message, input.token)}`,
+          }),
+        ),
+      );
+      const trimmedOut = sshRes.stdout.trim();
+      const firstLine = trimmedOut.length > 0 ? trimmedOut.split(/\r?\n/)[0]! : "";
+      if (firstLine.startsWith("{")) {
+        rawResp = firstLine;
+      } else if (sshRes.exitCode !== 0) {
+        return yield* Effect.fail(new Fault({
           code: "POOL_RPC_ERROR",
-          message: `Delegated pool SSH RPC failed: ${redact(String(err), input.token)}`,
-        }),
-      });
+          message: `Delegated pool SSH RPC failed: ${redact(`SSH pool serve exited with ${sshRes.exitCode}: ${sshRes.stderr.trim() || trimmedOut}`, input.token)}`,
+        }));
+      } else {
+        rawResp = trimmedOut;
+      }
     }
 
     let parsed: PoolRpcResponse;
@@ -1647,71 +1628,81 @@ export function servePoolStdio<R = never>(
   },
 ): Effect.Effect<void, never, R> {
   return Effect.gen(function* () {
-    const services = yield* Effect.context<R>();
-    yield* Effect.promise(() => new Promise<void>((resolvePromise) => {
-      const inputStream = (io?.stdin ?? process.stdin) as {
-        on(event: "data", listener: (chunk: Buffer | string) => void): unknown;
-        on(event: "end", listener: () => void): unknown;
-        on(event: "error", listener: () => void): unknown;
-      };
-      const writeLine = io?.writeLine ?? ((line: string) => { process.stdout.write(`${line}\n`); });
+    const inputReadable = (io?.stdin ?? process.stdin) as AsyncIterable<Uint8Array | string>;
+    const writeLine = io?.writeLine ?? ((line: string) => {
+      process.stdout.write(`${line}\n`);
+    });
+    const encoder = new TextEncoder();
+
+    const framedLines = Stream.suspend(() => {
       let buffer = "";
       let oversized = false;
-      let chain = Promise.resolve();
-
-      const processLine = (line: string) => {
-        const trimmed = line.trim();
-        if (!trimmed) return;
-        chain = chain.then(async () => {
-          const resp = await Effect.runPromise(
-            Effect.provide(handlePoolRpcRequest(trimmed, deps), services),
-          );
-          writeLine(JSON.stringify(resp));
-        });
-      };
-
-      inputStream.on("data", (chunk: Buffer | string) => {
-        const str = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-        buffer += str;
-        if (!oversized && Buffer.byteLength(buffer, "utf8") > POOL_RPC_MAX_REQUEST_BYTES && !buffer.includes("\n")) {
-          oversized = true;
-        }
-        let nlIdx: number;
-        while ((nlIdx = buffer.indexOf("\n")) !== -1) {
-          const line = buffer.slice(0, nlIdx);
-          buffer = buffer.slice(nlIdx + 1);
-          if (oversized) {
+      return Stream.fromAsyncIterable(inputReadable, () => "stdin_error" as const).pipe(
+        Stream.catch(() => Stream.empty),
+        Stream.map((chunk) => (typeof chunk === "string" ? encoder.encode(chunk) : chunk)),
+        Stream.decodeText(),
+        Stream.concat(Stream.make("\n")),
+        Stream.flatMap((str) => {
+          const frames: Array<{ readonly oversized: false; readonly line: string } | { readonly oversized: true }> = [];
+          let pos = 0;
+          while (pos < str.length) {
+            const nl = str.indexOf("\n", pos);
+            if (nl === -1) {
+              if (!oversized) {
+                buffer += str.slice(pos);
+                if (Buffer.byteLength(buffer, "utf8") > POOL_RPC_MAX_REQUEST_BYTES) {
+                  oversized = true;
+                  buffer = "";
+                }
+              }
+              break;
+            }
+            if (!oversized) {
+              buffer += str.slice(pos, nl);
+              if (Buffer.byteLength(buffer, "utf8") > POOL_RPC_MAX_REQUEST_BYTES) {
+                oversized = true;
+                buffer = "";
+              }
+            }
+            pos = nl + 1;
+            if (oversized) {
+              frames.push({ oversized: true });
+            } else {
+              const trimmed = buffer.trim();
+              if (trimmed.length > 0) {
+                frames.push({ oversized: false, line: trimmed });
+              }
+            }
+            buffer = "";
             oversized = false;
-            chain = chain.then(async () => {
-              writeLine(JSON.stringify({
-                ok: false,
-                error: { code: "INVALID_INPUT", message: `Pool RPC request exceeds ${POOL_RPC_MAX_REQUEST_BYTES} bytes.` },
-              }));
-            });
-          } else {
-            processLine(line);
           }
-        }
-      });
+          return Stream.fromIterable(frames);
+        }),
+      );
+    });
 
-      inputStream.on("end", () => {
-        if (oversized) {
-          chain = chain.then(async () => {
-            writeLine(JSON.stringify({
+    yield* framedLines.pipe(
+      Stream.mapEffect((frame): Effect.Effect<PoolRpcResponse, never, R> =>
+        frame.oversized
+          ? Effect.succeed<PoolRpcResponse>({
               ok: false,
-              error: { code: "INVALID_INPUT", message: `Pool RPC request exceeds ${POOL_RPC_MAX_REQUEST_BYTES} bytes.` },
-            }));
-          });
-        } else if (buffer.trim().length > 0) {
-          processLine(buffer);
-        }
-        void chain.then(() => resolvePromise());
-      });
-
-      inputStream.on("error", () => {
-        void chain.then(() => resolvePromise());
-      });
-    }));
+              error: {
+                code: "INVALID_INPUT",
+                message: `Pool RPC request exceeds ${POOL_RPC_MAX_REQUEST_BYTES} bytes.`,
+              },
+            })
+          : handlePoolRpcRequest(frame.line, deps),
+      ),
+      Stream.pipeThroughChannel(Ndjson.encodeString()),
+      Stream.catch(() => Stream.empty),
+      Stream.runForEach((ndjsonChunk) =>
+        Effect.sync(() => {
+          for (const line of ndjsonChunk.split("\n")) {
+            if (line.length > 0) writeLine(line);
+          }
+        }),
+      ),
+    );
   });
 }
 
