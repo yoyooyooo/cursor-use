@@ -6,6 +6,7 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+- Refactor `src/host/cli` onto declarative `effect/cli` 4.2.1 combinators (`Flag.Literals`, bounded integer/duration/file/JSON flag combinators, `Flag.withAlias` & `Command.withAlias("ls")`, `Flag.withFallbackConfig` for `CURSOR_USE_COMPACT` / `CURSOR_USE_HOST` / `CURSOR_USE_POOL_ENDPOINT`, `GlobalFlag.Setting` + `--completions <shell>`, `CommandSpec` skill-drift contract verification, and fast in-process `Command.runWith` + `Stdio.layerTest` unit coverage).
 - Reorganize `src/` into a strict five-layer unidirectional DAG (`host -> workflows -> modules -> platform -> kernel`), breaking the `operations <-> pool <-> vm <-> run-task` circular dependency cluster and adding `test/architecture-dag.test.ts` CI enforcement.
 - Upgrade `effect`, `@effect/platform-bun`, and `@effect/platform-node-shared` to stable `4.2.1` (`effect/cli` with `CliOutput.Presenter`, `effect/encoding` `Sse`, `Schema.StructWithRest` forward-compatible response decoding, and updated zero-dependency core `THIRD_PARTY_NOTICES.md`).
 - Statically import `poolComplete` into delegated cascade reap so a `bun build --compile` binary unpins the parent, releases child leases, and records `cascade_reap` instead of failing to load `pool.ts` from `/$bunfs`.

@@ -30,6 +30,14 @@ cursor-use/
     host/
       bootstrap.ts
       cli.ts
+      cli/
+        agents-commands.ts
+        envs-artifacts-commands.ts
+        flags.ts
+        jobs-pool-commands.ts
+        root.ts
+        spec.ts
+        vm-commands.ts
       output.ts
       remote-host.ts
     workflows/
@@ -110,7 +118,7 @@ cursor-use/
 
 ## CLI 执行边界
 
-[src/host/cli.ts](../../src/host/cli.ts) 使用 `effect/cli` 定义根命令和业务子命令，名称和版本从包元数据读取。仅启用 Help 和 Version 框架全局选项，不启用交互 wizard；业务 JSON 不依赖交互终端。
+[src/host/cli.ts](../../src/host/cli.ts) 与 `src/host/cli/*` 使用 `effect/cli` 声明式组合子（`Flag.Literals`、`Flag.withAlias`、`Flag.withFallbackConfig`、`GlobalFlag.Setting`、`Command.validate` 与 `CommandSpec` 树自省）定义根命令和业务子命令，名称和版本从包元数据读取。仅启用 Help、Version 与 Completions（`--completions <bash|zsh|fish|powershell>`）框架全局选项，不启用交互 wizard；业务 JSON 不依赖交互终端。
 
 入口通过 `CliOutput.layerPresenter` 接管框架输出事件：正常帮助与版本信息直出 stdout，解析失败（`InvalidInvocation`）抑制向 stdout 倾倒帮助文本，由统一错误出口将格式化后的诊断写入 stderr `INVALID_INPUT` JSON 信封。预期 Fault、缺陷与中断分别处理，不依赖关闭框架日志来隐藏业务失败。
 
@@ -122,6 +130,7 @@ cursor-use/
 | --- | --- |
 | 无参数、`--help`、`-h` | stdout 帮助文本，退出码 0 |
 | `--version`、`-v` | stdout 包名与版本，退出码 0 |
+| `--completions <shell>` | stdout 静态补全脚本，退出码 0 |
 | 未知选项或子命令 | stderr INVALID_INPUT JSON，退出码 1，stdout 为空 |
 | 已实现业务命令成功 | stdout JSON，退出码 0 |
 | 缺 Key、失败、未知结果或不支持 | stderr 结构化错误，退出码 1 |
