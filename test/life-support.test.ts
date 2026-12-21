@@ -4,15 +4,15 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Layer, Stream } from "effect";
-import { ArtifactDownloader } from "../src/artifact-download.ts";
-import { CursorApi } from "../src/cursor-api.ts";
-import { Fault } from "../src/errors.ts";
+import { ArtifactDownloader } from "../src/modules/artifacts/download.ts";
+import { CursorApi } from "../src/platform/cursor-api.ts";
+import { Fault } from "../src/kernel/errors.ts";
 import {
   handlePoolRpcRequest,
   makePoolDelegationStore,
   POOL_RPC_SCHEMA,
   resolveDelegationEnvCredentials,
-} from "../src/pool-delegation.ts";
+} from "../src/modules/bridge/delegation.ts";
 import {
   buildFencedWarmReleaseScript,
   buildPoolServeDeps,
@@ -24,10 +24,10 @@ import {
   poolRenew,
   PoolStore,
   type PoolSlotRecord,
-} from "../src/pool.ts";
-import { makeReceiptStore, ReceiptStore, type Receipt } from "../src/receipts.ts";
-import { queryLifecycleEvents, recordLifecycleEventBestEffort } from "../src/trace.ts";
-import { vmExec, VmTransport } from "../src/vm.ts";
+} from "../src/modules/pool/service.ts";
+import { makeReceiptStore, ReceiptStore, type Receipt } from "../src/platform/receipts.ts";
+import { queryLifecycleEvents, recordLifecycleEventBestEffort } from "../src/platform/trace.ts";
+import { vmExec, VmTransport } from "../src/modules/vm/service.ts";
 
 const tempDirs: string[] = [];
 function makeTmpStateDir(): string {

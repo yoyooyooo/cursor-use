@@ -5,10 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BunServices } from "@effect/platform-bun";
 import { Effect, Layer, Stream } from "effect";
-import { ArtifactDownloader } from "../src/artifact-download.ts";
-import { CursorApi } from "../src/cursor-api.ts";
-import { Fault } from "../src/errors.ts";
-import * as operations from "../src/operations.ts";
+import { ArtifactDownloader } from "../src/modules/artifacts/download.ts";
+import { CursorApi } from "../src/platform/cursor-api.ts";
+import { Fault } from "../src/kernel/errors.ts";
+import * as operations from "../src/modules/agents/operations.ts";
 import {
   assertZeroKeyDescriptor,
   buildDeterministicPoolVmName,
@@ -20,10 +20,10 @@ import {
   poolRelease,
   poolStatus,
   type PoolSlotDescriptor,
-} from "../src/pool.ts";
-import { makeQuotaStore, QuotaStore } from "../src/quota.ts";
-import { makeReceiptStore, ReceiptStore } from "../src/receipts.ts";
-import { VmTransport } from "../src/vm.ts";
+} from "../src/modules/pool/service.ts";
+import { makeQuotaStore, QuotaStore } from "../src/platform/quota.ts";
+import { makeReceiptStore, ReceiptStore } from "../src/platform/receipts.ts";
+import { VmTransport } from "../src/modules/vm/service.ts";
 
 function assertValidPosixAndBashSyntax(script: string) {
   const shRes = spawnSync("/bin/sh", ["-n"], { input: script, encoding: "utf8" });

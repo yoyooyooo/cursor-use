@@ -1,0 +1,211 @@
+import { Context, Effect, Schema } from "effect";
+import type { Fault } from "../../kernel/errors.ts";
+
+export const POOL_PLATFORMS = ["linux", "macos"] as const;
+export type PoolPlatform = (typeof POOL_PLATFORMS)[number];
+
+export const POOL_HIBERNATE_MODES = ["ram_and_disk", "disk_only"] as const;
+export type PoolHibernateSemantics = (typeof POOL_HIBERNATE_MODES)[number];
+
+export const POOL_SLOT_STATES = [
+  "HOT_IDLE",
+  "IDLE_WARM",
+  "LEASED",
+  "FROZEN",
+  "ARCHIVED",
+  "DEAD",
+] as const;
+export type PoolSlotState = (typeof POOL_SLOT_STATES)[number];
+
+export const POOL_PRIORITIES = ["high", "normal", "eco"] as const;
+export type PoolPriority = (typeof POOL_PRIORITIES)[number];
+
+export const DEFAULT_POOL_MAX_ACTIVE_VMS = 24;
+export const DEFAULT_POOL_KEEP_WARM_SECONDS = 900; // 15m
+export const DEFAULT_POOL_LEASE_TTL_SECONDS = 1800; // 30m
+
+export const PoolSlotDescriptorSchema = Schema.Struct({
+  schema: Schema.Literal("cursor-use.pool.descriptor.v1"),
+  slotId: Schema.String,
+  agentId: Schema.String,
+  requestId: Schema.String,
+  envName: Schema.String,
+  platform: Schema.Literals(POOL_PLATFORMS),
+  hibernateSemantics: Schema.Literals(POOL_HIBERNATE_MODES),
+  sshUser: Schema.String,
+  tailscaleHost: Schema.String,
+  host: Schema.String,
+  dnsName: Schema.optional(Schema.String),
+  ephemeralRoot: Schema.String,
+  reposRoot: Schema.String,
+  expiresAt: Schema.String,
+  leaseExpiresAt: Schema.String,
+  syncDriver: Schema.Literals(["rsync", "scp", "artifacts"]),
+  selfCompute: Schema.Boolean,
+  preempted: Schema.Boolean,
+});
+export type PoolSlotDescriptor = typeof PoolSlotDescriptorSchema.Type;
+
+export type PoolLifecycleEvent = {
+  readonly schema: "v1";
+  readonly type: "READY" | "DRAINING" | "LOST" | "HEARTBEAT";
+  readonly observedAt: string;
+  readonly slotId: string;
+  readonly agentId: string;
+  readonly envName: string;
+  readonly platform: PoolPlatform;
+  readonly selfCompute: boolean;
+  readonly preempted: boolean;
+  readonly descriptor?: PoolSlotDescriptor | undefined;
+  readonly reason?: string | undefined;
+};
+
+export type PoolSlotRecord = {
+  readonly slotId: string;
+  readonly agentId: string;
+  readonly vmName?: string | undefined;
+  readonly envName: string;
+  readonly platform: PoolPlatform;
+  readonly hibernateSemantics: PoolHibernateSemantics;
+  readonly state: PoolSlotState;
+  readonly host?: string | undefined;
+  readonly dnsName?: string | undefined;
+  readonly sshUser: string;
+  readonly ephemeralRoot: string;
+  readonly reposRoot: string;
+  readonly syncDriver: "rsync" | "scp" | "artifacts";
+  readonly freezeStage?: string | undefined;
+  readonly vmLeaseExpiresAtMs?: number | undefined;
+  readonly idleSinceMs?: number | undefined;
+  readonly lastProbedAtMs?: number | undefined;
+  readonly lastError?: string | undefined;
+  readonly updatedAt: string;
+};
+
+export type PoolLeaseRecord = {
+  readonly leaseId: string;
+  readonly slotId: string;
+  readonly agentId: string;
+  readonly requestId: string;
+  readonly ownerId: string;
+  readonly priority: PoolPriority;
+  readonly preempted: boolean;
+  readonly keepWarmSeconds: number;
+  readonly acquiredAtMs: number;
+  readonly expiresAtMs: number;
+  readonly releasedAtMs?: number | undefined;
+  readonly releaseReason?: string | undefined;
+  readonly descriptor?: PoolSlotDescriptor | undefined;
+};
+
+export type ClaimedWarmSlotItem = {
+  readonly slot: PoolSlotRecord;
+  readonly lease: PoolLeaseRecord;
+  readonly replayed: boolean;
+  readonly previousState: PoolSlotState;
+};
+
+export class PoolStore extends Context.Service<PoolStore, {
+  readonly stateDir?: string | undefined;
+  readonly upsertSlot: (slot: PoolSlotRecord) => Effect.Effect<PoolSlotRecord, Fault>;
+  readonly discoverSlot: (input: {
+    readonly slot: PoolSlotRecord;
+    readonly externallyLeased: boolean;
+  }) => Effect.Effect<PoolSlotRecord | null, Fault>;
+  readonly listSlots: (filter?: {
+    readonly envName?: string | undefined;
+    readonly state?: PoolSlotState | undefined;
+    readonly nowMs?: number | undefined;
+  }) => Effect.Effect<ReadonlyArray<PoolSlotRecord>, Fault>;
+  readonly listActiveLeases: (ownerId?: string, nowMs?: number) => Effect.Effect<ReadonlyArray<PoolLeaseRecord>, Fault>;
+  readonly claimWarmSlots: (input: {
+    readonly envName: string;
+    readonly count?: number | undefined;
+    readonly requestIdPrefix?: string | undefined;
+    readonly requestIds?: ReadonlyArray<string> | undefined;
+    readonly ownerId: string;
+    readonly priority: PoolPriority;
+    readonly ttlSeconds: number;
+    readonly keepWarmSeconds: number;
+    readonly maxActiveVms: number;
+    readonly excludeAgentIds?: ReadonlySet<string> | undefined;
+    readonly nowMs?: number | undefined;
+  }) => Effect.Effect<{
+    readonly claimed: ReadonlyArray<ClaimedWarmSlotItem>;
+    readonly unfilledRequestIds: ReadonlyArray<string>;
+    readonly activeCloudLeases: number;
+    readonly preemptedLeaseIds: ReadonlyArray<string>;
+  }, Fault>;
+  readonly reserveColdLaunch: (input: {
+    readonly requestId: string;
+    readonly ownerId: string;
+    readonly envName: string;
+    readonly maxActiveVms: number;
+    readonly reservationTtlMs?: number | undefined;
+    readonly nowMs?: number | undefined;
+  }) => Effect.Effect<
+    | { readonly status: "replayed"; readonly slot: PoolSlotRecord; readonly lease: PoolLeaseRecord }
+    | { readonly status: "reserved"; readonly vmName: string; readonly activeTotal: number }
+    | { readonly status: "exhausted"; readonly activeTotal: number },
+    Fault
+  >;
+  readonly clearColdReservation: (requestId: string, markUncertain?: boolean) => Effect.Effect<void, Fault>;
+  readonly registerColdSlotLease: (input: {
+    readonly slot: PoolSlotRecord;
+    readonly requestId: string;
+    readonly ownerId: string;
+    readonly priority: PoolPriority;
+    readonly ttlSeconds: number;
+    readonly keepWarmSeconds: number;
+    readonly descriptor: PoolSlotDescriptor;
+    readonly nowMs?: number | undefined;
+  }) => Effect.Effect<{ readonly slot: PoolSlotRecord; readonly lease: PoolLeaseRecord }, Fault>;
+  readonly updateLeaseDescriptor: (leaseId: string, patch: {
+    readonly host: string;
+    readonly dnsName?: string | undefined;
+    readonly sshUser: string;
+    readonly ephemeralRoot?: string | undefined;
+    readonly syncDriver?: "rsync" | "scp" | "artifacts" | undefined;
+    readonly descriptor: PoolSlotDescriptor;
+    readonly nowMs?: number | undefined;
+  }) => Effect.Effect<void, Fault>;
+  readonly selectLeasesForRelease: (input: {
+    readonly slotId?: string | undefined;
+    readonly agentId?: string | undefined;
+    readonly ownerId?: string | undefined;
+    readonly excludeSelfAgentId?: string | undefined;
+    readonly protectArchiveForSelf?: boolean | undefined;
+    readonly nowMs?: number | undefined;
+  }) => Effect.Effect<ReadonlyArray<{ readonly lease: PoolLeaseRecord; readonly slot: PoolSlotRecord }>, Fault>;
+  readonly finalizeLeaseRelease: (input: {
+    readonly leaseId: string;
+    readonly nextSlotState: PoolSlotState;
+    readonly reason: string;
+    readonly nowMs?: number | undefined;
+  }) => Effect.Effect<boolean, Fault>;
+  readonly rollbackFailedAcquireLeases: (items: ReadonlyArray<{
+    readonly leaseId: string;
+    readonly restoreState: PoolSlotState;
+  }>, nowMs?: number) => Effect.Effect<number, Fault>;
+  readonly releaseLeases: (input: {
+    readonly slotId?: string | undefined;
+    readonly agentId?: string | undefined;
+    readonly ownerId?: string | undefined;
+    readonly nextSlotState: PoolSlotState;
+    readonly reason: string;
+    readonly excludeSelfAgentId?: string | undefined;
+    readonly nowMs?: number | undefined;
+  }) => Effect.Effect<ReadonlyArray<{ readonly lease: PoolLeaseRecord; readonly slot: PoolSlotRecord }>, Fault>;
+  readonly markArchivedByAgent: (agentId: string, nowMs?: number) => Effect.Effect<number, Fault>;
+  readonly markUnarchivedByAgent: (agentId: string, nowMs?: number) => Effect.Effect<number, Fault>;
+  readonly reapExpiredLeases: (nowMs?: number) => Effect.Effect<number, Fault>;
+  readonly renewLease: (input: {
+    readonly slotId?: string | undefined;
+    readonly agentId?: string | undefined;
+    readonly ownerId?: string | undefined;
+    readonly leaseId?: string | undefined;
+    readonly ttlSeconds: number;
+    readonly enforceDelegatedOwner?: boolean | undefined;
+    readonly nowMs?: number | undefined;
+  }) => Effect.Effect<{ readonly lease: PoolLeaseRecord; readonly slot: PoolSlotRecord }, Fault>;
+}>()("cursor-use/PoolStore") {}

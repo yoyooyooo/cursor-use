@@ -26,23 +26,53 @@ cursor-use/
     restore-package.ts
     package-assert.ts
   src/
-    cli.ts
     main.ts
-    cursor-api.ts
-    http-boundary.ts
-    cursor-events.ts
-    run-stream.ts
-    run-task.ts
-    artifact-download.ts
-    launch-input.ts
-    model-roles.ts
-    config.ts
-    schemas.ts
-    operations.ts
-    receipts.ts
-    errors.ts
-    output.ts
+    host/
+      bootstrap.ts
+      cli.ts
+      output.ts
+      remote-host.ts
+    workflows/
+      job.ts
+      run-task.ts
+      vm-cluster.ts
+      vm-lifecycle.ts
+    modules/
+      agents/
+        operations.ts
+        run-stream.ts
+      artifacts/
+        bundle.ts
+        download.ts
+      bridge/
+        delegation.ts
+      env/
+        environments.ts
+        launch-input.ts
+      pool/
+        ports.ts
+        service.ts
+      skill/
+        service.ts
+      vm/
+        service.ts
+    platform/
+      artifact-downloader.ts
+      config.ts
+      cursor-api.ts
+      cursor-events.ts
+      http-boundary.ts
+      quota.ts
+      receipts.ts
+      trace.ts
+    kernel/
+      duration.ts
+      errors.ts
+      markdown.d.ts
+      model-roles.ts
+      schemas.ts
   test/
+    architecture-dag.test.ts
     cli.test.ts
     toolchain.test.ts
     cursor-api.test.ts
@@ -80,11 +110,13 @@ cursor-use/
 
 ## CLI 执行边界
 
-[src/cli.ts](../../src/cli.ts) 使用 `effect/cli` 定义根命令和业务子命令，名称和版本从包元数据读取。仅启用 Help 和 Version 框架全局选项，不启用交互 wizard；业务 JSON 不依赖交互终端。
+[src/host/cli.ts](../../src/host/cli.ts) 使用 `effect/cli` 定义根命令和业务子命令，名称和版本从包元数据读取。仅启用 Help 和 Version 框架全局选项，不启用交互 wizard；业务 JSON 不依赖交互终端。
 
 入口通过 `CliOutput.layerPresenter` 接管框架输出事件：正常帮助与版本信息直出 stdout，解析失败（`InvalidInvocation`）抑制向 stdout 倾倒帮助文本，由统一错误出口将格式化后的诊断写入 stderr `INVALID_INPUT` JSON 信封。预期 Fault、缺陷与中断分别处理，不依赖关闭框架日志来隐藏业务失败。
 
-[src/main.ts](../../src/main.ts) 提供 BunServices、CursorApiLive、ReceiptStoreLive、ArtifactDownloaderLive，通过 BunRuntime.runMain 执行。[output.ts](../../src/output.ts) 等待 stdout/stderr 写完成回调，普通结果是单个 JSON，SSE 消费是逐行 JSON；两者不进入框架帮助缓冲。
+[src/main.ts](../../src/main.ts) 作为薄二进制入口委托 [src/host/bootstrap.ts](../../src/host/bootstrap.ts) 装配 BunServices、CursorApiLive、ReceiptStoreLive、QuotaStoreLive、JobStoreLive、PoolStoreLive、ArtifactDownloaderLive 与 VmTransportLive 并通过 BunRuntime.runMain 执行。[src/host/output.ts](../../src/host/output.ts) 等待 stdout/stderr 写完成回调，普通结果是单个 JSON，SSE 消费是逐行 JSON。
+
+源码遵循五层单向无环依赖（`main -> host -> workflows -> modules -> platform -> kernel`），由 [test/architecture-dag.test.ts](../../test/architecture-dag.test.ts) 在 CI 中强制检验零循环依赖与层级单向性。
 
 | 输入 | 当前观察到的行为 |
 | --- | --- |
@@ -96,15 +128,15 @@ cursor-use/
 
 ## 提供方与状态边界
 
-- [cursor-api.ts](../../src/cursor-api.ts) 是带 API 凭据的唯一服务边界，[http-boundary.ts](../../src/http-boundary.ts) 统一固定主机、认证、HTTP 诊断和受限读重试。POST 不重试，不提供任意 base URL。
-- [cursor-events.ts](../../src/cursor-events.ts) 用 Effect 的 SSE 解析器和 Stream 解码 UTF-8/分块，Scope 拥有连接及读取器；[run-stream.ts](../../src/run-stream.ts) 拥有重连、已输出游标、超时、410 降级和 Run 终态判断。
-- [artifact-download.ts](../../src/artifact-download.ts) 是独立的无 API 凭据下载边界，只接受已验证 Cursor S3 主机，限制大小、不覆盖文件、计算摘要并保留失败文件；Scope 释放网络和文件句柄。
-- [launch-input.ts](../../src/launch-input.ts) 是纯输入规范化与 dry-run，不访问远端；模型目录校验由提交操作负责。
-- [config.ts](../../src/config.ts) 在 CLI 边界读取并严格解析 `~/.cursor-use/config.json`，只保存版本化的模型和等待偏好。缺文件使用内置默认值，坏文件直接失败；不读 Key，不移动状态库。
-- [schemas.ts](../../src/schemas.ts) 在边界用 Effect Schema 验证关键字段，保留提供方附加结果信息。
-- [operations.ts](../../src/operations.ts) 负责目标约束、创建、回查、续派、等待、取消及资源观察，不直接掌握进程输出或数据库连接。
-- [receipts.ts](../../src/receipts.ts) 用 Bun SQLite 和事务拥有回执唯一性。每次访问用 acquireUseRelease 关闭连接；WAL、busy timeout 与有限 busy 重试覆盖并发初始化和读写。
-- [errors.ts](../../src/errors.ts) 拥有 typed Fault、标识校验和 Key 脱敏。updateFault 显式保留不可枚举的 Error.message，不能直接展开错误对象冒充完整复制。
+- [src/platform/cursor-api.ts](../../src/platform/cursor-api.ts) 是带 API 凭据的唯一服务边界，[src/platform/http-boundary.ts](../../src/platform/http-boundary.ts) 统一固定主机、认证、HTTP 诊断和受限读重试。POST 不重试，不提供任意 base URL。
+- [src/platform/cursor-events.ts](../../src/platform/cursor-events.ts) 用 Effect 的 SSE 解析器和 Stream 解码 UTF-8/分块，Scope 拥有连接及读取器；[src/modules/agents/run-stream.ts](../../src/modules/agents/run-stream.ts) 拥有重连、已输出游标、超时、410 降级和 Run 终态判断。
+- [src/platform/artifact-downloader.ts](../../src/platform/artifact-downloader.ts) 与 [src/modules/artifacts/download.ts](../../src/modules/artifacts/download.ts) 构成独立的无 API 凭据下载边界，只接受已验证 Cursor S3 主机，限制大小、不覆盖文件、计算摘要并保留失败文件；Scope 释放网络和文件句柄。
+- [src/modules/env/launch-input.ts](../../src/modules/env/launch-input.ts) 是纯输入规范化与 dry-run，不访问远端；模型目录校验由提交操作负责。
+- [src/platform/config.ts](../../src/platform/config.ts) 在 CLI 边界读取并严格解析 `~/.cursor-use/config.json`，只保存版本化的模型和等待偏好。缺文件使用内置默认值，坏文件直接失败；不读 Key，不移动状态库。
+- [src/kernel/schemas.ts](../../src/kernel/schemas.ts) 在边界用 Effect Schema 验证关键字段，保留提供方附加结果信息。
+- [src/modules/agents/operations.ts](../../src/modules/agents/operations.ts) 负责目标约束、创建、回查、续派、等待、取消及资源观察，通过 [src/modules/pool/ports.ts](../../src/modules/pool/ports.ts) 服务端口解耦池状态通知；跨 `vm` 与 `pool` 的复合编排统一收敛于 [src/workflows/](../../src/workflows/vm-lifecycle.ts)。
+- [src/platform/receipts.ts](../../src/platform/receipts.ts) 用 Bun SQLite 和事务拥有回执唯一性。每次访问用 acquireUseRelease 关闭连接；WAL、busy timeout 与有限 busy 重试覆盖并发初始化和读写。
+- [src/kernel/errors.ts](../../src/kernel/errors.ts) 拥有 typed Fault、标识校验和 Key 脱敏。updateFault 显式保留不可枚举的 Error.message，不能直接展开错误对象冒充完整复制。
 
 回执在发送 POST 前持久化，通过事务 claim 限制同一 request ID 的提交者。网络中断后保留 dispatching/unknown；创建可按提前分配的 agentId 回查，续派不自动重发。默认目录为 `~/.local/state/cursor-use`，DB 权限 0600，不保存 prompt 正文。详细状态语义和恢复动作见[CLI 契约](../protocols/cli.md)与[请求恢复](../runbook/request-recovery.md)。
 

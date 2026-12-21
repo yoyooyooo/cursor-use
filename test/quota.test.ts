@@ -3,20 +3,20 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Layer } from "effect";
-import { parseUserConfig } from "../src/config.ts";
-import { CursorApi } from "../src/cursor-api.ts";
-import { Fault, formatErrorEnvelope } from "../src/errors.ts";
-import { resolveLaunchPlan } from "../src/launch-input.ts";
-import * as operations from "../src/operations.ts";
+import { parseUserConfig } from "../src/platform/config.ts";
+import { CursorApi } from "../src/platform/cursor-api.ts";
+import { Fault, formatErrorEnvelope } from "../src/kernel/errors.ts";
+import { resolveLaunchPlan } from "../src/modules/env/launch-input.ts";
+import * as operations from "../src/modules/agents/operations.ts";
 import {
   classifyModelQuotaBar,
   classifyQuotaPool,
   inferLowCostTier,
   makeQuotaStore,
   QuotaStore,
-} from "../src/quota.ts";
-import { makeReceiptStore, ReceiptStore } from "../src/receipts.ts";
-import { chooseVmDefaultModel } from "../src/vm.ts";
+} from "../src/platform/quota.ts";
+import { makeReceiptStore, ReceiptStore } from "../src/platform/receipts.ts";
+import { chooseVmDefaultModel } from "../src/modules/vm/service.ts";
 
 describe("dual quota-bar circuit breaker, non-escalation guard & SQLite token bucket", () => {
   test("classifies proprietary bar1, non-proprietary low-cost bar2, and premium coding models", () => {

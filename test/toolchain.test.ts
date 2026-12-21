@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { Effect } from "effect";
 import manifest from "../package.json";
-import * as S from "../src/schemas.ts";
+import * as S from "../src/kernel/schemas.ts";
 
 const catalog: Readonly<Record<string, string>> = manifest.workspaces.catalog;
 

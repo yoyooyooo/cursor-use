@@ -1,16 +1,17 @@
+import { vmDown, vmReconcile } from "../src/workflows/vm-lifecycle.ts";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Clock, Effect, Layer, Stream } from "effect";
-import { ArtifactDownloader } from "../src/artifact-download.ts";
-import { CursorApi } from "../src/cursor-api.ts";
-import { Fault } from "../src/errors.ts";
-import { makePoolDelegationStore } from "../src/pool-delegation.ts";
-import { queryLifecycleEvents } from "../src/trace.ts";
-import { deleteAgent, launchBody, listReceipts } from "../src/operations.ts";
-import { makeReceiptStore, ReceiptStore } from "../src/receipts.ts";
+import { ArtifactDownloader } from "../src/modules/artifacts/download.ts";
+import { CursorApi } from "../src/platform/cursor-api.ts";
+import { Fault } from "../src/kernel/errors.ts";
+import { makePoolDelegationStore } from "../src/modules/bridge/delegation.ts";
+import { queryLifecycleEvents } from "../src/platform/trace.ts";
+import { deleteAgent, launchBody, listReceipts } from "../src/modules/agents/operations.ts";
+import { makeReceiptStore, ReceiptStore } from "../src/platform/receipts.ts";
 import {
   buildVmLeasePrompt,
   callerKeyGraceSeconds,
@@ -32,10 +33,8 @@ import {
   VM_LEASE_EXPIRING_THRESHOLD_SECONDS,
   VM_LEASE_JSON_PATH,
   VM_MAX_RUN_HARD_TIMEOUT_SECONDS,
-  vmDown,
   vmExec,
   vmPin,
-  vmReconcile,
   vmSsh,
   vmSync,
   VmTransport,
@@ -43,8 +42,8 @@ import {
   vmUp,
   type ExecResult,
   type TailscalePeer,
-} from "../src/vm.ts";
-import { formatShardName, vmClusterDown, vmClusterExec, vmClusterUp } from "../src/vm-cluster.ts";
+} from "../src/modules/vm/service.ts";
+import { formatShardName, vmClusterDown, vmClusterExec, vmClusterUp } from "../src/workflows/vm-cluster.ts";
 
 const MOCK_PERSIST_PATH = "/home/ubuntu/.cursor-use-vm.json";
 

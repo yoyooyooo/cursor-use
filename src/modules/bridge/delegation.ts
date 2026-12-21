@@ -6,9 +6,9 @@ import { createConnection, createServer, type AddressInfo } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { Effect, Schedule } from "effect";
-import { assertInput, Fault, redact } from "./errors.ts";
-import { defaultStateDir } from "./quota.ts";
-import { recordLifecycleEventBestEffort } from "./trace.ts";
+import { assertInput, Fault, redact } from "../../kernel/errors.ts";
+import { defaultStateDir } from "../../platform/quota.ts";
+import { recordLifecycleEventBestEffort } from "../../platform/trace.ts";
 
 export const POOL_RPC_SCHEMA = "cursor-use.pool.rpc.v1" as const;
 export const POOL_RPC_MAX_REQUEST_BYTES = 64 * 1024;

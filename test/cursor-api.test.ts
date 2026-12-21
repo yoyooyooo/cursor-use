@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
-import { makeCursorApi } from "../src/cursor-api.ts";
+import { makeCursorApi } from "../src/platform/cursor-api.ts";
 
 test("the HTTP boundary pins the host, refuses redirects and authenticates only with the configured key", async () => {
   const calls: Array<{ url: string; init: RequestInit }> = [];

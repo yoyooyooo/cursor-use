@@ -2,8 +2,7 @@ import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
 import { resolve } from "node:path";
 import { Context, Effect, Layer } from "effect";
-import { Fault, assertInput, updateFault } from "./errors.ts";
-import { artifacts, validate } from "./operations.ts";
+import { Fault, assertInput, updateFault, validate } from "../kernel/errors.ts";
 
 export const DEFAULT_ARTIFACT_DOWNLOAD_MAX_BYTES = 64 * 1024 * 1024;
 export const MAX_ARTIFACT_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024;
@@ -79,12 +78,3 @@ export function makeArtifactDownloader(transport: (url: string, init: RequestIni
 }
 
 export const ArtifactDownloaderLive = Layer.sync(ArtifactDownloader, () => makeArtifactDownloader());
-
-export function downloadArtifact(agentId: string, artifactPath: string, output: string, options: DownloadOptions = {}) {
-  return Effect.gen(function* () {
-    const signed = yield* artifacts(agentId, artifactPath);
-    if (!("url" in signed) || typeof signed.url !== "string") return yield* Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: "Missing artifact URL." }));
-    const downloader = yield* ArtifactDownloader;
-    return { agentId, artifactPath, ...(yield* downloader.download(signed.url, output, options)) };
-  });
-}

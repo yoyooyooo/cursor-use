@@ -4,10 +4,10 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Layer } from "effect";
-import { bundlePull, bundlePush } from "../src/artifact-bundle.ts";
-import { ArtifactDownloader } from "../src/artifact-download.ts";
-import { CursorApi } from "../src/cursor-api.ts";
-import { Fault } from "../src/errors.ts";
+import { bundlePull, bundlePush } from "../src/modules/artifacts/bundle.ts";
+import { ArtifactDownloader } from "../src/modules/artifacts/download.ts";
+import { CursorApi } from "../src/platform/cursor-api.ts";
+import { Fault } from "../src/kernel/errors.ts";
 
 const sha256Hex = (buf: Uint8Array) => createHash("sha256").update(buf).digest("hex");
 

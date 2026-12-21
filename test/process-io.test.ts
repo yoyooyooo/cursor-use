@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
 
 test("JSON output survives pipe backpressure beyond 64 KiB", async () => {
-  const script = `import { Effect } from 'effect'; import { BunRuntime } from '@effect/platform-bun'; import { writeJson } from './src/output.ts'; writeJson({ok:true,data:'x'.repeat(300000)}).pipe(BunRuntime.runMain);`;
+  const script = `import { Effect } from 'effect'; import { BunRuntime } from '@effect/platform-bun'; import { writeJson } from './src/host/output.ts'; writeJson({ok:true,data:'x'.repeat(300000)}).pipe(BunRuntime.runMain);`;
   const child = Bun.spawn([process.execPath, "--eval", script], { cwd: root, env: { NO_COLOR: "1" }, stdout: "pipe", stderr: "pipe", timeout: 4000 });
   const reader = child.stdout.getReader();
   const chunks: Uint8Array[] = [];
@@ -28,7 +28,7 @@ test("independent processes can initialize and update the same SQLite receipt st
   const children = Array.from({ length: 6 }, (_, index) => {
     const script = `
       import { Effect } from "effect";
-      import { makeReceiptStore } from "./src/receipts.ts";
+      import { makeReceiptStore } from "./src/platform/receipts.ts";
       const store = makeReceiptStore(process.env.CURSOR_USE_STATE_DIR!);
       const now = new Date().toISOString();
       await Effect.runPromise(store.prepare({

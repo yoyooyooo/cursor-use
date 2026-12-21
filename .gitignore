@@ -9,5 +9,5 @@ coverage/
 !.env.example
 .cursor-use/
 .firecrawl/
-artifacts/
+/artifacts/
 *.tgz

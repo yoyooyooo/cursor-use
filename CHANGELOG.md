@@ -6,6 +6,7 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+- Reorganize `src/` into a strict five-layer unidirectional DAG (`host -> workflows -> modules -> platform -> kernel`), breaking the `operations <-> pool <-> vm <-> run-task` circular dependency cluster and adding `test/architecture-dag.test.ts` CI enforcement.
 - Upgrade `effect`, `@effect/platform-bun`, and `@effect/platform-node-shared` to stable `4.2.1` (`effect/cli` with `CliOutput.Presenter`, `effect/encoding` `Sse`, `Schema.StructWithRest` forward-compatible response decoding, and updated zero-dependency core `THIRD_PARTY_NOTICES.md`).
 - Statically import `poolComplete` into delegated cascade reap so a `bun build --compile` binary unpins the parent, releases child leases, and records `cascade_reap` instead of failing to load `pool.ts` from `/$bunfs`.
 - Statically import `cascadeRevokeDelegationsForParent` on `vm down`, `job` finish/cancel, and `run --delegate-pool` so a compiled binary revokes parent delegations without a runtime relative import of `pool.ts` or `vm.ts`.

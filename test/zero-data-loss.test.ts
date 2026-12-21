@@ -12,10 +12,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Layer } from "effect";
-import { ArtifactDownloader } from "../src/artifact-download.ts";
-import { CursorApi } from "../src/cursor-api.ts";
-import { Fault } from "../src/errors.ts";
-import { buildSingleTurnEntrypointScript, jobSubmit, JobStore, makeJobStore } from "../src/job.ts";
+import { ArtifactDownloader } from "../src/modules/artifacts/download.ts";
+import { CursorApi } from "../src/platform/cursor-api.ts";
+import { Fault } from "../src/kernel/errors.ts";
+import { buildSingleTurnEntrypointScript, jobSubmit, JobStore, makeJobStore } from "../src/workflows/job.ts";
 import {
   buildFencedWarmReleaseScript,
   buildPoolSlotHealScript,
@@ -23,8 +23,8 @@ import {
   makePoolStore,
   poolAcquire,
   PoolStore,
-} from "../src/pool.ts";
-import { makeReceiptStore, ReceiptStore } from "../src/receipts.ts";
+} from "../src/modules/pool/service.ts";
+import { makeReceiptStore, ReceiptStore } from "../src/platform/receipts.ts";
 import {
   buildDirtyWorktreeAuditCommand,
   isVolatileRemotePath,
@@ -33,8 +33,8 @@ import {
   vmSsh,
   vmSync,
   VmTransport,
-} from "../src/vm.ts";
-import { vmClusterDown } from "../src/vm-cluster.ts";
+} from "../src/modules/vm/service.ts";
+import { vmClusterDown } from "../src/workflows/vm-cluster.ts";
 
 describe("AH-1692 Slice B: Zero-Data-Loss, Cross-Pool Interlock & Neutral XDG", () => {
   test("1. bundle failure in job.ts preserves source artifact 100% intact, uses persistent stage dir, and records bundleError", () => {

@@ -1,4 +1,4 @@
-import { Data } from "effect";
+import { Data, Effect } from "effect";
 
 export type FaultFields = {
   readonly code: string;
@@ -26,6 +26,16 @@ export function updateFault(error: Fault, patch: Partial<FaultFields>): Fault {
 
 export function redact(text: string, key = process.env.CURSOR_API_KEY): string {
   return key ? text.split(key).join("[REDACTED]") : text;
+}
+
+export function validate<A>(thunk: () => A): Effect.Effect<A, Fault> {
+  return Effect.try({
+    try: thunk,
+    catch: (error) =>
+      error instanceof Fault
+        ? error
+        : new Fault({ code: "INVALID_INPUT", message: "Invalid command input." }),
+  });
 }
 
 export function assertInput(condition: unknown, message: string): asserts condition {

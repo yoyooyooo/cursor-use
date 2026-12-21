@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import { Deferred, Effect, Fiber, Stream } from "effect";
 import { TestClock } from "effect/testing";
-import { CursorApi, makeCursorApi } from "../src/cursor-api.ts";
-import type { WireEvent } from "../src/cursor-events.ts";
-import { Fault } from "../src/errors.ts";
-import { resolveAfterEvent, streamAgent, streamRun } from "../src/run-stream.ts";
+import { CursorApi, makeCursorApi } from "../src/platform/cursor-api.ts";
+import type { WireEvent } from "../src/platform/cursor-events.ts";
+import { Fault } from "../src/kernel/errors.ts";
+import { resolveAfterEvent, streamAgent, streamRun } from "../src/modules/agents/run-stream.ts";
 
 const agentId = "bc-stream-test";
 const runId = "run-stream-test";

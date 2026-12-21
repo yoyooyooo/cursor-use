@@ -4,13 +4,13 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Effect } from "effect";
-import { version } from "../package.json";
-import embeddedSkillMarkdown from "../skills/cursor-use/SKILL.md" with { type: "text" };
-import refVmPool from "../skills/cursor-use/references/vm-pool.md" with { type: "text" };
-import refJobsArtifacts from "../skills/cursor-use/references/jobs-artifacts.md" with { type: "text" };
-import refEnvsModels from "../skills/cursor-use/references/envs-models.md" with { type: "text" };
-import refRecovery from "../skills/cursor-use/references/recovery.md" with { type: "text" };
-import { assertInput, Fault } from "./errors.ts";
+import { version } from "../../../package.json";
+import embeddedSkillMarkdown from "../../../skills/cursor-use/SKILL.md" with { type: "text" };
+import refVmPool from "../../../skills/cursor-use/references/vm-pool.md" with { type: "text" };
+import refJobsArtifacts from "../../../skills/cursor-use/references/jobs-artifacts.md" with { type: "text" };
+import refEnvsModels from "../../../skills/cursor-use/references/envs-models.md" with { type: "text" };
+import refRecovery from "../../../skills/cursor-use/references/recovery.md" with { type: "text" };
+import { assertInput, Fault } from "../../kernel/errors.ts";
 
 export const SKILL_NAME = "cursor-use";
 export const SKILL_MARKER_FILENAME = ".cursor-use-skill.json";
@@ -89,29 +89,46 @@ function isVirtualBunfsPath(candidate: string): boolean {
 }
 
 function tryPackageTreeSkillPath(): { readonly path: string; readonly referencesDir: string } | undefined {
-  try {
-    const candidate = fileURLToPath(new URL("../skills/cursor-use/SKILL.md", import.meta.url));
-    if (isVirtualBunfsPath(candidate)) return undefined;
-    const st = lstatSync(candidate, { throwIfNoEntry: false });
-    if (!st || !st.isFile()) return undefined;
-    const diskContent = readFileSync(candidate, "utf8");
-    const diskSha = createHash("sha256").update(diskContent, "utf8").digest("hex");
-    if (diskSha !== SKILL_SHA256) return undefined;
-    const referencesDir = join(dirname(candidate), "references");
-    const refsDirStat = lstatSync(referencesDir, { throwIfNoEntry: false });
-    if (!refsDirStat || refsDirStat.isSymbolicLink() || !refsDirStat.isDirectory()) return undefined;
-    for (const ref of Object.values(EMBEDDED_REFERENCES)) {
-      const refPath = join(referencesDir, ref.filename);
-      const refStat = lstatSync(refPath, { throwIfNoEntry: false });
-      if (!refStat || refStat.isSymbolicLink() || !refStat.isFile()) return undefined;
-      const expectedSha = createHash("sha256").update(ref.content, "utf8").digest("hex");
-      const actualSha = createHash("sha256").update(readFileSync(refPath, "utf8"), "utf8").digest("hex");
-      if (actualSha !== expectedSha) return undefined;
+  // Cover both unbundled source (`src/modules/skill/service.ts`) and bundled `dist/main.js`.
+  const relativeCandidates = [
+    "../../../skills/cursor-use/SKILL.md",
+    "../skills/cursor-use/SKILL.md",
+  ] as const;
+  for (const rel of relativeCandidates) {
+    try {
+      const candidate = fileURLToPath(new URL(rel, import.meta.url));
+      if (isVirtualBunfsPath(candidate)) continue;
+      const st = lstatSync(candidate, { throwIfNoEntry: false });
+      if (!st || !st.isFile()) continue;
+      const diskContent = readFileSync(candidate, "utf8");
+      const diskSha = createHash("sha256").update(diskContent, "utf8").digest("hex");
+      if (diskSha !== SKILL_SHA256) continue;
+      const referencesDir = join(dirname(candidate), "references");
+      const refsDirStat = lstatSync(referencesDir, { throwIfNoEntry: false });
+      if (!refsDirStat || refsDirStat.isSymbolicLink() || !refsDirStat.isDirectory()) continue;
+      let refsValid = true;
+      for (const ref of Object.values(EMBEDDED_REFERENCES)) {
+        const refPath = join(referencesDir, ref.filename);
+        const refStat = lstatSync(refPath, { throwIfNoEntry: false });
+        if (!refStat || refStat.isSymbolicLink() || !refStat.isFile()) {
+          refsValid = false;
+          break;
+        }
+        const expectedSha = createHash("sha256").update(ref.content, "utf8").digest("hex");
+        const actualSha = createHash("sha256").update(readFileSync(refPath, "utf8"), "utf8").digest("hex");
+        if (actualSha !== expectedSha) {
+          refsValid = false;
+          break;
+        }
+      }
+      if (refsValid) {
+        return { path: candidate, referencesDir };
+      }
+    } catch {
+      continue;
     }
-    return { path: candidate, referencesDir };
-  } catch {
-    return undefined;
   }
+  return undefined;
 }
 
 function writeFileAtomically(targetPath: string, content: string): void {

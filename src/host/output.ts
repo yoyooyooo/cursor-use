@@ -1,5 +1,5 @@
 import { Effect } from "effect";
-import { Fault, redact } from "./errors.ts";
+import { Fault, redact } from "../kernel/errors.ts";
 
 export function writeJson(value: unknown, stream: "stdout" | "stderr" = "stdout") {
   return Effect.tryPromise({

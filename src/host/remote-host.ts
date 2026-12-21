@@ -8,8 +8,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { parseSshHostUrl, tryLoadUserConfigSync, type ParsedSshHost } from "./config.ts";
-import { assertInput, Fault } from "./errors.ts";
+import { parseSshHostUrl, tryLoadUserConfigSync, type ParsedSshHost } from "../platform/config.ts";
+import { assertInput, Fault } from "../kernel/errors.ts";
 
 export interface ForwardDecision {
   readonly shouldForward: boolean;

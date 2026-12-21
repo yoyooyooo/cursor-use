@@ -1,6 +1,6 @@
 import { Effect, Stream } from "effect";
 import { Sse } from "effect/encoding";
-import { Fault } from "./errors.ts";
+import { Fault } from "../kernel/errors.ts";
 import { httpFailure, networkFailure, openCursorResponse, readResponseText, type ClientOptions } from "./http-boundary.ts";
 
 export type WireEvent = { event: string; id?: string | undefined; data: Record<string, unknown>; retentionSeconds?: number | undefined };

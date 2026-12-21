@@ -2,10 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { open, readdir, lstat, stat, mkdir, rename, rm, chmod, realpath } from "node:fs/promises";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { Effect, Schema } from "effect";
-import { ArtifactDownloader, downloadArtifact, MAX_ARTIFACT_DOWNLOAD_BYTES } from "./artifact-download.ts";
-import type { CursorApi } from "./cursor-api.ts";
-import { assertInput, Fault, validateAgentId } from "./errors.ts";
-import { validate } from "./operations.ts";
+import { ArtifactDownloader, downloadArtifact, MAX_ARTIFACT_DOWNLOAD_BYTES } from "./download.ts";
+import type { CursorApi } from "../../platform/cursor-api.ts";
+import { assertInput, Fault, validateAgentId } from "../../kernel/errors.ts";
+import { validate } from "../agents/operations.ts";
 
 export const DEFAULT_BUNDLE_CHUNK_MB = 90;
 export const DEFAULT_BUNDLE_PULL_MAX_BYTES = 512 * 1024 * 1024;
