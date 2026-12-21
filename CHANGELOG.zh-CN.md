@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+## 0.10.0 - 2026-12-21
+
 - 全仓零裸墙钟与零裸定时器收口（`effect@4.2.1`）：清除 `src/modules/bridge/delegation.ts`、`test/pool-delegation.test.ts` 与 `verify-cursor-use` 中全部裸 `setTimeout` / `clearTimeout` / `socket.setTimeout` / `Bun.sleepSync`（全面收编为 `Effect.callback` + `Effect.timeoutOrElse`、`Effect.sleep` 及 `FiberMap` 托管的空闲套接字生命周期），通过 `src/kernel/clock.ts` 将 `src/` 内全部 45 处 `Date.now()` 与 18 处无参 `new Date()` 统一收编至 Effect `Clock`，并在 `test/architecture-dag.test.ts` 固化零裸定时器与零裸墙钟静态架构门禁。
 - 环境变量配置、机密类型级脱敏、可观测追踪与确定性测试时钟原生化（`effect@4.2.1`）：新增 `src/platform/env-config.ts` 基于 `Config` + `ConfigProvider` 统一收编 `CURSOR_API_KEY`、`CURSOR_USE_POOL_TOKEN` 及 `CURSOR_USE_*` 环境变量解析与有界校验，将 API 密钥、委托令牌及 `mk_ephem_*` 内存脉冲令牌全面封装为 `Redacted.Redacted<string>`（并在 SSH `stdin` 注入完成后立即执行 `Redacted.wipeUnsafe` 内存擦除），为核心工作流与模块入口统一标注 `Effect.fn("module.operation")` 分层追踪 Span，并将轮询/退避等待单测迁移至 `effect/testing` `TestClock` 确定性虚拟时钟。
 - 状态存储、SQLite 资源门禁与温池结构化并发原生化（`effect@4.2.1`）：新增 `StateDb`（`src/platform/sqlite.ts`）统一托管 `bun:sqlite` WAL/PRAGMA、单次 schema 迁移、进程内 `Semaphore` 写串行与跨进程 `LOCAL_STORE_BUSY` 重试，在 `src/host/layers.ts` 提供统一 `RuntimeLiveLayer` 与纯内存 `:memory:` / 隔离目录 `makeRuntimeTestLayer`（涵盖 `IdGen`、`TraceStore`、`ReceiptStore`、`QuotaStore`、`PoolStore`、`PoolDelegationStore`、`JobStore`、`PoolBridgeRegistry`），以 `Semaphore` 与 `Effect.uninterruptibleMask` 收编 `vm reconcile` 有界并发、换班与 `cascade_reap` 收束，以 `SynchronizedRef` + `Effect.onExit` 保障 Fiber 中断时原子回滚温池租约与 `tier_preempted_by_high` 抢占标记，并以 `Scope` + `Latch` + `FiberMap.makeRuntime` 托管反向桥看门狗与入站 RPC Fiber。
