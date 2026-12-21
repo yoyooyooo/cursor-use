@@ -1224,8 +1224,7 @@ function computeJobFingerprint(payload: Record<string, unknown>): string {
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
-export function jobSubmit(options: JobSubmitOptions) {
-  return Effect.gen(function* () {
+export const jobSubmit = Effect.fn("job.submit")(function* (options: JobSubmitOptions) {
     const config = yield* loadUserConfig();
     const jobStore = yield* JobStore;
 
@@ -1617,8 +1616,7 @@ export function jobSubmit(options: JobSubmitOptions) {
       pollAfterSec: 15,
       nextCommand: `cursor-use job status ${jobId} --json`,
     };
-  });
-}
+});
 
 const POST_FINISH_ARTIFACT_GRACE_DELAYS_MS = [1_500, 2_500, 4_000] as const;
 
@@ -1661,12 +1659,11 @@ function fetchJobResultArtifact(
   });
 }
 
-export function jobStatus(options: {
+export const jobStatus = Effect.fn("job.status")(function* (options: {
   readonly jobId?: string | undefined;
   readonly requestId?: string | undefined;
   readonly refresh?: boolean | undefined;
 } = {}) {
-  return Effect.gen(function* () {
     const jobStore = yield* JobStore;
     let job = yield* resolveJobRecord(jobStore, options);
     const shouldRefresh = options.refresh !== false && job.state !== "pulled" && job.state !== "archived";
@@ -1794,10 +1791,9 @@ export function jobStatus(options: {
       ...(job.state === "running" ? { pollAfterSec: 15 } : {}),
       nextCommand,
     };
-  });
-}
+});
 
-export function jobResume(options: {
+export const jobResume = Effect.fn("job.resume")(function* (options: {
   readonly jobId: string;
   readonly requestId?: string | undefined;
   readonly maxEpochs?: number | undefined;
@@ -1807,7 +1803,6 @@ export function jobResume(options: {
   readonly intervalSeconds?: number | undefined;
   readonly dryRun?: boolean | undefined;
 }) {
-  return Effect.gen(function* () {
     const config = yield* loadUserConfig();
     const jobStore = yield* JobStore;
     const refreshed = yield* jobStatus({ jobId: options.jobId, refresh: true });
@@ -1939,10 +1934,9 @@ export function jobResume(options: {
       pollAfterSec: 15,
       nextCommand: `cursor-use job status ${job.jobId} --json`,
     };
-  });
-}
+});
 
-export function jobPull(options: {
+export const jobPull = Effect.fn("job.pull")(function* (options: {
   readonly jobId?: string | undefined;
   readonly outDir: string;
   readonly concurrency?: number | undefined;
@@ -1951,7 +1945,6 @@ export function jobPull(options: {
   readonly retries?: number | undefined;
   readonly archive?: boolean | undefined;
 }) {
-  return Effect.gen(function* () {
     const jobStore = yield* JobStore;
     const status = yield* jobStatus({ jobId: options.jobId, refresh: true });
     let job = status.job;
@@ -2042,14 +2035,12 @@ export function jobPull(options: {
       pulledFiles,
       archived,
     };
-  });
-}
+});
 
-export function jobList(options: {
+export const jobList = Effect.fn("job.list")(function* (options: {
   readonly state?: string | undefined;
   readonly limit?: number | undefined;
 } = {}) {
-  return Effect.gen(function* () {
     const jobStore = yield* JobStore;
     const stateFilter = yield* operations.validate(() => {
       if (options.state === undefined) return undefined;
@@ -2067,14 +2058,12 @@ export function jobList(options: {
       count: items.length,
       items,
     };
-  });
-}
+});
 
-export function jobCancel(options: {
+export const jobCancel = Effect.fn("job.cancel")(function* (options: {
   readonly jobId?: string | undefined;
   readonly archive?: boolean | undefined;
 }) {
-  return Effect.gen(function* () {
     const jobStore = yield* JobStore;
     let job = yield* resolveJobRecord(jobStore, { jobId: options.jobId });
     let cancelledRunId: string | null = null;
@@ -2112,5 +2101,4 @@ export function jobCancel(options: {
       cancelledRunId,
       archived,
     };
-  });
-}
+});

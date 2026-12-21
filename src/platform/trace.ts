@@ -1,9 +1,9 @@
 import { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { Context, Effect, Layer, Option } from "effect";
-import { Fault } from "../kernel/errors.ts";
+import { loadCursorUseEnv, readCursorUseEnvSync } from "./env-config.ts";
+import { Fault, type SecretInput, unwrapSecret } from "../kernel/errors.ts";
 import { resolveStateDbTarget, StateDb, type StateDbService } from "./sqlite.ts";
 
 export const LIFECYCLE_RETENTION_MS = 30 * 86_400_000;
@@ -76,29 +76,36 @@ const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/(CURSOR_USE_POOL_TOKEN\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)/g, "$1[REDACTED]"],
 ];
 
-export function redactLifecycleText(text: string): string {
+export function redactLifecycleText(text: string, extraSecrets: ReadonlyArray<SecretInput> = []): string {
   let out = text;
-  const apiKey = process.env.CURSOR_API_KEY?.trim();
-  if (apiKey && apiKey.length >= 6) out = out.split(apiKey).join("[REDACTED]");
-  const poolToken = process.env.CURSOR_USE_POOL_TOKEN?.trim();
-  if (poolToken && poolToken.length >= 6) out = out.split(poolToken).join("[REDACTED]");
+  const envCfg = readCursorUseEnvSync();
+  const candidates: Array<SecretInput> = [
+    Option.getOrUndefined(envCfg.apiKey),
+    Option.getOrUndefined(envCfg.poolToken),
+    ...extraSecrets,
+  ];
+  for (const candidate of candidates) {
+    const raw = unwrapSecret(candidate)?.trim();
+    if (raw && raw.length >= 6) {
+      out = out.split(raw).join("[REDACTED]");
+    }
+  }
   for (const [pattern, replacement] of SECRET_PATTERNS) {
     out = out.replace(pattern, replacement);
   }
   return out;
 }
 
-export function redactLifecycleValue(value: unknown): unknown {
+export function redactLifecycleValue(value: unknown, extraSecrets: ReadonlyArray<SecretInput> = []): unknown {
   try {
-    return JSON.parse(redactLifecycleText(JSON.stringify(value ?? {}))) as unknown;
+    return JSON.parse(redactLifecycleText(JSON.stringify(value ?? {}), extraSecrets)) as unknown;
   } catch {
     return {};
   }
 }
 
 export function resolveTraceStateDir(explicit?: string | undefined): string {
-  const fromEnv = process.env.CURSOR_USE_STATE_DIR?.trim();
-  return explicit?.trim() || fromEnv || join(homedir(), ".local", "state", "cursor-use");
+  return explicit?.trim() || readCursorUseEnvSync().stateDir;
 }
 
 function ensureLifecycleSchema(db: Database): void {
@@ -176,9 +183,16 @@ function rowToEvent(row: EventRow): LifecycleEventRecord {
   };
 }
 
-function insertLifecycleEventOnDb(db: Database, event: LifecycleEventInput): number {
+function insertLifecycleEventOnDb(
+  db: Database,
+  event: LifecycleEventInput,
+  extraSecrets: ReadonlyArray<SecretInput> = [],
+): number {
   const createdAtMs = event.createdAtMs ?? Date.now();
-  const detailsJson = redactLifecycleText(JSON.stringify(redactLifecycleValue(event.details ?? {})));
+  const detailsJson = redactLifecycleText(
+    JSON.stringify(redactLifecycleValue(event.details ?? {}, extraSecrets)),
+    extraSecrets,
+  );
   db.query("DELETE FROM lifecycle_events WHERE created_at_ms < ?").run(createdAtMs - LIFECYCLE_RETENTION_MS);
   const result = db.query(`
     INSERT INTO lifecycle_events (
@@ -186,14 +200,14 @@ function insertLifecycleEventOnDb(db: Database, event: LifecycleEventInput): num
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     createdAtMs,
-    redactLifecycleText(event.eventType),
-    event.agentId ? redactLifecycleText(event.agentId) : null,
-    event.vmName ? redactLifecycleText(event.vmName) : null,
-    event.slotId ? redactLifecycleText(event.slotId) : null,
-    event.leaseId ? redactLifecycleText(event.leaseId) : null,
-    event.jobId ? redactLifecycleText(event.jobId) : null,
-    event.delegationId ? redactLifecycleText(event.delegationId) : null,
-    event.requestId ? redactLifecycleText(event.requestId) : null,
+    redactLifecycleText(event.eventType, extraSecrets),
+    event.agentId ? redactLifecycleText(event.agentId, extraSecrets) : null,
+    event.vmName ? redactLifecycleText(event.vmName, extraSecrets) : null,
+    event.slotId ? redactLifecycleText(event.slotId, extraSecrets) : null,
+    event.leaseId ? redactLifecycleText(event.leaseId, extraSecrets) : null,
+    event.jobId ? redactLifecycleText(event.jobId, extraSecrets) : null,
+    event.delegationId ? redactLifecycleText(event.delegationId, extraSecrets) : null,
+    event.requestId ? redactLifecycleText(event.requestId, extraSecrets) : null,
     detailsJson,
   );
   return Number(result.lastInsertRowid);
@@ -236,12 +250,19 @@ function queryLifecycleEventsOnDb(
 export function makeTraceStore(target?: string | StateDbService | undefined): TraceStoreService {
   const stateDb = resolveStateDbTarget(target);
   const record = (event: LifecycleEventInput): Effect.Effect<number, Fault> =>
-    stateDb.writeTx(
-      "Unable to append cursor-use lifecycle trace.",
-      "trace_v1",
-      ensureLifecycleSchema,
-      (db) => insertLifecycleEventOnDb(db, event),
-    );
+    Effect.gen(function* () {
+      const envCfg = yield* loadCursorUseEnv;
+      const secrets: ReadonlyArray<SecretInput> = [
+        Option.getOrUndefined(envCfg.apiKey),
+        Option.getOrUndefined(envCfg.poolToken),
+      ];
+      return yield* stateDb.writeTx(
+        "Unable to append cursor-use lifecycle trace.",
+        "trace_v1",
+        ensureLifecycleSchema,
+        (db) => insertLifecycleEventOnDb(db, event, secrets),
+      );
+    });
   return {
     stateDir: stateDb.stateDir,
     record,
@@ -260,7 +281,8 @@ export const TraceStoreLive: Layer.Layer<TraceStore> = Layer.effect(
   TraceStore,
   Effect.gen(function* () {
     const dbOpt = yield* Effect.serviceOption(StateDb);
-    return makeTraceStore(Option.isSome(dbOpt) ? dbOpt.value : resolveTraceStateDir());
+    const envCfg = yield* loadCursorUseEnv;
+    return makeTraceStore(Option.isSome(dbOpt) ? dbOpt.value : envCfg.stateDir);
   }),
 );
 
@@ -324,13 +346,13 @@ export function queryLifecycleEvents(input: {
   }
 }
 
-export function traceEvents(input: {
+export const traceEvents: (input: {
   readonly selector: string;
   readonly limit?: number | undefined;
   readonly eventType?: string | undefined;
   readonly stateDir?: string | undefined;
-}): Effect.Effect<{ readonly schema: "v1"; readonly selector: string; readonly events: ReadonlyArray<LifecycleEventRecord> }, Fault> {
-  return Effect.gen(function* () {
+}) => Effect.Effect<{ readonly schema: "v1"; readonly selector: string; readonly events: ReadonlyArray<LifecycleEventRecord> }, Fault> =
+  Effect.fn("trace.query")(function* (input) {
     const traceOpt = yield* Effect.serviceOption(TraceStore);
     if (input.stateDir === undefined && Option.isSome(traceOpt)) {
       const events = yield* traceOpt.value.query(input);
@@ -339,4 +361,3 @@ export function traceEvents(input: {
     const events = yield* makeTraceStore(input.stateDir).query(input);
     return { schema: "v1" as const, selector: input.selector.trim(), events };
   });
-}

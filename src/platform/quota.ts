@@ -1,8 +1,13 @@
 import type { Database } from "bun:sqlite";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { Context, Effect, Layer, Option } from "effect";
 import { tryLoadQuotaConfigSync, type QuotaPoolConfig, type UserConfig } from "./config.ts";
+import {
+  ENV_DEFAULT_QUOTA_COOLDOWN_SECONDS,
+  ENV_DEFAULT_RATE_LIMIT_PER_HOUR,
+  ENV_DEFAULT_RATE_LIMIT_PER_MINUTE,
+  loadCursorUseEnv,
+  readCursorUseEnvSync,
+} from "./env-config.ts";
 import { assertInput, Fault } from "../kernel/errors.ts";
 import { resolveStateDbTarget, StateDb, type StateDbService } from "./sqlite.ts";
 import { makeTraceStore } from "./trace.ts";
@@ -15,9 +20,9 @@ export type QuotaPoolId = string;
 export type ModelQuotaClass = QuotaBarId | "premium";
 export type LowCostTier = "cheap" | "tiny";
 
-export const DEFAULT_RATE_LIMIT_PER_MINUTE = 240;
-export const DEFAULT_RATE_LIMIT_PER_HOUR = 4_800;
-export const DEFAULT_QUOTA_COOLDOWN_SECONDS = 900;
+export const DEFAULT_RATE_LIMIT_PER_MINUTE = ENV_DEFAULT_RATE_LIMIT_PER_MINUTE;
+export const DEFAULT_RATE_LIMIT_PER_HOUR = ENV_DEFAULT_RATE_LIMIT_PER_HOUR;
+export const DEFAULT_QUOTA_COOLDOWN_SECONDS = ENV_DEFAULT_QUOTA_COOLDOWN_SECONDS;
 export const DEFAULT_RATE_AUTO_WAIT_MS = 3_000;
 
 export const DEFAULT_CHEAP_TIER_SPECS = [
@@ -262,14 +267,6 @@ export class QuotaStore extends Context.Service<QuotaStore, {
   readonly acquireRateSlot: (method: string, path: string, nowMs?: number) => Effect.Effect<RateLimiterSnapshot, Fault>;
 }>()("cursor-use/QuotaStore") {}
 
-function resolveEnvInt(name: string, fallback: number, min: number, max: number): number {
-  const raw = process.env[name];
-  if (!raw) return fallback;
-  const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed < min || parsed > max) return fallback;
-  return parsed;
-}
-
 function ensureQuotaSchema(db: Database): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS quota_bars (
@@ -299,9 +296,10 @@ export function makeQuotaStore(
 ): typeof QuotaStore.Service {
   const stateDb = resolveStateDbTarget(target);
   const traceStore = makeTraceStore(stateDb);
-  const perMinuteLimit = config.perMinuteLimit ?? resolveEnvInt("CURSOR_USE_RATE_LIMIT_PER_MIN", DEFAULT_RATE_LIMIT_PER_MINUTE, 1, 10_000);
-  const perHourLimit = config.perHourLimit ?? resolveEnvInt("CURSOR_USE_RATE_LIMIT_PER_HOUR", DEFAULT_RATE_LIMIT_PER_HOUR, 1, 100_000);
-  const defaultCooldownSeconds = config.cooldownSeconds ?? resolveEnvInt("CURSOR_USE_QUOTA_COOLDOWN_SEC", DEFAULT_QUOTA_COOLDOWN_SECONDS, 5, 86_400);
+  const envDefaults = readCursorUseEnvSync();
+  const perMinuteLimit = config.perMinuteLimit ?? envDefaults.rateLimitPerMinute;
+  const perHourLimit = config.perHourLimit ?? envDefaults.rateLimitPerHour;
+  const defaultCooldownSeconds = config.cooldownSeconds ?? envDefaults.quotaCooldownSeconds;
   const maxAutoWaitMs = config.maxAutoWaitMs ?? DEFAULT_RATE_AUTO_WAIT_MS;
 
   const using = <A>(body: (db: Database) => A): Effect.Effect<A, Fault> =>
@@ -512,7 +510,7 @@ export function makeQuotaStore(
 }
 
 function resolveQuotaDefaultStateDir(): string {
-  return process.env.CURSOR_USE_STATE_DIR ?? join(homedir(), ".local", "state", "cursor-use");
+  return readCursorUseEnvSync().stateDir;
 }
 
 export const defaultStateDir = () => resolveQuotaDefaultStateDir();
@@ -521,6 +519,13 @@ export const QuotaStoreLive: Layer.Layer<QuotaStore> = Layer.effect(
   QuotaStore,
   Effect.gen(function* () {
     const dbOpt = yield* Effect.serviceOption(StateDb);
-    return makeQuotaStore(Option.isSome(dbOpt) ? dbOpt.value : defaultStateDir(), tryLoadQuotaConfigSync());
+    const envCfg = yield* loadCursorUseEnv;
+    const diskCfg = tryLoadQuotaConfigSync() ?? {};
+    return makeQuotaStore(Option.isSome(dbOpt) ? dbOpt.value : envCfg.stateDir, {
+      ...diskCfg,
+      perMinuteLimit: diskCfg.perMinuteLimit ?? envCfg.rateLimitPerMinute,
+      perHourLimit: diskCfg.perHourLimit ?? envCfg.rateLimitPerHour,
+      cooldownSeconds: diskCfg.cooldownSeconds ?? envCfg.quotaCooldownSeconds,
+    });
   }),
 );

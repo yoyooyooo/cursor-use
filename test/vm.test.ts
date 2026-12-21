@@ -1,4 +1,5 @@
 import { vmDown, vmReconcile } from "../src/workflows/vm-lifecycle.ts";
+import { driveWithTestClock } from "./helpers/virtual-clock.ts";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -469,6 +470,27 @@ function makeMockVmHarness(options: {
     });
   };
 
+  const runVirtual = <A, E>(
+    eff: Effect.Effect<A, E, CursorApi | ReceiptStore | VmTransport | ArtifactDownloader>,
+    stepMs = 500,
+  ) => {
+    const prevHome = process.env.HOME;
+    const prevKey = process.env.CURSOR_API_KEY;
+    process.env.HOME = home;
+    process.env.CURSOR_API_KEY = "test-key";
+    const driven = driveWithTestClock(eff, {
+      initialTimeMs: nowEpoch * 1000,
+      stepMs,
+      onStep: (virtualNowMs) => {
+        nowEpoch = Math.floor(virtualNowMs / 1000);
+      },
+    }).pipe(Effect.provide(layer));
+    return Effect.runPromise(driven).finally(() => {
+      if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+      if (prevKey === undefined) delete process.env.CURSOR_API_KEY; else process.env.CURSOR_API_KEY = prevKey;
+    });
+  };
+
   return {
     home,
     stateDir,
@@ -496,6 +518,7 @@ function makeMockVmHarness(options: {
     enqueueRsyncResult: (res: { exitCode: number; stderr?: string }) => { rsyncExitQueue.push(res); },
     getLatestIds: () => ({ agentId: latestAgentId, runId: latestRunId }),
     run,
+    runVirtual,
   };
 }
 
@@ -2464,12 +2487,15 @@ test("v0.6.6: chooseVmDefaultModel prefers @cheap -> @tiny -> @flash, vmSync ret
     delete process.env.CURSOR_API_KEY;
     try {
       const synced = await Effect.runPromise(
-        vmSync({
-          name: "v066-box",
-          direction: "push",
-          source: localStageDir,
-          destination: "/home/ubuntu/recovery/stage",
-        }).pipe(Effect.provide(customLayer)),
+        driveWithTestClock(
+          vmSync({
+            name: "v066-box",
+            direction: "push",
+            source: localStageDir,
+            destination: "/home/ubuntu/recovery/stage",
+          }),
+          { initialTimeMs: 1_800_000_000_000, stepMs: 250 },
+        ).pipe(Effect.provide(customLayer)),
       );
       expect(synced).toMatchObject({
         direction: "push",
@@ -2548,7 +2574,7 @@ test("v0.7.0: dual-platform ubuntu/lume SSH discovery & stickiness, vm exec --de
 
   h.enqueueRsyncResult({ exitCode: 255, stderr: "ssh_exchange_identification: Connection closed" });
   h.enqueueRsyncResult({ exitCode: 0 });
-  const pushed = await h.run(vmSync({ direction: "push", name: "mac-probe", source: "./bundle", destination: "/tmp/bundle" }));
+  const pushed = await h.runVirtual(vmSync({ direction: "push", name: "mac-probe", source: "./bundle", destination: "/tmp/bundle" }), 250);
   expect(pushed).toMatchObject({
     direction: "push",
     driver: "rsync",
@@ -2591,7 +2617,7 @@ test("v0.7.0: dual-platform ubuntu/lume SSH discovery & stickiness, vm exec --de
     vmRemoteUserRejectStderr: 'tailscale: failed to look up local user "ubuntu"',
   });
   await expect(
-    slowHarness.run(vmUp({ scratch: true, timeoutSeconds: 10, requestId: "req-v070-slow-1" })),
+    slowHarness.runVirtual(vmUp({ scratch: true, timeoutSeconds: 10, requestId: "req-v070-slow-1" }), 1_000),
   ).rejects.toMatchObject({
     code: "WAIT_TIMEOUT",
     nextStep: "recheck-vm-list-or-rerun-vm-up",

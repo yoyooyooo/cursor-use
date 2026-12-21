@@ -16,8 +16,9 @@ import { Clock, Effect, Exit, Layer, Option, Schema, SynchronizedRef } from "eff
 import { tryLoadUserConfigSync } from "../../platform/config.ts";
 import type { ArtifactDownloader } from "../../platform/artifact-downloader.ts";
 import type { CursorApi } from "../../platform/cursor-api.ts";
+import { readCursorUseEnvSync } from "../../platform/env-config.ts";
 import { resolveEnvironmentCapabilities } from "../env/environments.ts";
-import { assertInput, Fault, redact } from "../../kernel/errors.ts";
+import { assertInput, Fault, redact, type SecretInput, unwrapSecret } from "../../kernel/errors.ts";
 import * as operations from "../agents/operations.ts";
 import { defaultStateDir, QuotaStore } from "../../platform/quota.ts";
 import { ReceiptStore } from "../../platform/receipts.ts";
@@ -162,9 +163,12 @@ export function parsePoolDurationSeconds(raw: string | number | undefined, fallb
  * Hard Zero-Key security invariant: ensures exported slot descriptors NEVER carry
  * CURSOR_API_KEY or token-shaped credentials onto zero-key data-plane hosts.
  */
-export function assertZeroKeyDescriptor(descriptor: PoolSlotDescriptor, secretKey = process.env.CURSOR_API_KEY): PoolSlotDescriptor {
+export function assertZeroKeyDescriptor(
+  descriptor: PoolSlotDescriptor,
+  secretKey: SecretInput = Option.getOrUndefined(readCursorUseEnvSync().apiKey),
+): PoolSlotDescriptor {
   const validated = Schema.decodeUnknownSync(PoolSlotDescriptorSchema, { onExcessProperty: "error" })(descriptor);
-  const trimmedSecret = secretKey?.trim();
+  const trimmedSecret = unwrapSecret(secretKey)?.trim();
   if (trimmedSecret && trimmedSecret.length > 0) {
     for (const val of Object.values(validated)) {
       if (typeof val === "string" && val.includes(trimmedSecret)) {
@@ -1345,8 +1349,11 @@ export type PoolAcquireResult = {
 
 type PoolRuntimeEnv = CursorApi | ReceiptStore | VmTransport | ArtifactDownloader;
 
-export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcquireResult, Fault, PoolStore | PoolRuntimeEnv> {
-  return Effect.gen(function* () {
+export const poolAcquire: (
+  options: PoolAcquireOptions,
+) => Effect.Effect<PoolAcquireResult, Fault, PoolStore | PoolRuntimeEnv> = Effect.fn("pool.acquire")(function* (
+  options: PoolAcquireOptions,
+) {
     const proxyEnv = options.selfEnv ?? process.env;
     if (options.delegatePool !== undefined && isDelegationProxyEnvActive(proxyEnv)) {
       return yield* Effect.fail(new Fault({
@@ -1954,8 +1961,7 @@ export function poolAcquire(options: PoolAcquireOptions): Effect.Effect<PoolAcqu
       ...(delegationInfo ? { delegation: delegationInfo } : {}),
       events,
     };
-  });
-}
+});
 
 export function buildFencedWarmReleaseScript(leaseId: string, expEpoch: number): string {
   return [
@@ -2010,7 +2016,7 @@ export type PoolReleaseResult = {
   }>;
 };
 
-export function poolRelease(options: {
+export const poolRelease: (options: {
   readonly slotId?: string | undefined;
   readonly agentId?: string | undefined;
   readonly ownerId?: string | undefined;
@@ -2023,8 +2029,9 @@ export function poolRelease(options: {
   readonly selfOptions?: { readonly cursorOptExists?: boolean; readonly persistJsonPath?: string } | undefined;
   readonly __bypassDelegationProxy?: boolean | undefined;
   readonly __rpcTransport?: PoolDelegationRpcTransport | undefined;
-}): Effect.Effect<PoolReleaseResult, Fault, PoolStore | PoolRuntimeEnv> {
-  return Effect.gen(function* () {
+}) => Effect.Effect<PoolReleaseResult, Fault, PoolStore | PoolRuntimeEnv> = Effect.fn("pool.release")(function* (
+  options,
+) {
     const proxyEnv = options.selfEnv ?? process.env;
     if (!options.__bypassDelegationProxy && isDelegationProxyEnvActive(proxyEnv)) {
       const creds = readActiveDelegationCredentials(proxyEnv)!;
@@ -2233,10 +2240,9 @@ export function poolRelease(options: {
       ...(cascadeReleasedChildCount > 0 ? { cascadeReleasedChildCount } : {}),
       items,
     };
-  });
-}
+});
 
-export function poolStatus(options: {
+export const poolStatus: (options?: {
   readonly env?: string | undefined;
   readonly state?: string | undefined;
   readonly ownerId?: string | undefined;
@@ -2244,8 +2250,7 @@ export function poolStatus(options: {
   readonly selfEnv?: Readonly<Record<string, string | undefined>> | undefined;
   readonly __bypassDelegationProxy?: boolean | undefined;
   readonly __rpcTransport?: PoolDelegationRpcTransport | undefined;
-} = {}): Effect.Effect<any, Fault, PoolStore | PoolRuntimeEnv> {
-  return Effect.gen(function* () {
+}) => Effect.Effect<any, Fault, PoolStore | PoolRuntimeEnv> = Effect.fn("pool.status")(function* (options = {}) {
     const proxyEnv = options.selfEnv ?? process.env;
     if (!options.__bypassDelegationProxy && isDelegationProxyEnvActive(proxyEnv)) {
       const creds = readActiveDelegationCredentials(proxyEnv)!;
@@ -2316,8 +2321,7 @@ export function poolStatus(options: {
       activeLeases,
       events,
     };
-  });
-}
+});
 
 export const DEFAULT_RECOMMEND_ROLLOVER_AFTER_SECONDS = 79_200;
 
@@ -2335,9 +2339,10 @@ export function buildPoolLeaseExpiresStampScript(expiresEpoch: number): string {
 
 function recommendRolloverThreshold(explicit?: number): number {
   if (explicit !== undefined) return explicit;
-  const fromEnv = Number.parseInt(process.env.CURSOR_USE_RECOMMEND_ROLLOVER_AFTER_SEC ?? "", 10);
-  if (Number.isInteger(fromEnv) && fromEnv >= 60 && fromEnv <= 86_400) return fromEnv;
-  return DEFAULT_RECOMMEND_ROLLOVER_AFTER_SECONDS;
+  return Option.getOrElse(
+    readCursorUseEnvSync().recommendRolloverAfterSeconds,
+    () => DEFAULT_RECOMMEND_ROLLOVER_AFTER_SECONDS,
+  );
 }
 
 export type PoolRenewResult = {
@@ -2353,7 +2358,7 @@ export type PoolRenewResult = {
   readonly reason?: "tier_preempted_by_high" | undefined;
 };
 
-export function poolRenew(options: {
+export const poolRenew: (options: {
   readonly slotId?: string | undefined;
   readonly agentId?: string | undefined;
   readonly ownerId?: string | undefined;
@@ -2365,8 +2370,9 @@ export function poolRenew(options: {
   readonly selfEnv?: Readonly<Record<string, string | undefined>> | undefined;
   readonly __bypassDelegationProxy?: boolean | undefined;
   readonly __rpcTransport?: PoolDelegationRpcTransport | undefined;
-}): Effect.Effect<PoolRenewResult, Fault, PoolStore | PoolRuntimeEnv> {
-  return Effect.gen(function* () {
+}) => Effect.Effect<PoolRenewResult, Fault, PoolStore | PoolRuntimeEnv> = Effect.fn("pool.renew")(function* (
+  options,
+) {
     const proxyEnv = options.selfEnv ?? process.env;
     if (!options.__bypassDelegationProxy && isDelegationProxyEnvActive(proxyEnv)) {
       const creds = readActiveDelegationCredentials(proxyEnv)!;
@@ -2506,16 +2512,14 @@ export function poolRenew(options: {
         return result;
       }),
     );
-  });
-}
+});
 
-export function poolHeartbeat(options: {
+export const poolHeartbeat: (options?: {
   readonly pid?: number | undefined;
   readonly selfEnv?: Readonly<Record<string, string | undefined>> | undefined;
   readonly __bypassDelegationProxy?: boolean | undefined;
   readonly __rpcTransport?: PoolDelegationRpcTransport | undefined;
-} = {}): Effect.Effect<unknown, Fault, PoolRuntimeEnv> {
-  return Effect.gen(function* () {
+}) => Effect.Effect<unknown, Fault, PoolRuntimeEnv> = Effect.fn("pool.heartbeat")(function* (options = {}) {
     const proxyEnv = options.selfEnv ?? process.env;
     if (!options.__bypassDelegationProxy && isDelegationProxyEnvActive(proxyEnv)) {
       const creds = readActiveDelegationCredentials(proxyEnv)!;
@@ -2537,8 +2541,7 @@ export function poolHeartbeat(options: {
       details: { state: "heartbeat", ...(options.pid !== undefined ? { pid: options.pid } : {}), local: true },
     });
     return { schema: "v1" as const, renewed: false, local: true, ...(options.pid !== undefined ? { pid: options.pid } : {}) };
-  });
-}
+});
 
 function releaseWarmChildRemoteLocks(
   released: ReadonlyArray<{ readonly lease: PoolLeaseRecord; readonly slot: PoolSlotRecord }>,
@@ -2561,7 +2564,7 @@ function releaseWarmChildRemoteLocks(
   });
 }
 
-export function poolComplete(options: {
+export const poolComplete: (options?: {
   readonly pid?: number | undefined;
   readonly delegationId?: string | undefined;
   readonly ownerId?: string | undefined;
@@ -2570,14 +2573,13 @@ export function poolComplete(options: {
   readonly selfEnv?: Readonly<Record<string, string | undefined>> | undefined;
   readonly __bypassDelegationProxy?: boolean | undefined;
   readonly __rpcTransport?: PoolDelegationRpcTransport | undefined;
-} = {}): Effect.Effect<{
+}) => Effect.Effect<{
   readonly schema: "v1";
   readonly completed: true;
   readonly releasedChildCount: number;
   readonly revokedDelegationIds: ReadonlyArray<string>;
   readonly unpinned: boolean;
-}, Fault, PoolRuntimeEnv> {
-  return Effect.gen(function* () {
+}, Fault, PoolRuntimeEnv> = Effect.fn("pool.complete")(function* (options = {}) {
     const proxyEnv = options.selfEnv ?? process.env;
     if (!options.__bypassDelegationProxy && !options.delegationId && isDelegationProxyEnvActive(proxyEnv)) {
       const creds = readActiveDelegationCredentials(proxyEnv)!;
@@ -2735,8 +2737,7 @@ export function poolComplete(options: {
         };
       }),
     );
-  });
-}
+});
 
 export function cascadeRevokeDelegationsForParent(input: {
   readonly parentAgentId?: string | undefined;

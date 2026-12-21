@@ -6,12 +6,12 @@ import {
   HttpClientRequest,
   type HttpClientResponse,
 } from "effect/http";
-import { Fault, redact } from "../kernel/errors.ts";
+import { Fault, redact, type SecretInput, toRedactedSecret, unwrapSecret } from "../kernel/errors.ts";
 
 export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 export type CustomFetch = (url: string, init: RequestInit) => Promise<Response>;
 export type ClientOptions = {
-  apiKey?: string | undefined;
+  apiKey?: SecretInput;
   fetch?: CustomFetch | undefined;
   timeoutMs?: number | undefined;
   maxBytes?: number | undefined;
@@ -72,7 +72,9 @@ export function buildCursorApiRequest(
   accept = "application/json",
 ): Effect.Effect<HttpClientRequest.HttpClientRequest, Fault> {
   return Effect.suspend(() => {
-    if (!options.apiKey) {
+    const redactedApiKey = toRedactedSecret(options.apiKey);
+    const rawApiKey = unwrapSecret(redactedApiKey);
+    if (!rawApiKey) {
       return Effect.fail(
         new Fault({ code: "AUTH_REQUIRED", message: "Set CURSOR_API_KEY in the caller environment.", uncertain: false }),
       );
@@ -103,7 +105,7 @@ export function buildCursorApiRequest(
     }
 
     let req = HttpClientRequest.make(method)(url.href).pipe(
-      HttpClientRequest.bearerToken(options.apiKey),
+      HttpClientRequest.bearerToken(rawApiKey),
       HttpClientRequest.setHeader("Accept", accept),
     );
     if (lastEventId) {
@@ -145,7 +147,7 @@ export function readBoundedResponseText(
   maxBytes: number,
   uncertain: boolean,
   method: Method = "GET",
-  key?: string,
+  key?: SecretInput,
 ): Effect.Effect<string, Fault> {
   return Stream.runFoldEffect(
     response.stream.pipe(Stream.mapError((err) => transportFailure(err, method, key))),
@@ -173,7 +175,7 @@ export function httpResponseFailure(
   method: Method,
   path: string,
   text: string,
-  key?: string,
+  key?: SecretInput,
   nowMs = Date.now(),
 ): Fault {
   let message = `HTTP ${response.status}`;
@@ -223,7 +225,7 @@ export function httpResponseFailure(
   });
 }
 
-export function transportFailure(error: unknown, method: Method, key?: string): Fault {
+export function transportFailure(error: unknown, method: Method, key?: SecretInput): Fault {
   if (error instanceof Fault) return error;
   let rawMessage = "Cursor request failed.";
   if (HttpClientError.isHttpClientError(error)) {

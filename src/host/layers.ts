@@ -1,5 +1,5 @@
-import { Effect, Layer } from "effect";
-import { Fault } from "../kernel/errors.ts";
+import { Effect, Layer, Option } from "effect";
+import { Fault, type SecretInput, toRedactedSecret } from "../kernel/errors.ts";
 import { ArtifactDownloader, ArtifactDownloaderLive } from "../modules/artifacts/download.ts";
 import {
   makePoolBridgeRegistryTestLayer,
@@ -14,6 +14,7 @@ import { PoolStore } from "../modules/pool/ports.ts";
 import { PoolStoreLive } from "../modules/pool/service.ts";
 import { VmTransport, VmTransportLive } from "../modules/vm/service.ts";
 import { CursorApi, CursorApiLive, makeCursorApi } from "../platform/cursor-api.ts";
+import { isCustomConfigProviderActive, loadCursorUseEnv } from "../platform/env-config.ts";
 import type { CustomFetch } from "../platform/http-boundary.ts";
 import { IdGen, IdGenLive, makeDeterministicIdGenLayer } from "../platform/id-gen.ts";
 import { makeQuotaStore, QuotaStore, QuotaStoreLive, type QuotaLimitsConfig } from "../platform/quota.ts";
@@ -50,7 +51,7 @@ export interface RuntimeTestLayerOptions {
   readonly onDbClose?: (() => void) | undefined;
   readonly idSeedPrefix?: string | undefined;
   readonly quotaConfig?: QuotaLimitsConfig | undefined;
-  readonly apiKey?: string | undefined;
+  readonly apiKey?: SecretInput;
   readonly fetch?: CustomFetch | undefined;
   readonly cursorApi?: typeof CursorApi.Service | undefined;
   readonly vmTransport?: typeof VmTransport.Service | undefined;
@@ -119,9 +120,17 @@ export function makeRuntimeTestLayer(
     ? Layer.succeed(CursorApi, options.cursorApi)
     : Layer.effect(
         CursorApi,
-        Effect.map(QuotaStore, (quota) =>
-          makeCursorApi({
-            apiKey: options.apiKey ?? "unit-test-key",
+        Effect.gen(function* () {
+          const quota = yield* QuotaStore;
+          const hasCustomProvider = yield* isCustomConfigProviderActive;
+          const providerApiKey = hasCustomProvider
+            ? Option.getOrUndefined((yield* loadCursorUseEnv).apiKey)
+            : undefined;
+          const effectiveKey = toRedactedSecret(
+            options.apiKey ?? providerApiKey ?? "unit-test-key",
+          );
+          return makeCursorApi({
+            apiKey: effectiveKey,
             fetch:
               options.fetch
               ?? (async () =>
@@ -131,8 +140,8 @@ export function makeRuntimeTestLayer(
                 })),
             retryBaseDelayMs: 0,
             beforeRequest: (method, path) => quota.acquireRateSlot(method, path).pipe(Effect.asVoid),
-          }),
-        ),
+          });
+        }),
       );
 
   const baseAdapters = Layer.mergeAll(

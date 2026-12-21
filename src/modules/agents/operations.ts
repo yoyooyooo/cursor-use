@@ -332,15 +332,13 @@ function reconcileReceipt(receipt: Receipt) {
   });
 }
 
-export function reconcile(requestId: string) {
-  return Effect.gen(function* () {
+export const reconcile = Effect.fn("agents.reconcile")(function* (requestId: string) {
     const store = yield* ReceiptStore;
     const receipt = yield* store.get(requestId);
     const me = yield* whoami();
     if (receipt.account !== String(me.userId)) return yield* Effect.fail(new Fault({ code: "ACCOUNT_MISMATCH", message: "The receipt belongs to a different Cursor account." }));
     return yield* reconcileReceipt(receipt);
-  });
-}
+});
 
 function saveOutcome<A extends { run: typeof S.Run.Type }>(
   receipt: Receipt,
@@ -376,8 +374,7 @@ function saveOutcome<A extends { run: typeof S.Run.Type }>(
   });
 }
 
-export function launch(input: LaunchInput) {
-  return Effect.gen(function* () {
+export const launch = Effect.fn("agents.launch")(function* (input: LaunchInput) {
     const { body, modelPlan: initialPlan, lowCostTier } = yield* validate(() => resolveLaunchPlan(input));
     const quotaOpt = yield* Effect.serviceOption(QuotaStore);
     const fingerprintPayload = initialPlan
@@ -529,8 +526,7 @@ export function launch(input: LaunchInput) {
           )
         : Effect.succeed(res)),
     );
-  });
-}
+});
 
 export type FollowUpInput = {
   agentId: string;
@@ -660,8 +656,7 @@ function recordQuotaExhaustionError(
   });
 }
 
-export function followUp(input: FollowUpInput) {
-  return Effect.gen(function* () {
+export const followUp = Effect.fn("agents.followUp")(function* (input: FollowUpInput) {
     yield* validate(() => {
       validateAgentId(input.agentId);
       validatePrompt(input.prompt);
@@ -694,11 +689,9 @@ export function followUp(input: FollowUpInput) {
         return yield* Effect.fail(followUpBusyFault(latest, { newRequestIdRequired: true, cause: error }));
       })),
     ));
-  });
-}
+});
 
-export function steer(input: SteerInput) {
-  return Effect.gen(function* () {
+export const steer = Effect.fn("agents.steer")(function* (input: SteerInput) {
     yield* validate(() => {
       validateAgentId(input.agentId);
       validatePrompt(input.prompt);
@@ -746,8 +739,7 @@ export function steer(input: SteerInput) {
       }));
     }
     return { agentId: input.agentId, ...steered, receipt: saved.success };
-  });
-}
+});
 
 export function archiveAgent(agentId: string) {
   return Effect.gen(function* () {
@@ -870,8 +862,13 @@ export function bindRun(requestId: string, runId: string, confirmed: boolean) {
   });
 }
 
-export function waitRun(agentId: string, runId: string, timeoutSeconds = 600, intervalSeconds = 5) {
-  return boundedPoll(timeoutSeconds, intervalSeconds, () => Effect.gen(function* () {
+export const waitRun = Effect.fn("agents.waitRun")(function* (
+  agentId: string,
+  runId: string,
+  timeoutSeconds = 600,
+  intervalSeconds = 5,
+) {
+  return yield* boundedPoll(timeoutSeconds, intervalSeconds, () => Effect.gen(function* () {
     const run = yield* getRun(agentId, runId);
     if (terminalRunStatuses.has(run.status)) {
       if (run.status !== "FINISHED") return yield* Effect.fail(new Fault({ code: "RUN_UNSUCCESSFUL", message: `Run ended with ${run.status}.`, details: { run } }));
@@ -880,16 +877,14 @@ export function waitRun(agentId: string, runId: string, timeoutSeconds = 600, in
     if (!activeRunStatuses.has(run.status)) return yield* Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: `Unknown run status: ${run.status}`, details: { run } }));
     return { done: false as const };
   }), () => new Fault({ code: "WAIT_TIMEOUT", message: "Stopped waiting locally. The cloud run was not cancelled.", details: { agentId, runId } }));
-}
+});
 
-export function cancelRun(agentId: string, runId: string) {
-  return Effect.gen(function* () {
+export const cancelRun = Effect.fn("agents.cancelRun")(function* (agentId: string, runId: string) {
     yield* validate(() => { validateAgentId(agentId); validateRunId(runId); });
     const response = yield* request("POST", `${runPath(agentId, runId)}/cancel`, S.ObjectResponse);
     if (response.id !== runId) return yield* Effect.fail(new Fault({ code: "PROVIDER_CONTRACT", message: "Cancellation response did not confirm the requested run.", uncertain: true, details: { agentId, runId } }));
     return { agentId, runId, cancellationRequested: true, response };
-  });
-}
+});
 
 export function usage(agentId: string, runId?: string) {
   return Effect.gen(function* () {
@@ -939,8 +934,7 @@ export function artifacts(agentId: string, path?: string): Effect.Effect<typeof 
   return path !== undefined ? artifactUrl(agentId, path) : listArtifacts(agentId);
 }
 
-export function agentResult(agentId: string, runId?: string) {
-  return Effect.gen(function* () {
+export const agentResult = Effect.fn("agents.result")(function* (agentId: string, runId?: string) {
     const agent = yield* getAgent(agentId);
     const selected = runId ?? agent.latestRunId;
     if (!selected) return yield* Effect.fail(new Fault({ code: "NOT_FOUND", message: "This agent has no known run yet." }));
@@ -965,8 +959,7 @@ export function agentResult(agentId: string, runId?: string) {
       gitScope: "agent-snapshot",
       note: described.emptyResult ? "FINISHED with missing result text is not accepted work." : "FINISHED is an execution result, not independent task acceptance.",
     };
-  });
-}
+});
 
 export type StatsOptions = {
   days?: number | undefined;

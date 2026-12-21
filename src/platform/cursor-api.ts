@@ -1,7 +1,8 @@
 import { Cause, Clock, Context, Duration, Effect, Layer, Option, Schedule, Schema, Stream } from "effect";
-import { Fault } from "../kernel/errors.ts";
+import { Fault, toRedactedSecret } from "../kernel/errors.ts";
 import { tryLoadQuotaConfigSync } from "./config.ts";
 import { cursorEvents, type WireEvent } from "./cursor-events.ts";
+import { loadCursorUseEnv } from "./env-config.ts";
 import {
   type ClientOptions,
   cursorRequestTimeoutFault,
@@ -11,7 +12,7 @@ import {
   type Method,
   readBoundedResponseText,
 } from "./http-boundary.ts";
-import { defaultStateDir, makeQuotaStore, QuotaStore } from "./quota.ts";
+import { makeQuotaStore, QuotaStore } from "./quota.ts";
 import { emitLifecycleEventBestEffort, type LifecycleEventInput } from "./trace.ts";
 export type { Method } from "./http-boundary.ts";
 
@@ -108,6 +109,10 @@ export function makeCursorApi(options: CursorApiOptions): typeof CursorApi.Servi
   const maxBytes = options.maxBytes ?? 8 * 1024 * 1024;
   const timeoutMs = options.timeoutMs ?? 120_000;
   const retryBaseDelayMs = options.retryBaseDelayMs ?? 150;
+  const safeOptions: CursorApiOptions = {
+    ...options,
+    apiKey: toRedactedSecret(options.apiKey),
+  };
   const httpLayer = makeFetchHttpClientLayer(options.fetch);
   const decodeJsonUnknown = Schema.decodeUnknownEffect(JsonUnknownCodec);
 
@@ -119,7 +124,7 @@ export function makeCursorApi(options: CursorApiOptions): typeof CursorApi.Servi
       return yield* Effect.scoped(
         Effect.gen(function* () {
           const response = yield* executeScopedCursorRequest(
-            options,
+            safeOptions,
             method,
             path,
             body,
@@ -127,10 +132,10 @@ export function makeCursorApi(options: CursorApiOptions): typeof CursorApi.Servi
             "application/json",
             httpLayer,
           );
-          const text = yield* readBoundedResponseText(response, maxBytes, method !== "GET", method, options.apiKey);
+          const text = yield* readBoundedResponseText(response, maxBytes, method !== "GET", method, safeOptions.apiKey);
           if (response.status < 200 || response.status >= 300) {
             const nowMs = yield* Clock.currentTimeMillis;
-            return yield* Effect.fail(httpResponseFailure(response, method, path, text, options.apiKey, nowMs));
+            return yield* Effect.fail(httpResponseFailure(response, method, path, text, safeOptions.apiKey, nowMs));
           }
           if (response.status === 204) return {};
           return yield* decodeJsonUnknown(text).pipe(
@@ -163,22 +168,29 @@ export function makeCursorApi(options: CursorApiOptions): typeof CursorApi.Servi
       options.beforeRequest
         ? Stream.unwrap(
             options.beforeRequest("GET", path).pipe(
-              Effect.map(() => cursorEvents(options, path, lastEventId)),
+              Effect.map(() => cursorEvents(safeOptions, path, lastEventId)),
             ),
           )
-        : cursorEvents(options, path, lastEventId),
+        : cursorEvents(safeOptions, path, lastEventId),
   };
 }
 
 export const CursorApiLive: Layer.Layer<CursorApi> = Layer.effect(
   CursorApi,
   Effect.gen(function* () {
+    const envCfg = yield* loadCursorUseEnv;
     const quotaOpt = yield* Effect.serviceOption(QuotaStore);
+    const diskQuota = tryLoadQuotaConfigSync() ?? {};
     const quota = Option.isSome(quotaOpt)
       ? quotaOpt.value
-      : makeQuotaStore(defaultStateDir(), tryLoadQuotaConfigSync());
+      : makeQuotaStore(envCfg.stateDir, {
+          ...diskQuota,
+          perMinuteLimit: diskQuota.perMinuteLimit ?? envCfg.rateLimitPerMinute,
+          perHourLimit: diskQuota.perHourLimit ?? envCfg.rateLimitPerHour,
+          cooldownSeconds: diskQuota.cooldownSeconds ?? envCfg.quotaCooldownSeconds,
+        });
     return makeCursorApi({
-      apiKey: process.env.CURSOR_API_KEY,
+      apiKey: Option.getOrUndefined(envCfg.apiKey),
       beforeRequest: (method, path) => quota.acquireRateSlot(method, path).pipe(Effect.asVoid),
     });
   }),
