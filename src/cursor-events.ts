@@ -1,5 +1,5 @@
 import { Effect, Stream } from "effect";
-import * as Sse from "effect/unstable/encoding/Sse";
+import { Sse } from "effect/encoding";
 import { Fault } from "./errors.ts";
 import { httpFailure, networkFailure, openCursorResponse, readResponseText, type ClientOptions } from "./http-boundary.ts";
 

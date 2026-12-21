@@ -901,7 +901,7 @@ export function usage(agentId: string, runId?: string) {
 }
 
 export function extractReceiptUsage(raw: unknown): ReceiptUsage | undefined {
-  const decoded = Schema.decodeUnknownOption(S.UsageSummary, { onExcessProperty: "preserve" })(raw);
+  const decoded = Schema.decodeUnknownOption(S.UsageSummary)(raw);
   if (decoded._tag === "None") return undefined;
   const val = decoded.value;
   const u = val.totalUsage;

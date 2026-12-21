@@ -6,6 +6,7 @@
 
 ## Unreleased
 
+- 将 `effect`、`@effect/platform-bun` 与 `@effect/platform-node-shared` 升级至稳定版 `4.2.1`（收敛至 `effect/cli` 与 `CliOutput.Presenter`、`effect/encoding` `Sse`、`Schema.StructWithRest` 前向兼容响应解码，并同步零外部依赖核心下的 `THIRD_PARTY_NOTICES.md`）。
 - 委托级联回收静态引用 `poolComplete`，使 `bun build --compile` 独立二进制能够解除父级 pin、释放子租约并写入 `cascade_reap`，不再因 `/$bunfs` 内无法加载 `pool.ts` 而静默漏收。
 - `vm down`、`job` 收尾/取消与 `run --delegate-pool` 静态引用 `cascadeRevokeDelegationsForParent`，使编译二进制在吊销父级委托时不再运行时相对导入 `pool.ts` 或 `vm.ts`。
 - `pool complete` 与委托吊销回退在释放暖子 VM 租约后清除远端 `$HOME/.cursor-use/lock`，避免下一次 `pool acquire` 被仍未过期的围栏锁拒绝。
