@@ -41,11 +41,165 @@ function layerOf(relPath: string): { readonly name: string; readonly rank: numbe
   return { name: top, rank };
 }
 
-const COMMENT_OR_STRING_RE =
-  /\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|\x22(?:\\.|[^\x22\\])*\x22|\x27(?:\\.|[^\x27\\])*\x27|\x60(?:\\.|[^\x60\\])*\x60/g;
+const REGEX_PREFIX_KEYWORDS = new Set([
+  "await",
+  "case",
+  "delete",
+  "do",
+  "else",
+  "in",
+  "instanceof",
+  "new",
+  "of",
+  "return",
+  "throw",
+  "typeof",
+  "void",
+  "yield",
+]);
 
+/**
+ * Strips comments, string literals, regex literal bodies, and static template-literal text chunks
+ * while preserving executable `${...}` template interpolations for static AST-like rule scanning.
+ */
 function stripCommentsAndQuotedStrings(code: string): string {
-  return code.replace(COMMENT_OR_STRING_RE, (match) => (match.startsWith("/") ? " " : '""'));
+  let i = 0;
+  const len = code.length;
+
+  const scanSegment = (stopOnCloseBrace: boolean): string => {
+    const out: string[] = [];
+    let braceDepth = 0;
+    let canStartRegex = true;
+    let prevNonWs = "";
+
+    while (i < len) {
+      const ch = code[i]!;
+      const next = code[i + 1];
+
+      if (ch === "/" && next === "/") {
+        i += 2;
+        while (i < len && code[i] !== "\n") i += 1;
+        out.push(" ");
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        i += 2;
+        while (i < len && !(code[i] === "*" && code[i + 1] === "/")) i += 1;
+        i = Math.min(len, i + 2);
+        out.push(" ");
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const quote = ch;
+        i += 1;
+        while (i < len) {
+          if (code[i] === "\\") {
+            i += 2;
+            continue;
+          }
+          if (code[i] === quote) {
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+        out.push('""');
+        canStartRegex = false;
+        prevNonWs = quote;
+        continue;
+      }
+      if (ch === "`") {
+        i += 1;
+        out.push('""');
+        while (i < len) {
+          if (code[i] === "\\") {
+            i += 2;
+            continue;
+          }
+          if (code[i] === "`") {
+            i += 1;
+            break;
+          }
+          if (code[i] === "$" && code[i + 1] === "{") {
+            i += 2;
+            out.push(" + (");
+            out.push(scanSegment(true));
+            out.push(') + ""');
+            continue;
+          }
+          i += 1;
+        }
+        canStartRegex = false;
+        prevNonWs = "`";
+        continue;
+      }
+      if (ch === "/" && canStartRegex) {
+        let j = i + 1;
+        let inCharClass = false;
+        let validRegex = false;
+        while (j < len) {
+          const rch = code[j]!;
+          if (rch === "\n" || rch === "\r") break;
+          if (rch === "\\") {
+            j += 2;
+            continue;
+          }
+          if (rch === "[") {
+            inCharClass = true;
+            j += 1;
+            continue;
+          }
+          if (rch === "]" && inCharClass) {
+            inCharClass = false;
+            j += 1;
+            continue;
+          }
+          if (rch === "/" && !inCharClass) {
+            validRegex = true;
+            j += 1;
+            while (j < len && /[a-z]/i.test(code[j]!)) j += 1;
+            break;
+          }
+          j += 1;
+        }
+        if (validRegex) {
+          i = j;
+          out.push("/ /");
+          canStartRegex = false;
+          prevNonWs = "/";
+          continue;
+        }
+      }
+      if (stopOnCloseBrace && ch === "}") {
+        if (braceDepth === 0) {
+          i += 1;
+          return out.join("");
+        }
+        braceDepth -= 1;
+      } else if (ch === "{") {
+        braceDepth += 1;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        const start = i;
+        i += 1;
+        while (i < len && /[A-Za-z0-9_$]/.test(code[i]!)) i += 1;
+        const word = code.slice(start, i);
+        out.push(word);
+        canStartRegex = prevNonWs !== "." && REGEX_PREFIX_KEYWORDS.has(word);
+        prevNonWs = word;
+        continue;
+      }
+      out.push(ch);
+      i += 1;
+      if (!/\s/.test(ch)) {
+        canStartRegex = "([{};,:?!~=+-*%&|^<>".includes(ch);
+        prevNonWs = ch;
+      }
+    }
+    return out.join("");
+  };
+
+  return scanSegment(false);
 }
 
 function resolveInternalTarget(fromFile: string, spec: string, fileSet: ReadonlySet<string>): string | undefined {
@@ -221,5 +375,17 @@ describe("five-layer unidirectional architecture & zero-cycle DAG", () => {
 
     expect(timerViolations).toEqual([]);
     expect(wallClockViolations).toEqual([]);
+
+    // Scanner self-checks: mask regex literals & static template text, but catch `${...}` interpolations
+    const maskedRegexAndStatic = stripCommentsAndQuotedStrings(
+      ["const r = /", "set", "Timeout", "/; const s = `", "Date", ".now()`;"].join(""),
+    );
+    expect(forbiddenTimerPatterns[0]!.re.test(maskedRegexAndStatic)).toBe(false);
+    expect(forbiddenSrcWallClockPatterns[0]!.re.test(maskedRegexAndStatic)).toBe(false);
+
+    const executableInterpolation = stripCommentsAndQuotedStrings(
+      ["const s = `${", "Date", ".now()}`;"].join(""),
+    );
+    expect(forbiddenSrcWallClockPatterns[0]!.re.test(executableInterpolation)).toBe(true);
   });
 });

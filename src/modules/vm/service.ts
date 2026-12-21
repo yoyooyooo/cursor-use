@@ -2483,6 +2483,7 @@ export const vmUp = Effect.fn("vm.up")(
         expiresAtEpoch: fallbackExpires,
         leaseRunId: runId,
       }));
+      const postRecordNowEpoch = yield* currentEpochSeconds;
       return {
         mode: "launched" as const,
         replayed: Boolean("replayed" in launched && launched.replayed),
@@ -2497,7 +2498,7 @@ export const vmUp = Effect.fn("vm.up")(
         ttlSeconds,
         expiresAtEpoch: fallbackExpires,
         expiresAt: new Date(fallbackExpires * 1000).toISOString(),
-        remainingSeconds: Math.max(0, fallbackExpires - fallbackNowEpoch),
+        remainingSeconds: Math.max(0, fallbackExpires - postRecordNowEpoch),
       };
     }
 

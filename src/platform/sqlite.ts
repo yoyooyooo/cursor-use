@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { Context, Effect, Layer, Schedule, Scope, Semaphore, SynchronizedRef } from "effect";
+import { resolveNowMillis } from "../kernel/clock.ts";
 import { loadCursorUseEnv, readCursorUseEnvSync } from "./env-config.ts";
 import { Fault } from "../kernel/errors.ts";
 
@@ -17,6 +18,13 @@ export interface StateDbService {
     schemaKey: string,
     ensureSchema: (db: Database) => void,
     body: (db: Database) => A,
+  ) => Effect.Effect<A, Fault>;
+  readonly usingAt: <A>(
+    errorMessage: string,
+    schemaKey: string,
+    ensureSchema: (db: Database) => void,
+    explicitNowMs: number | undefined,
+    body: (db: Database, nowMs: number) => A,
   ) => Effect.Effect<A, Fault>;
   readonly writeTx: <A>(
     errorMessage: string,
@@ -76,11 +84,12 @@ export function makeDirectoryStateDb(directory: string = resolveDefaultStateDir(
   const databasePath = join(directory, "state.sqlite");
   const writeGate = Semaphore.makeUnsafe(1);
 
-  const using = <A>(
+  const usingAt = <A>(
     errorMessage: string,
     _schemaKey: string,
     ensureSchema: (db: Database) => void,
-    body: (db: Database) => A,
+    explicitNowMs: number | undefined,
+    body: (db: Database, nowMs: number) => A,
   ): Effect.Effect<A, Fault> =>
     writeGate.withPermits(1)(
       Effect.acquireUseRelease(
@@ -97,10 +106,20 @@ export function makeDirectoryStateDb(directory: string = resolveDefaultStateDir(
           },
           catch: (error) => toSqliteFault(error, errorMessage),
         }),
-        (db) => Effect.try({ try: () => body(db), catch: (error) => toSqliteFault(error, errorMessage) }),
+        (db) =>
+          Effect.flatMap(resolveNowMillis(explicitNowMs), (nowMs) =>
+            Effect.try({ try: () => body(db, nowMs), catch: (error) => toSqliteFault(error, errorMessage) }),
+          ),
         (db) => Effect.sync(() => db.close()),
       ),
     ).pipe(Effect.retry(busyRetryPolicy));
+
+  const using = <A>(
+    errorMessage: string,
+    schemaKey: string,
+    ensureSchema: (db: Database) => void,
+    body: (db: Database) => A,
+  ): Effect.Effect<A, Fault> => usingAt(errorMessage, schemaKey, ensureSchema, undefined, (db) => body(db));
 
   return {
     [STATE_DB_BRAND]: true,
@@ -108,6 +127,7 @@ export function makeDirectoryStateDb(directory: string = resolveDefaultStateDir(
     databasePath,
     isMemory: false,
     using,
+    usingAt,
     writeTx: (errorMessage, schemaKey, ensureSchema, body) =>
       using(errorMessage, schemaKey, ensureSchema, (db) => db.transaction(() => body(db)).immediate()),
   };
@@ -128,29 +148,38 @@ function makeManagedHandleStateDb(params: {
     const gate = yield* Semaphore.make(1);
     const migratedSchemas = new Set<string>();
 
-    const using = <A>(
+    const usingAt = <A>(
       errorMessage: string,
       schemaKey: string,
       ensureSchema: (db: Database) => void,
-      body: (db: Database) => A,
+      explicitNowMs: number | undefined,
+      body: (db: Database, nowMs: number) => A,
     ): Effect.Effect<A, Fault> =>
       gate.withPermits(1)(
         Effect.gen(function* () {
           const db = yield* params.acquireConnection.pipe(
             Effect.mapError((err) => toSqliteFault(err, errorMessage)),
           );
+          const nowMs = yield* resolveNowMillis(explicitNowMs);
           return yield* Effect.try({
             try: () => {
               if (!migratedSchemas.has(schemaKey)) {
                 ensureSchema(db);
                 migratedSchemas.add(schemaKey);
               }
-              return body(db);
+              return body(db, nowMs);
             },
             catch: (error) => toSqliteFault(error, errorMessage),
           });
         }),
       ).pipe(Effect.retry(busyRetryPolicy));
+
+    const using = <A>(
+      errorMessage: string,
+      schemaKey: string,
+      ensureSchema: (db: Database) => void,
+      body: (db: Database) => A,
+    ): Effect.Effect<A, Fault> => usingAt(errorMessage, schemaKey, ensureSchema, undefined, (db) => body(db));
 
     return {
       [STATE_DB_BRAND]: true as const,
@@ -158,6 +187,7 @@ function makeManagedHandleStateDb(params: {
       databasePath: params.databasePath,
       isMemory: params.isMemory,
       using,
+      usingAt,
       writeTx: (errorMessage, schemaKey, ensureSchema, body) =>
         using(errorMessage, schemaKey, ensureSchema, (db) => db.transaction(() => body(db)).immediate()),
     };

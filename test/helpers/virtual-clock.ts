@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers";
 import { Clock, Duration, Effect, Fiber, Ref } from "effect";
 import { TestClock } from "effect/testing";
 
@@ -34,7 +35,7 @@ export function driveWithTestClock<A, E, R>(
     for (let step = 0; step < maxSteps; step += 1) {
       for (let turn = 0; turn < microtaskTurns; turn += 1) {
         yield* Effect.yieldNow;
-        yield* Effect.promise(() => Promise.resolve());
+        yield* Effect.promise(() => new Promise<void>((resolveTurn) => setImmediate(resolveTurn)));
         if (yield* Ref.get(doneRef)) break;
       }
       if (yield* Ref.get(doneRef)) break;
