@@ -838,6 +838,33 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       return selected;
     }).immediate()),
 
+    beginLeaseTeardown: (input) => withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
+      reapInline(db, nowMs);
+      const lease = db.query<LeaseRow, [string, number]>(
+        "SELECT * FROM pool_leases WHERE lease_id = ? AND released_at_ms IS NULL AND expires_at_ms > ?",
+      ).get(input.leaseId, nowMs);
+      if (!lease) {
+        return { claimed: false };
+      }
+      const holdUntilMs = Math.max(lease.expires_at_ms, nowMs + (input.holdDurationMs ?? 300_000));
+      db.query("UPDATE pool_leases SET expires_at_ms = ? WHERE lease_id = ? AND released_at_ms IS NULL").run(
+        holdUntilMs,
+        input.leaseId,
+      );
+      db.query("UPDATE pool_slots SET state = 'LEASED', updated_at = ? WHERE slot_id = ?").run(
+        formatIsoTimestamp(nowMs),
+        lease.slot_id,
+      );
+      return { claimed: true, previousExpiresAtMs: lease.expires_at_ms };
+    }).immediate()),
+
+    abortLeaseTeardown: (input) => using((db) => db.transaction(() => {
+      db.query("UPDATE pool_leases SET expires_at_ms = ? WHERE lease_id = ? AND released_at_ms IS NULL").run(
+        input.restoreExpiresAtMs,
+        input.leaseId,
+      );
+    }).immediate()),
+
     finalizeLeaseRelease: (input) => withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
       const nowIso = formatIsoTimestamp(nowMs);
       const lease = db.query<LeaseRow, [string]>("SELECT * FROM pool_leases WHERE lease_id = ? AND released_at_ms IS NULL").get(input.leaseId);
@@ -1134,6 +1161,23 @@ function syncDiscoveredVmsToPool(envFilter?: string) {
   });
 }
 
+const REMOTE_LOCK_GUARD_ACQUIRE_LINES = [
+  'mkdir -p -m 0700 "$HOME/.cursor-use"',
+  '_CU_GUARD="$HOME/.cursor-use/.lock.guard"',
+  "_cu_tries=0",
+  'while ! mkdir "$_CU_GUARD" 2>/dev/null; do',
+  "  _cu_tries=$((_cu_tries + 1))",
+  '  if [ "$_cu_tries" -ge 30 ]; then',
+  '    rmdir "$_CU_GUARD" 2>/dev/null || rm -rf "$_CU_GUARD" 2>/dev/null || true',
+  '    mkdir "$_CU_GUARD" 2>/dev/null || true',
+  "    break",
+  "  fi",
+  "  sleep 0.05 2>/dev/null || sleep 1",
+  "done",
+  'trap \'rmdir "$HOME/.cursor-use/.lock.guard" 2>/dev/null || true\' EXIT INT TERM',
+] as const;
+const REMOTE_LOCK_GUARD_RELEASE_LINE = 'rmdir "$HOME/.cursor-use/.lock.guard" 2>/dev/null || true';
+
 export function buildPoolSlotHealScript(options: {
   readonly platform: PoolPlatform;
   readonly ephemeralRoot: string;
@@ -1172,7 +1216,7 @@ export function buildPoolSlotHealScript(options: {
     "NOW_EPOCH=$(date +%s)",
     `if [ "$NOW_EPOCH" -ge "${expSec}" ]; then exit 16; fi`,
     'if [ -f /tmp/cursor-vm-pin.lock ] || [ -f "$HOME/.cursor-use/pin.lock" ]; then exit 18; fi',
-    'mkdir -p -m 0700 "$HOME/.cursor-use"',
+    ...REMOTE_LOCK_GUARD_ACQUIRE_LINES,
     'if [ -f "$HOME/.cursor-use/lock" ]; then',
     '  CUR_LEASE=$(sed -n \'s/.*"leaseId":"\\([^"]*\\)".*/\\1/p\' "$HOME/.cursor-use/lock" 2>/dev/null || true)',
     '  CUR_EXP=$(sed -n \'s/.*"expiresAtEpoch":\\([0-9][0-9]*\\).*/\\1/p\' "$HOME/.cursor-use/lock" 2>/dev/null || true)',
@@ -1180,6 +1224,7 @@ export function buildPoolSlotHealScript(options: {
     "fi",
     `printf '{"leaseId":%s,"owner":%s,"expiresAtEpoch":%s}\\n' ${shellQuote(JSON.stringify(options.leaseId))} ${shellQuote(JSON.stringify(options.ownerId))} "${expSec}" > "$HOME/.cursor-use/lock.tmp.$$"`,
     'mv -f "$HOME/.cursor-use/lock.tmp.$$" "$HOME/.cursor-use/lock"',
+    REMOTE_LOCK_GUARD_RELEASE_LINE,
     "if [ -f /tmp/cursor-use-lease.expires ] && [ ! -L /tmp/cursor-use-lease.expires ]; then",
     '  TMP_HOLD=$(mktemp /tmp/cursor-use-lease.expires.tmp.XXXXXX)',
     '  chmod 0600 "$TMP_HOLD"',
@@ -1193,12 +1238,34 @@ export function buildPoolSlotHealScript(options: {
 export function buildFencedLeaseLockClearScript(leaseId: string): string {
   return [
     "set -e",
+    ...REMOTE_LOCK_GUARD_ACQUIRE_LINES,
     'if [ -f "$HOME/.cursor-use/lock" ] && [ ! -L "$HOME/.cursor-use/lock" ]; then',
     '  CUR_LEASE=$(sed -n \'s/.*"leaseId":"\\([^"]*\\)".*/\\1/p\' "$HOME/.cursor-use/lock" 2>/dev/null || true)',
     `  if [ "$CUR_LEASE" = ${shellQuote(leaseId)} ]; then`,
     '    rm -f "$HOME/.cursor-use/lock"',
     "  fi",
     "fi",
+    REMOTE_LOCK_GUARD_RELEASE_LINE,
+  ].join("\n");
+}
+
+export function buildFencedTeardownPrecheckScript(leaseId: string): string {
+  return [
+    "set -e",
+    "NOW_EPOCH=$(date +%s)",
+    ...REMOTE_LOCK_GUARD_ACQUIRE_LINES,
+    'if [ -f "$HOME/.cursor-use/lock" ] && [ ! -L "$HOME/.cursor-use/lock" ]; then',
+    '  CUR_LEASE=$(sed -n \'s/.*"leaseId":"\\([^"]*\\)".*/\\1/p\' "$HOME/.cursor-use/lock" 2>/dev/null || true)',
+    '  CUR_EXP=$(sed -n \'s/.*"expiresAtEpoch":\\([0-9][0-9]*\\).*/\\1/p\' "$HOME/.cursor-use/lock" 2>/dev/null || true)',
+    `  if [ -n "$CUR_LEASE" ] && [ "$CUR_LEASE" != ${shellQuote(leaseId)} ] && [ -n "$CUR_EXP" ] && [ "$CUR_EXP" -gt "$NOW_EPOCH" ]; then`,
+    `    ${REMOTE_LOCK_GUARD_RELEASE_LINE}`,
+    "    printf 'LOCK_OWNED_BY_OTHER\\n'",
+    "    exit 0",
+    "  fi",
+    '  rm -f "$HOME/.cursor-use/lock"',
+    "fi",
+    REMOTE_LOCK_GUARD_RELEASE_LINE,
+    "printf 'LOCK_CLEAR\\n'",
   ].join("\n");
 }
 
@@ -1229,20 +1296,28 @@ function verifyAndHealWarmSlot(
     }
 
     const tryProbeHost = (candidateHost: string) =>
-      Effect.result(transport.sshExec({
-        host: candidateHost,
-        user: sshUser,
-        remoteCommand: buildPoolSlotHealScript({
-          platform: slot.platform,
-          ephemeralRoot: publishedEphemRoot,
-          leaseId: lease.leaseId,
-          ownerId: lease.ownerId,
-          expiresAtMs: lease.expiresAtMs,
-          keepSimulator: options.keepSimulator,
-        }),
-        connectTimeoutSeconds: 5,
-        timeoutSeconds: 20,
-      }));
+      Effect.gen(function* () {
+        const probeRes = yield* Effect.result(transport.sshExec({
+          host: candidateHost,
+          user: sshUser,
+          remoteCommand: buildPoolSlotHealScript({
+            platform: slot.platform,
+            ephemeralRoot: publishedEphemRoot,
+            leaseId: lease.leaseId,
+            ownerId: lease.ownerId,
+            expiresAtMs: lease.expiresAtMs,
+            keepSimulator: options.keepSimulator,
+          }),
+          connectTimeoutSeconds: 5,
+          timeoutSeconds: 20,
+        }));
+        // Record the probed host/user once the SSH attempt settles (even on timeout/nonzero exit)
+        // so rollback cleans up any lock written right before a late failure.
+        if (options.onRemoteLockWritten) {
+          yield* options.onRemoteLockWritten({ host: candidateHost, sshUser });
+        }
+        return probeRes;
+      });
 
     let ready = false;
     if (host && slot.state !== "FROZEN") {
@@ -2072,15 +2147,18 @@ export function buildFencedWarmReleaseScript(leaseId: string, expEpoch: number):
   return [
     "set -e",
     "NOW_EPOCH=$(date +%s)",
+    ...REMOTE_LOCK_GUARD_ACQUIRE_LINES,
     'if [ -f "$HOME/.cursor-use/lock" ]; then',
     '  CUR_LEASE=$(sed -n \'s/.*"leaseId":"\\([^"]*\\)".*/\\1/p\' "$HOME/.cursor-use/lock" 2>/dev/null || true)',
     '  CUR_EXP=$(sed -n \'s/.*"expiresAtEpoch":\\([0-9][0-9]*\\).*/\\1/p\' "$HOME/.cursor-use/lock" 2>/dev/null || true)',
     `  if [ -n "$CUR_LEASE" ] && [ "$CUR_LEASE" != ${shellQuote(leaseId)} ] && [ -n "$CUR_EXP" ] && [ "$CUR_EXP" -gt "$NOW_EPOCH" ]; then`,
+    `    ${REMOTE_LOCK_GUARD_RELEASE_LINE}`,
     "    printf 'LOCK_OWNED_BY_OTHER\\n'",
     "    exit 0",
     "  fi",
     '  rm -f "$HOME/.cursor-use/lock"',
     "fi",
+    REMOTE_LOCK_GUARD_RELEASE_LINE,
     'if [ -d "$HOME/work" ] && [ -n "$(ls -A "$HOME/work" 2>/dev/null || true)" ]; then',
     `  REL_DEST="$HOME/.cursor-use-released/${leaseId.replace(/[^a-zA-Z0-9._-]/g, "_")}-$NOW_EPOCH"`,
     '  mkdir -p -m 0700 "$REL_DEST"',
@@ -2225,6 +2303,31 @@ export const poolRelease: (options: {
           cascadeRevokeDelegationsForParent({ parentAgentId, stateDir }),
       };
       if (options.archive) {
+        const claim = yield* poolStore.beginLeaseTeardown({ leaseId: lease.leaseId });
+        if (!claim.claimed) {
+          continue;
+        }
+        if (slot.host) {
+          const precheck = yield* Effect.result(transport.sshExec({
+            host: slot.host,
+            user: slot.sshUser,
+            remoteCommand: buildFencedTeardownPrecheckScript(lease.leaseId),
+            connectTimeoutSeconds: 4,
+            timeoutSeconds: 8,
+          }));
+          if (precheck._tag === "Success" && precheck.success.stdout.includes("LOCK_OWNED_BY_OTHER")) {
+            yield* poolStore.abortLeaseTeardown({
+              leaseId: lease.leaseId,
+              restoreExpiresAtMs: claim.previousExpiresAtMs!,
+            });
+            failures.push({
+              slotId: slot.slotId,
+              agentId: slot.agentId,
+              error: "Remote slot lock is owned by a newer active lease; refusing to archive replacement owner.",
+            });
+            continue;
+          }
+        }
         const downRes = yield* Effect.result(vmDownCore({
           agentId: slot.agentId,
           archive: true,
@@ -2233,6 +2336,10 @@ export const poolRelease: (options: {
           allowDirty: options.allowDirty,
         }, downHooks));
         if (downRes._tag === "Failure") {
+          yield* poolStore.abortLeaseTeardown({
+            leaseId: lease.leaseId,
+            restoreExpiresAtMs: claim.previousExpiresAtMs!,
+          });
           failures.push({ slotId: slot.slotId, agentId: slot.agentId, error: downRes.failure.message });
           continue;
         }
@@ -2253,6 +2360,31 @@ export const poolRelease: (options: {
         continue;
       }
       if (effectiveKeepWarm === 0) {
+        const claim = yield* poolStore.beginLeaseTeardown({ leaseId: lease.leaseId });
+        if (!claim.claimed) {
+          continue;
+        }
+        if (slot.host) {
+          const precheck = yield* Effect.result(transport.sshExec({
+            host: slot.host,
+            user: slot.sshUser,
+            remoteCommand: buildFencedTeardownPrecheckScript(lease.leaseId),
+            connectTimeoutSeconds: 4,
+            timeoutSeconds: 8,
+          }));
+          if (precheck._tag === "Success" && precheck.success.stdout.includes("LOCK_OWNED_BY_OTHER")) {
+            yield* poolStore.abortLeaseTeardown({
+              leaseId: lease.leaseId,
+              restoreExpiresAtMs: claim.previousExpiresAtMs!,
+            });
+            failures.push({
+              slotId: slot.slotId,
+              agentId: slot.agentId,
+              error: "Remote slot lock is owned by a newer active lease; refusing to tear down replacement owner.",
+            });
+            continue;
+          }
+        }
         const downRes = yield* Effect.result(vmDownCore({
           agentId: slot.agentId,
           archive: false,
@@ -2261,6 +2393,10 @@ export const poolRelease: (options: {
           allowDirty: options.allowDirty,
         }, downHooks));
         if (downRes._tag === "Failure") {
+          yield* poolStore.abortLeaseTeardown({
+            leaseId: lease.leaseId,
+            restoreExpiresAtMs: claim.previousExpiresAtMs!,
+          });
           failures.push({ slotId: slot.slotId, agentId: slot.agentId, error: downRes.failure.message });
           continue;
         }
@@ -2750,15 +2886,20 @@ export const poolComplete: (options?: {
         );
 
         const dlgStore = yield* resolvePoolDelegationStore(traceFallbackDir);
+        const allMatchingDelegations = (options.delegationId || options.parentAgentId)
+          ? yield* Effect.orElseSucceed(
+              dlgStore.listActiveForParent({
+                parentAgentId: options.parentAgentId,
+                delegationId: options.delegationId,
+                includeExpired: true,
+                includeRevoked: true,
+              }),
+              () => [],
+            )
+          : [];
         const bridgeIds = new Set<string>();
         if (options.delegationId) bridgeIds.add(options.delegationId);
-        if (options.parentAgentId) {
-          const parentRows = yield* Effect.orElseSucceed(
-            dlgStore.listActiveForParent({ parentAgentId: options.parentAgentId, includeExpired: true }),
-            () => [],
-          );
-          for (const row of parentRows) bridgeIds.add(row.delegationId);
-        }
+        for (const row of allMatchingDelegations) bridgeIds.add(row.delegationId);
         for (const bridgeId of bridgeIds) stopReversePoolBridge(dlgStore.stateDir, bridgeId);
         // Revoke delegations BEFORE scanning/releasing child leases so any concurrent in-flight
         // acquire observes `revoked_at_ms !== null` and rolls back instead of leaving an orphan lease.
@@ -2773,6 +2914,7 @@ export const poolComplete: (options?: {
         const targetOwnerIds = new Set<string>();
         if (options.ownerId) targetOwnerIds.add(options.ownerId);
         for (const row of revoked) targetOwnerIds.add(row.ownerId);
+        for (const row of allMatchingDelegations) targetOwnerIds.add(row.ownerId);
 
         const releasedItemsMut: Array<{ readonly lease: PoolLeaseRecord; readonly slot: PoolSlotRecord }> = [];
         for (const childOwnerId of targetOwnerIds) {
@@ -3026,14 +3168,19 @@ export function buildPoolServeDeps(
     })),
     forceReleaseRevokedOwner: (ownerId, nowMs) =>
       withResolvedPoolStore(
-        Effect.flatMap(PoolStore, (s) =>
-          s.releaseLeases({
+        Effect.gen(function* () {
+          const s = yield* PoolStore;
+          const fenceNowMs = nowMs ?? (yield* Clock.currentTimeMillis);
+          const released = yield* s.releaseLeases({
             ownerId,
             nextSlotState: "HOT_IDLE",
             reason: "delegation-revoked-rollback",
-            nowMs,
-          }),
-        ).pipe(Effect.asVoid),
+            nowMs: fenceNowMs,
+          });
+          if (released.length > 0) {
+            yield* Effect.ignore(releaseWarmChildRemoteLocks(released, fenceNowMs));
+          }
+        }),
       ),
     listActiveLeases: (ownerId, nowMs) =>
       withResolvedPoolStore(Effect.flatMap(PoolStore, (s) => s.listActiveLeases(ownerId, nowMs))),

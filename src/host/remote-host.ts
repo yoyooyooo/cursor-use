@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parseSshHostUrl, tryLoadUserConfigSync, type ParsedSshHost } from "../platform/config.ts";
+import { parseDurationSeconds } from "../kernel/duration.ts";
 import { assertInput, Fault } from "../kernel/errors.ts";
 
 export interface ForwardDecision {
@@ -224,7 +225,10 @@ export function resolveForwardDecision(
   };
 }
 
-const DEFAULT_REMOTE_SSH_COMMAND_TIMEOUT_MS = 930_000;
+const DEFAULT_REMOTE_SSH_COMMAND_TIMEOUT_MS = 960_000;
+const RELAY_SETUP_CLEANUP_TIMEOUT_MS = 30_000;
+const RELAY_TRANSFER_TIMEOUT_MS = 300_000;
+const FORWARDED_TIMEOUT_OVERHEAD_MS = 60_000;
 const BENIGN_SSH_MUX_FALLBACK_LINE =
   /^(?:mux_client_request_session:\s+session request failed:.*|ControlSocket\s+\S+\s+already exists,\s+disabling multiplexing\r?)$/;
 const BENIGN_SSH_MUX_CHANNEL_REFUSED_LINE =
@@ -235,16 +239,53 @@ export function stripBenignSshMuxFallbackWarnings(stderr: string): string {
     return stderr;
   }
   const hasTrailingNewline = stderr.endsWith("\n");
-  const kept = stderr
-    .split("\n")
-    .filter((line, idx, arr) => {
-      if (idx === arr.length - 1 && line === "" && hasTrailingNewline) return false;
-      if (BENIGN_SSH_MUX_FALLBACK_LINE.test(line)) return false;
-      if (BENIGN_SSH_MUX_CHANNEL_REFUSED_LINE.test(line)) return false;
-      return true;
-    });
+  const lines = stderr.split("\n");
+  if (hasTrailingNewline && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  const kept = lines.filter((line, idx) => {
+    if (BENIGN_SSH_MUX_FALLBACK_LINE.test(line)) return false;
+    if (BENIGN_SSH_MUX_CHANNEL_REFUSED_LINE.test(line)) {
+      const nextLine = lines[idx + 1];
+      if (nextLine !== undefined && BENIGN_SSH_MUX_FALLBACK_LINE.test(nextLine)) {
+        return false;
+      }
+    }
+    return true;
+  });
   if (kept.length === 0) return "";
   return hasTrailingNewline ? `${kept.join("\n")}\n` : kept.join("\n");
+}
+
+export function resolveForwardedCommandTimeoutMs(args: ReadonlyArray<string>): number {
+  const timeoutFlags = new Set(["--timeout", "--wait-timeout", "--ttl"]);
+  let maxRequestedSeconds = 0;
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i]!;
+    if (tok === "--") break;
+    let rawVal: string | undefined;
+    const eqIdx = tok.indexOf("=");
+    if (eqIdx > 0 && timeoutFlags.has(tok.slice(0, eqIdx))) {
+      rawVal = tok.slice(eqIdx + 1);
+    } else if (timeoutFlags.has(tok) && i + 1 < args.length) {
+      rawVal = args[i + 1];
+      i += 1;
+    }
+    if (rawVal !== undefined) {
+      try {
+        const parsedSec = parseDurationSeconds(rawVal, { allowZero: true, maxSeconds: 86_400 * 30 });
+        if (parsedSec > maxRequestedSeconds && tok !== "--ttl" && !tok.startsWith("--ttl=")) {
+          maxRequestedSeconds = parsedSec;
+        }
+      } catch {
+        // Let remote CLI surface validation errors cleanly.
+      }
+    }
+  }
+  return Math.max(
+    DEFAULT_REMOTE_SSH_COMMAND_TIMEOUT_MS,
+    maxRequestedSeconds * 1000 + FORWARDED_TIMEOUT_OVERHEAD_MS,
+  );
 }
 
 export function buildSshBaseArgs(host: ParsedSshHost): string[] {
@@ -296,7 +337,7 @@ function runSshCommand(
 function allocateRemoteRelayDir(sshBin: string, host: ParsedSshHost, env?: NodeJS.ProcessEnv): string {
   const id = randomUUID();
   const cmd = `set -eu; base="/var/tmp/cursor-use-relay"; if ! mkdir -p "$base" 2>/dev/null || [ ! -w "$base" ]; then base="/tmp/cursor-use-relay"; mkdir -p "$base"; fi; d="$base/${id}"; mkdir -p -m 700 "$d"; printf '%s\\n' "$d"`;
-  const res = runSshCommand(sshBin, host, cmd, { env });
+  const res = runSshCommand(sshBin, host, cmd, { env, timeoutMs: RELAY_SETUP_CLEANUP_TIMEOUT_MS });
   if (res.exitCode !== 0) {
     throw new Fault({
       code: "REMOTE_RELAY_ERROR",
@@ -317,7 +358,7 @@ function cleanupRemoteRelayDir(sshBin: string, host: ParsedSshHost, remoteDir: s
     return;
   }
   try {
-    runSshCommand(sshBin, host, `rm -rf ${shellQuote(remoteDir)}`, { env });
+    runSshCommand(sshBin, host, `rm -rf ${shellQuote(remoteDir)}`, { env, timeoutMs: RELAY_SETUP_CLEANUP_TIMEOUT_MS });
   } catch {
     // Best-effort cleanup in finally block.
   }
@@ -357,7 +398,7 @@ function stageLocalDirToRemote(
     });
   }
   const unpackCmd = `mkdir -p ${shellQuote(remoteDir)} && tar -xf - -C ${shellQuote(remoteDir)}`;
-  const res = runSshCommand(sshBin, host, unpackCmd, { input: tarPack.stdout, env });
+  const res = runSshCommand(sshBin, host, unpackCmd, { input: tarPack.stdout, env, timeoutMs: RELAY_TRANSFER_TIMEOUT_MS });
   if (res.exitCode !== 0) {
     throw new Fault({
       code: "REMOTE_RELAY_ERROR",
@@ -380,6 +421,7 @@ function pullRemoteRelayPathToLocal(
     const res = spawnSync(sshBin, [...buildSshBaseArgs(host), `cat ${shellQuote(remotePath)}`], {
       env: env ?? process.env,
       maxBuffer: 256 * 1024 * 1024,
+      timeout: RELAY_TRANSFER_TIMEOUT_MS,
     });
     if (res.error || res.status !== 0) {
       throw new Fault({
@@ -399,6 +441,7 @@ function pullRemoteRelayPathToLocal(
     {
       env: env ?? process.env,
       maxBuffer: 256 * 1024 * 1024,
+      timeout: RELAY_TRANSFER_TIMEOUT_MS,
     },
   );
   if (tarFetch.error || tarFetch.status !== 0) {
@@ -679,6 +722,7 @@ export function forwardToRemoteHost(
       input: stdinBytes,
       env,
       cwd: options.cwd,
+      timeoutMs: resolveForwardedCommandTimeoutMs(forwardedArgs),
     });
 
     if (outputMappings.length > 0 && res.exitCode === 0) {

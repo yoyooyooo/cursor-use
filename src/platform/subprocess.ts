@@ -109,27 +109,32 @@ export function runScopedCommand(
         spawner.spawn(command).pipe(Effect.mapError(makeReadFault)),
         (spawned) => spawned.kill({ forceKillAfter: "1500 millis" }).pipe(Effect.ignore),
       );
-      const stdoutFiber = yield* Effect.forkDetach(
-        pumpBoundedStream(
-          handle.stdout,
-          stdoutState,
-          maxOutputBytes,
-          options.streamRaw ? process.stdout : undefined,
-          makeTooLargeFault,
-          makeReadFault,
-        ),
+      const [stdoutFiber, stderrFiber] = yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          const outFiber = yield* Effect.forkDetach(
+            pumpBoundedStream(
+              handle.stdout,
+              stdoutState,
+              maxOutputBytes,
+              options.streamRaw ? process.stdout : undefined,
+              makeTooLargeFault,
+              makeReadFault,
+            ),
+          );
+          const errFiber = yield* Effect.forkDetach(
+            pumpBoundedStream(
+              handle.stderr,
+              stderrState,
+              maxOutputBytes,
+              options.streamRaw ? process.stderr : undefined,
+              makeTooLargeFault,
+              makeReadFault,
+            ),
+          );
+          streamFibers = [outFiber, errFiber];
+          return [outFiber, errFiber] as const;
+        }),
       );
-      const stderrFiber = yield* Effect.forkDetach(
-        pumpBoundedStream(
-          handle.stderr,
-          stderrState,
-          maxOutputBytes,
-          options.streamRaw ? process.stderr : undefined,
-          makeTooLargeFault,
-          makeReadFault,
-        ),
-      );
-      streamFibers = [stdoutFiber, stderrFiber];
 
       // Race process exit against stream overflow/errors so maxOutputBytes fails immediately,
       // while detached grandchildren (such as OpenSSH ControlPersist [mux]) inheriting pipe FDs

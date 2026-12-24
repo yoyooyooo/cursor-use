@@ -24,6 +24,7 @@ import {
   cascadeRevokeDelegationsForParent,
   makePoolStore,
   poolAcquire,
+  poolComplete,
   poolRelease,
   poolStatus,
   PoolStore,
@@ -1061,5 +1062,17 @@ exec sleep 30
     const remainingLive = await Effect.runPromise(poolStore.listActiveLeases(dlgLive.ownerId));
     expect(remainingLive).toHaveLength(1);
     expect(remainingLive[0]?.leaseId).toBe(firstLiveLeaseId);
+
+    // Retried poolComplete after delegation was already revoked still sweeps and releases active child leases
+    await Effect.runPromise(dlgStore.revokeForParent({ parentAgentId: "bc-dlg-live-int" }));
+    const retriedComplete = await Effect.runPromise(
+      poolComplete({
+        parentAgentId: "bc-dlg-live-int",
+        stateDir,
+        __bypassDelegationProxy: true,
+      }).pipe(Effect.provide(layers)),
+    );
+    expect(retriedComplete.releasedChildCount).toBe(1);
+    expect(await Effect.runPromise(poolStore.listActiveLeases(dlgLive.ownerId))).toHaveLength(0);
   });
 });
