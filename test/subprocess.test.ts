@@ -96,4 +96,39 @@ describe("scoped ChildProcessSpawner subprocess boundary", () => {
       expect(tooLarge.failure.code).toBe("VM_OUTPUT_TOO_LARGE");
     }
   });
+
+  test("does not hang when a background grandchild (such as OpenSSH ControlPersist mux) inherits stdout/stderr FDs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cu-subproc-bgfd-"));
+    const bgPidFile = join(dir, "bg.pid");
+    const t0 = performance.now();
+    try {
+      const res = await Effect.runPromise(
+        runScopedCommand(
+          [
+            "/bin/sh",
+            "-c",
+            `printf 'foreground-done\\n'; (sleep 30) & printf '%s' "$!" > "${bgPidFile}"; exit 0`,
+          ],
+          { timeoutMs: 5_000 },
+        ),
+      );
+      const elapsedMs = performance.now() - t0;
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout).toBe("foreground-done\n");
+      expect(res.stderr).toBe("");
+      expect(elapsedMs).toBeLessThan(2_000);
+    } finally {
+      if (existsSync(bgPidFile)) {
+        const bgPid = Number(readFileSync(bgPidFile, "utf8").trim());
+        if (Number.isInteger(bgPid) && bgPid > 1) {
+          try {
+            process.kill(bgPid, "SIGKILL");
+          } catch {
+            // already exited
+          }
+        }
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

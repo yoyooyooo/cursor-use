@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { Clock, Effect, Layer } from "effect";
+import { Clock, Deferred, Effect, Fiber, Layer } from "effect";
 import { ArtifactDownloader } from "../src/modules/artifacts/download.ts";
 import { CursorApi } from "../src/platform/cursor-api.ts";
 import {
@@ -620,7 +620,7 @@ describe("pool-delegation (AH-1693 Slice B)", () => {
       `#!/usr/bin/env bash
 set -eu
 printf 'CU_BRIDGE_READY\\n'
-sleep 30
+exec sleep 30
 `,
     );
     chmodSync(fakeSsh, 0o755);
@@ -802,5 +802,264 @@ sleep 30
     ).get("dlg_legacyttl");
     migratedDb.close();
     expect(migratedRow?.hard_ttl_ms).toBe(86_400_000);
+  });
+
+  test("C4/C5 regressions: complete racing an in-flight acquire leaves zero orphaned child leases, and delegated release honors leaseId ABA fencing", async () => {
+    const stateDir = makeTmpStateDir();
+    const { poolStore, layers } = makeTestLayers(stateDir);
+    const dlgStore = makePoolDelegationStore(stateDir);
+
+    await Effect.runPromise(
+      poolStore.upsertSlot({
+        slotId: "slot-race-child-1",
+        agentId: "bc-racechild1-0000-0000-0000-000000000001",
+        vmName: "pool-race-child-1",
+        envName: "env-linux",
+        platform: "linux",
+        hibernateSemantics: "ram_and_disk",
+        state: "HOT_IDLE",
+        host: "100.64.77.11",
+        sshUser: "ubuntu",
+        ephemeralRoot: "/dev/shm/cursor-slot",
+        reposRoot: "/workspace",
+        syncDriver: "rsync",
+        freezeStage: "HOT_IDLE",
+        updatedAt: new Date().toISOString(),
+      }),
+    );
+
+    const minted = await Effect.runPromise(
+      dlgStore.mint({
+        endpoint: `local://${stateDir}`,
+        maxVms: 2,
+        allowedEnvs: ["env-linux"],
+        parentAgentId: "bc-race-parent-c4",
+      }),
+    );
+
+    const baseDeps = buildPoolServeDeps(stateDir);
+    const raceOutcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        const enteredAcquire = yield* Deferred.make<void>();
+        const unblockAcquire = yield* Deferred.make<void>();
+        const gatedDeps: typeof baseDeps = {
+          ...baseDeps,
+          acquire: (params) =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(enteredAcquire, undefined);
+              yield* Deferred.await(unblockAcquire);
+              return yield* baseDeps.acquire(params);
+            }),
+        };
+
+        const acqFiber = yield* Effect.forkChild(
+          handlePoolRpcRequest(
+            JSON.stringify({
+              schema: POOL_RPC_SCHEMA,
+              token: minted.rawToken,
+              method: "acquire",
+              params: { env: "env-linux", min: 1, max: 1 },
+            }),
+            gatedDeps,
+          ),
+        );
+        yield* Deferred.await(enteredAcquire);
+
+        // Complete runs to completion while acquire has already passed auth & quota reservation
+        const completeResp = yield* handlePoolRpcRequest(
+          JSON.stringify({
+            schema: POOL_RPC_SCHEMA,
+            token: minted.rawToken,
+            method: "complete",
+            params: { pid: 4242 },
+          }),
+          gatedDeps,
+        );
+        yield* Deferred.succeed(unblockAcquire, undefined);
+        const acqResp = yield* Fiber.join(acqFiber);
+        return { completeResp, acqResp };
+      }).pipe(Effect.provide(layers)),
+    );
+
+    expect(raceOutcome.completeResp.ok).toBe(true);
+    expect(raceOutcome.acqResp.ok).toBe(false);
+    if (!raceOutcome.acqResp.ok) {
+      expect(raceOutcome.acqResp.error.code).toBe("POOL_DELEGATION_UNAUTHORIZED");
+    }
+    expect(await Effect.runPromise(poolStore.listActiveLeases())).toHaveLength(0);
+    const slotAfterRace = (await Effect.runPromise(poolStore.listSlots())).find((s) => s.slotId === "slot-race-child-1");
+    expect(slotAfterRace).toBeDefined();
+    expect(["HOT_IDLE", "IDLE_WARM"]).toContain(slotAfterRace!.state);
+
+    // C5 delegated ABA fencing: dlgA's stale leaseId does not clobber dlgB's active lease, while targeting dlgB's active leaseId is forbidden
+    const dlgA = await Effect.runPromise(
+      dlgStore.mint({
+        endpoint: `local://${stateDir}`,
+        maxVms: 1,
+        allowedEnvs: ["env-linux"],
+        parentAgentId: "bc-dlg-a",
+      }),
+    );
+    const dlgB = await Effect.runPromise(
+      dlgStore.mint({
+        endpoint: `local://${stateDir}`,
+        maxVms: 1,
+        allowedEnvs: ["env-linux"],
+        parentAgentId: "bc-dlg-b",
+      }),
+    );
+    const acqA = await Effect.runPromise(
+      handlePoolRpcRequest(
+        JSON.stringify({
+          schema: POOL_RPC_SCHEMA,
+          token: dlgA.rawToken,
+          method: "acquire",
+          params: { env: "env-linux", min: 1, max: 1, ttlSeconds: 60 },
+        }),
+        baseDeps,
+      ).pipe(Effect.provide(layers)),
+    );
+    expect(acqA.ok).toBe(true);
+    const leaseA = ((acqA as { ok: true; data: { slots: Array<{ leaseId?: string }> } }).data.slots[0]?.leaseId)!;
+    expect(leaseA.startsWith("lease_")).toBe(true);
+
+    // Expire leaseA so dlgB re-acquires the exact same slot
+    await Effect.runPromise(poolStore.reapExpiredLeases(Date.now() + 120_000));
+    const acqB = await Effect.runPromise(
+      handlePoolRpcRequest(
+        JSON.stringify({
+          schema: POOL_RPC_SCHEMA,
+          token: dlgB.rawToken,
+          method: "acquire",
+          params: { env: "env-linux", min: 1, max: 1, ttlSeconds: 600 },
+        }),
+        baseDeps,
+      ).pipe(Effect.provide(layers)),
+    );
+    expect(acqB.ok).toBe(true);
+    const leaseB = ((acqB as { ok: true; data: { slots: Array<{ leaseId?: string }> } }).data.slots[0]?.leaseId)!;
+    expect(leaseB).not.toBe(leaseA);
+
+    // Stale release by dlgA with its expired leaseA is an idempotent 0-count release
+    const staleRelA = await Effect.runPromise(
+      handlePoolRpcRequest(
+        JSON.stringify({
+          schema: POOL_RPC_SCHEMA,
+          token: dlgA.rawToken,
+          method: "release",
+          params: { slotId: "slot-race-child-1", leaseId: leaseA },
+        }),
+        baseDeps,
+      ).pipe(Effect.provide(layers)),
+    );
+    expect(staleRelA.ok).toBe(true);
+    expect((staleRelA as { ok: true; data: { releasedCount: number } }).data.releasedCount).toBe(0);
+    expect((await Effect.runPromise(poolStore.listActiveLeases()))[0]?.leaseId).toBe(leaseB);
+
+    // Cross-tenant attempt by dlgA targeting dlgB's active leaseB is rejected with POOL_DELEGATION_FORBIDDEN
+    const crossTenantRel = await Effect.runPromise(
+      handlePoolRpcRequest(
+        JSON.stringify({
+          schema: POOL_RPC_SCHEMA,
+          token: dlgA.rawToken,
+          method: "release",
+          params: { leaseId: leaseB },
+        }),
+        baseDeps,
+      ).pipe(Effect.provide(layers)),
+    );
+    expect(crossTenantRel.ok).toBe(false);
+    if (!crossTenantRel.ok) {
+      expect(crossTenantRel.error.code).toBe("POOL_DELEGATION_FORBIDDEN");
+    }
+
+    // Foreign slotId or agentId paired with a fabricated leaseId is ALSO rejected with POOL_DELEGATION_FORBIDDEN
+    const fakeLeaseForeignSlot = await Effect.runPromise(
+      handlePoolRpcRequest(
+        JSON.stringify({
+          schema: POOL_RPC_SCHEMA,
+          token: dlgA.rawToken,
+          method: "release",
+          params: { slotId: "slot-race-child-1", leaseId: "lease_fabricated_nonexistent" },
+        }),
+        baseDeps,
+      ).pipe(Effect.provide(layers)),
+    );
+    expect(fakeLeaseForeignSlot.ok).toBe(false);
+    if (!fakeLeaseForeignSlot.ok) {
+      expect(fakeLeaseForeignSlot.error.code).toBe("POOL_DELEGATION_FORBIDDEN");
+    }
+
+    // Interrupting an in-flight 2nd acquire on a LIVE delegation preserves its existing 1st active child lease
+    const dlgLive = await Effect.runPromise(
+      dlgStore.mint({
+        endpoint: `local://${stateDir}`,
+        maxVms: 2,
+        allowedEnvs: ["env-linux"],
+        parentAgentId: "bc-dlg-live-int",
+      }),
+    );
+    await Effect.runPromise(
+      poolStore.upsertSlot({
+        slotId: "slot-live-child-2",
+        agentId: "bc-livechild2-0000-0000-0000-000000000002",
+        vmName: "pool-live-child-2",
+        envName: "env-linux",
+        platform: "linux",
+        hibernateSemantics: "ram_and_disk",
+        state: "HOT_IDLE",
+        host: "100.64.77.12",
+        sshUser: "ubuntu",
+        ephemeralRoot: "/dev/shm/cursor-slot",
+        reposRoot: "/workspace",
+        syncDriver: "rsync",
+        freezeStage: "HOT_IDLE",
+        updatedAt: new Date().toISOString(),
+      }),
+    );
+    const firstLiveAcq = await Effect.runPromise(
+      handlePoolRpcRequest(
+        JSON.stringify({
+          schema: POOL_RPC_SCHEMA,
+          token: dlgLive.rawToken,
+          method: "acquire",
+          params: { env: "env-linux", min: 1, max: 1 },
+        }),
+        baseDeps,
+      ).pipe(Effect.provide(layers)),
+    );
+    expect(firstLiveAcq.ok).toBe(true);
+    const firstLiveLeaseId = ((firstLiveAcq as { ok: true; data: { slots: Array<{ leaseId?: string }> } }).data.slots[0]?.leaseId)!;
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const enteredSecond = yield* Deferred.make<void>();
+        const hangSecond = yield* Deferred.make<void>();
+        const slowSecondDeps: typeof baseDeps = {
+          ...baseDeps,
+          acquire: () =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(enteredSecond, undefined);
+              return yield* Deferred.await(hangSecond);
+            }),
+        };
+        const secondFiber = yield* Effect.forkChild(
+          handlePoolRpcRequest(
+            JSON.stringify({
+              schema: POOL_RPC_SCHEMA,
+              token: dlgLive.rawToken,
+              method: "acquire",
+              params: { env: "env-linux", min: 1, max: 1 },
+            }),
+            slowSecondDeps,
+          ),
+        );
+        yield* Deferred.await(enteredSecond);
+        yield* Fiber.interrupt(secondFiber);
+      }).pipe(Effect.provide(layers)),
+    );
+    const remainingLive = await Effect.runPromise(poolStore.listActiveLeases(dlgLive.ownerId));
+    expect(remainingLive).toHaveLength(1);
+    expect(remainingLive[0]?.leaseId).toBe(firstLiveLeaseId);
   });
 });

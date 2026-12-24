@@ -224,8 +224,37 @@ export function resolveForwardDecision(
   };
 }
 
-function buildSshBaseArgs(host: ParsedSshHost): string[] {
-  const sshArgs = ["-T", "-o", "BatchMode=yes"];
+const DEFAULT_REMOTE_SSH_COMMAND_TIMEOUT_MS = 930_000;
+const BENIGN_SSH_MUX_FALLBACK_LINE =
+  /^(?:mux_client_request_session:\s+session request failed:.*|ControlSocket\s+\S+\s+already exists,\s+disabling multiplexing\r?)$/;
+const BENIGN_SSH_MUX_CHANNEL_REFUSED_LINE =
+  /^channel \d+: open failed: administratively prohibited: open failed\r?$/;
+
+export function stripBenignSshMuxFallbackWarnings(stderr: string): string {
+  if (!stderr.includes("mux_client_request_session:") && !stderr.includes("disabling multiplexing")) {
+    return stderr;
+  }
+  const hasTrailingNewline = stderr.endsWith("\n");
+  const kept = stderr
+    .split("\n")
+    .filter((line, idx, arr) => {
+      if (idx === arr.length - 1 && line === "" && hasTrailingNewline) return false;
+      if (BENIGN_SSH_MUX_FALLBACK_LINE.test(line)) return false;
+      if (BENIGN_SSH_MUX_CHANNEL_REFUSED_LINE.test(line)) return false;
+      return true;
+    });
+  if (kept.length === 0) return "";
+  return hasTrailingNewline ? `${kept.join("\n")}\n` : kept.join("\n");
+}
+
+export function buildSshBaseArgs(host: ParsedSshHost): string[] {
+  const sshArgs = [
+    "-T",
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=10",
+    "-o", "ServerAliveInterval=15",
+    "-o", "ServerAliveCountMax=3",
+  ];
   if (host.port !== undefined) {
     sshArgs.push("-p", String(host.port));
   }
@@ -237,13 +266,19 @@ function runSshCommand(
   sshBin: string,
   host: ParsedSshHost,
   remoteShellCmd: string,
-  options: { readonly input?: Uint8Array | Buffer | undefined; readonly env?: NodeJS.ProcessEnv | undefined; readonly cwd?: string | undefined } = {},
+  options: {
+    readonly input?: Uint8Array | Buffer | undefined;
+    readonly env?: NodeJS.ProcessEnv | undefined;
+    readonly cwd?: string | undefined;
+    readonly timeoutMs?: number | undefined;
+  } = {},
 ): RemoteCommandResult {
   const proc = spawnSync(sshBin, [...buildSshBaseArgs(host), remoteShellCmd], {
     input: options.input,
     env: options.env ?? process.env,
     cwd: options.cwd ?? process.cwd(),
     maxBuffer: 256 * 1024 * 1024,
+    timeout: options.timeoutMs ?? DEFAULT_REMOTE_SSH_COMMAND_TIMEOUT_MS,
   });
   if (proc.error) {
     throw new Fault({
@@ -254,7 +289,7 @@ function runSshCommand(
   return {
     exitCode: proc.status ?? 1,
     stdout: proc.stdout ? proc.stdout.toString("utf8") : "",
-    stderr: proc.stderr ? proc.stderr.toString("utf8") : "",
+    stderr: proc.stderr ? stripBenignSshMuxFallbackWarnings(proc.stderr.toString("utf8")) : "",
   };
 }
 

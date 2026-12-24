@@ -886,6 +886,21 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
       readonly reservationTtlMs?: number | undefined;
     }): Effect.Effect<{ readonly reservationId: string; readonly effectiveMax: number }, Fault> =>
       withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
+        const dlgRow = db.query<{ revoked_at_ms: number | null; expires_at_ms: number; hard_expires_at_ms: number }, [string]>(
+          "SELECT revoked_at_ms, expires_at_ms, hard_expires_at_ms FROM pool_delegations WHERE delegation_id = ?",
+        ).get(input.delegationId);
+        if (!dlgRow || dlgRow.revoked_at_ms !== null) {
+          throw new Fault({
+            code: "POOL_DELEGATION_UNAUTHORIZED",
+            message: `Pool delegation "${input.delegationId}" has been revoked.`,
+          });
+        }
+        if (nowMs >= Math.min(dlgRow.expires_at_ms, dlgRow.hard_expires_at_ms)) {
+          throw new Fault({
+            code: "POOL_DELEGATION_EXPIRED",
+            message: `Pool delegation "${input.delegationId}" has expired.`,
+          });
+        }
         const ttlMs = input.reservationTtlMs ?? 120_000;
         db.query("DELETE FROM pool_delegation_reservations WHERE expires_at_ms <= ?").run(nowMs);
 
@@ -931,6 +946,14 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
       using((db) => db.transaction(() => {
         db.query("DELETE FROM pool_delegation_reservations WHERE reservation_id = ?").run(reservationId);
       }).immediate()),
+
+    isDelegationRevoked: (delegationId: string): Effect.Effect<boolean, Fault> =>
+      using((db) => {
+        const row = db.query<{ revoked_at_ms: number | null }, [string]>(
+          "SELECT revoked_at_ms FROM pool_delegations WHERE delegation_id = ?",
+        ).get(delegationId);
+        return !row || row.revoked_at_ms !== null;
+      }),
 
     isDelegationLive: (delegationId: string, nowMs?: number | undefined): Effect.Effect<boolean, Fault> =>
       withNow(nowMs, (db, resolvedNowMs) => {
@@ -1348,10 +1371,18 @@ export type PoolServeDeps<R = never> = {
   readonly release: (params: {
     readonly slotId?: string | undefined;
     readonly agentId?: string | undefined;
+    readonly leaseId?: string | undefined;
     readonly ownerId: string;
     readonly keepWarm?: string | number | undefined;
   }) => Effect.Effect<unknown, Fault, R>;
-  readonly listActiveLeases: (ownerId: string, nowMs?: number) => Effect.Effect<ReadonlyArray<{
+  readonly forceReleaseRevokedOwner?: ((ownerId: string, nowMs?: number) => Effect.Effect<void, Fault, R>) | undefined;
+  readonly findLeaseById?: ((leaseId: string) => Effect.Effect<{
+    readonly leaseId: string;
+    readonly slotId: string;
+    readonly agentId: string;
+    readonly ownerId: string;
+  } | undefined, Fault>) | undefined;
+  readonly listActiveLeases: (ownerId?: string, nowMs?: number) => Effect.Effect<ReadonlyArray<{
     readonly leaseId: string;
     readonly slotId: string;
     readonly agentId: string;
@@ -1646,21 +1677,66 @@ export function handlePoolRpcRequest<R = never>(
         } satisfies PoolRpcResponse;
       }
       const { reservationId, effectiveMax } = rsvRes.success;
-      const acqRes = yield* Effect.result(
-        deps.acquire({
-          env: envName,
-          min: requestedMin,
-          max: effectiveMax,
-          ownerId: delegation.ownerId,
-          keepWarm: typeof params.keepWarm === "string" || typeof params.keepWarm === "number" ? params.keepWarm : undefined,
-          ttlSeconds: typeof params.ttlSeconds === "number" ? params.ttlSeconds : undefined,
-          tier: typeof params.tier === "string" ? params.tier : undefined,
-          priority: params.priority === "high" || params.priority === "normal" || params.priority === "eco" ? params.priority : undefined,
-          keepSimulator: params.keepSimulator === true,
-          requestId: typeof params.requestId === "string" ? params.requestId : undefined,
-        }).pipe(
-          Effect.ensuring(Effect.ignore(dlgStore.releaseQuotaReservation(reservationId))),
-        ),
+      const keepWarmParam = typeof params.keepWarm === "string" || typeof params.keepWarm === "number" ? params.keepWarm : undefined;
+      const rollbackRevokedChildLeases = Effect.gen(function* () {
+        const relAttempt = yield* Effect.result(
+          deps.release({
+            ownerId: delegation.ownerId,
+            keepWarm: keepWarmParam,
+          }),
+        );
+        if (relAttempt._tag === "Failure" && deps.forceReleaseRevokedOwner) {
+          yield* Effect.ignore(deps.forceReleaseRevokedOwner(delegation.ownerId));
+        }
+      });
+      const rollbackIfRevokedOnInterrupt = Effect.gen(function* () {
+        const revCheck = yield* Effect.result(dlgStore.isDelegationRevoked(delegation.delegationId));
+        if (revCheck._tag === "Failure" || revCheck.success) {
+          yield* rollbackRevokedChildLeases;
+        }
+      });
+      const acqRes = yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const inner = yield* Effect.result(
+            restore(
+              deps.acquire({
+                env: envName,
+                min: requestedMin,
+                max: effectiveMax,
+                ownerId: delegation.ownerId,
+                keepWarm: keepWarmParam,
+                ttlSeconds: typeof params.ttlSeconds === "number" ? params.ttlSeconds : undefined,
+                tier: typeof params.tier === "string" ? params.tier : undefined,
+                priority: params.priority === "high" || params.priority === "normal" || params.priority === "eco" ? params.priority : undefined,
+                keepSimulator: params.keepSimulator === true,
+                requestId: typeof params.requestId === "string" ? params.requestId : undefined,
+              }),
+            ).pipe(
+              Effect.onInterrupt(() => rollbackIfRevokedOnInterrupt),
+            ),
+          ).pipe(
+            Effect.ensuring(Effect.ignore(dlgStore.releaseQuotaReservation(reservationId))),
+          );
+          if (inner._tag === "Failure") {
+            return inner;
+          }
+          const revCheck = yield* Effect.result(dlgStore.isDelegationRevoked(delegation.delegationId));
+          if (revCheck._tag === "Failure") {
+            yield* rollbackRevokedChildLeases;
+            return revCheck;
+          }
+          if (revCheck.success) {
+            yield* rollbackRevokedChildLeases;
+            return {
+              _tag: "Failure" as const,
+              failure: new Fault({
+                code: "POOL_DELEGATION_UNAUTHORIZED",
+                message: `Pool delegation "${delegation.delegationId}" was revoked while acquire was in flight; rolled back child lease.`,
+              }),
+            };
+          }
+          return inner;
+        }),
       );
       if (acqRes._tag === "Failure") {
         return {
@@ -1709,30 +1785,63 @@ export function handlePoolRpcRequest<R = never>(
     }
     const slotId = typeof params.slotId === "string" && params.slotId.trim() ? params.slotId.trim() : undefined;
     const agentId = typeof params.agentId === "string" && params.agentId.trim() ? params.agentId.trim() : undefined;
+    const leaseId = typeof params.leaseId === "string" && params.leaseId.trim() ? params.leaseId.trim() : undefined;
 
-    if (slotId || agentId) {
+    if (slotId || agentId || leaseId) {
       const ownedRes = yield* Effect.result(deps.listActiveLeases(delegation.ownerId, nowMs));
       if (ownedRes._tag === "Failure") {
         return { ok: false, error: { code: ownedRes.failure.code, message: ownedRes.failure.message } } satisfies PoolRpcResponse;
       }
       const match = ownedRes.success.find((l) =>
         (slotId ? l.slotId === slotId : true)
-        && (agentId ? l.agentId === agentId : true),
+        && (agentId ? l.agentId === agentId : true)
+        && (leaseId ? l.leaseId === leaseId : true),
       );
       if (!match) {
-        return {
-          ok: false,
-          error: {
-            code: "POOL_DELEGATION_FORBIDDEN",
-            message: "Requested slot/agent is not an active lease owned by this delegation.",
-          },
-        } satisfies PoolRpcResponse;
+        if (!leaseId) {
+          return {
+            ok: false,
+            error: {
+              code: "POOL_DELEGATION_FORBIDDEN",
+              message: "Requested slot/agent is not an active lease owned by this delegation.",
+            },
+          } satisfies PoolRpcResponse;
+        }
+        if (!deps.findLeaseById) {
+          return {
+            ok: false,
+            error: {
+              code: "POOL_DELEGATION_FORBIDDEN",
+              message: "Requested lease is not an active lease owned by this delegation.",
+            },
+          } satisfies PoolRpcResponse;
+        }
+        const historicalRes = yield* Effect.result(deps.findLeaseById(leaseId));
+        if (historicalRes._tag === "Failure") {
+          return { ok: false, error: { code: historicalRes.failure.code, message: historicalRes.failure.message } } satisfies PoolRpcResponse;
+        }
+        const historical = historicalRes.success;
+        const ownsHistoricalLease =
+          historical !== undefined
+          && historical.ownerId === delegation.ownerId
+          && (slotId === undefined || historical.slotId === slotId)
+          && (agentId === undefined || historical.agentId === agentId);
+        if (!ownsHistoricalLease) {
+          return {
+            ok: false,
+            error: {
+              code: "POOL_DELEGATION_FORBIDDEN",
+              message: "Requested lease/slot/agent does not belong to this delegation.",
+            },
+          } satisfies PoolRpcResponse;
+        }
       }
     }
 
     const relRes = yield* Effect.result(deps.release({
       slotId,
       agentId,
+      leaseId,
       ownerId: delegation.ownerId,
       keepWarm: typeof params.keepWarm === "string" || typeof params.keepWarm === "number" ? params.keepWarm : undefined,
     }));
@@ -2345,6 +2454,8 @@ export function servePoolReverseBridge<R = never>(
               /* ignore */
             }
           }
+          try { child.stdout?.destroy(); } catch { /* ignore */ }
+          try { child.stderr?.destroy(); } catch { /* ignore */ }
         });
 
       const tunnelResult = yield* Effect.result(

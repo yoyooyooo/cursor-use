@@ -12,12 +12,14 @@ import * as operations from "../src/modules/agents/operations.ts";
 import {
   assertZeroKeyDescriptor,
   buildDeterministicPoolVmName,
+  buildFencedLeaseLockClearScript,
   buildFencedWarmReleaseScript,
   buildPoolSlotHealScript,
   makePoolStore,
   PoolStore,
   poolAcquire,
   poolRelease,
+  poolRenew,
   poolStatus,
   type PoolSlotDescriptor,
 } from "../src/modules/pool/service.ts";
@@ -96,6 +98,7 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
       ownerId: "owner-1",
       expiresAtMs: Date.now() + 600_000,
     }));
+    assertValidPosixAndBashSyntax(buildFencedLeaseLockClearScript("lease_lin_1"));
     assertValidPosixAndBashSyntax(buildFencedWarmReleaseScript("lease_lin_1", Math.floor(Date.now() / 1000) + 900));
   });
 
@@ -469,6 +472,230 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
       } finally {
         process.env.HOME = prevHome;
       }
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("C1/C2/C3/C5 regressions: uncertain reservation TTL reap, remote lock rollback on partial acquire failure, non-capacity preempt rollback, and leaseId ABA fencing", async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "cu-pool-regressions-"));
+    try {
+      const stateDir = join(sandbox, "state");
+      const vm1Home = join(sandbox, "vm1-home");
+      const vm1Ephem = join(sandbox, "vm1-ephem");
+
+      const poolStore = makePoolStore(stateDir);
+      const receiptStore = makeReceiptStore(stateDir);
+      const quotaStore = makeQuotaStore(stateDir);
+
+      // C1: uncertain=1 cold reservation blocks replay & capacity within TTL, then reaps cleanly after TTL expiry
+      const t0 = 1_700_000_000_000;
+      const rsv1 = await Effect.runPromise(
+        poolStore.reserveColdLaunch({
+          requestId: "req-unc-c1",
+          ownerId: "owner-c1",
+          envName: "env-c1",
+          maxActiveVms: 1,
+          reservationTtlMs: 60_000,
+          nowMs: t0,
+        }),
+      );
+      expect(rsv1.status).toBe("reserved");
+      await Effect.runPromise(poolStore.clearColdReservation("req-unc-c1", true));
+
+      await expect(
+        Effect.runPromise(
+          poolStore.reserveColdLaunch({
+            requestId: "req-unc-c1",
+            ownerId: "owner-c1",
+            envName: "env-c1",
+            maxActiveVms: 1,
+            nowMs: t0 + 10_000,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: "POOL_RESERVATION_UNCERTAIN" });
+
+      const withinTtl = await Effect.runPromise(
+        poolStore.reserveColdLaunch({
+          requestId: "req-fresh-within",
+          ownerId: "owner-c1",
+          envName: "env-c1",
+          maxActiveVms: 1,
+          nowMs: t0 + 10_000,
+        }),
+      );
+      expect(withinTtl.status).toBe("exhausted");
+
+      const afterTtl = await Effect.runPromise(
+        poolStore.reserveColdLaunch({
+          requestId: "req-fresh-after",
+          ownerId: "owner-c1",
+          envName: "env-c1",
+          maxActiveVms: 1,
+          nowMs: t0 + 61_000,
+        }),
+      );
+      expect(afterTtl.status).toBe("reserved");
+      await Effect.runPromise(poolStore.clearColdReservation("req-fresh-after", false));
+
+      // Seed 1 warm Linux slot backed by real /bin/sh execution of lock scripts in vm1Home
+      await Effect.runPromise(
+        poolStore.upsertSlot({
+          slotId: "slot-reg00001",
+          agentId: "bc-reg00001-aaaa-bbbb-cccc-111111111111",
+          vmName: "pool-reg-warm1",
+          envName: "env-reg",
+          platform: "linux",
+          hibernateSemantics: "ram_and_disk",
+          state: "HOT_IDLE",
+          host: "100.64.55.10",
+          sshUser: "ubuntu",
+          ephemeralRoot: vm1Ephem,
+          reposRoot: "/workspace",
+          syncDriver: "rsync",
+          freezeStage: "HOT_IDLE",
+          updatedAt: new Date(t0).toISOString(),
+        }),
+      );
+
+      const mockApi = Layer.succeed(CursorApi, {
+        request: <T>(method: string, path: string): Effect.Effect<T, Fault> => {
+          if (method === "GET" && path === "/v1/me") {
+            return Effect.succeed({ userId: "42", apiKeyName: "test-key" } as unknown as T);
+          }
+          if ((method === "GET" && path === "/v1/models") || (method === "POST" && path === "/v1/agents")) {
+            return Effect.fail(new Fault({ code: "UPSTREAM_5XX", message: "Simulated 500 during cold launch", status: 500 }));
+          }
+          if (method === "GET" && path.startsWith("/v1/environments")) {
+            return Effect.succeed({ items: [{ id: "env-1", name: "env-reg" }] } as unknown as T);
+          }
+          return Effect.succeed({ id: "bc-reg00001-aaaa-bbbb-cccc-111111111111", status: "IDLE" } as unknown as T);
+        },
+        events: () => Stream.empty,
+      });
+
+      const mockTransport = Layer.succeed(VmTransport, {
+        tailscalePeers: () => Effect.succeed([]),
+        hasLocalBinary: () => Effect.succeed(true),
+        isInteractiveTty: () => false,
+        sshExec: (req) => {
+          // Run actual POSIX lock scripts against vm1Home (substituting Linux-only /dev/shm + tmpfs assertions for host-OS portability)
+          const portableCmd = req.remoteCommand
+            .replace("test -d /dev/shm && test ! -L /dev/shm", "true")
+            .replaceAll("'/dev/shm/cursor-slot'", JSON.stringify(vm1Ephem))
+            .replace('[ "$FSTYPE" = "tmpfs" ]', "true");
+          const proc = spawnSync("/bin/sh", ["-c", portableCmd], {
+            env: { ...process.env, HOME: vm1Home },
+            encoding: "utf8",
+          });
+          return Effect.succeed({
+            exitCode: proc.status ?? 1,
+            stdout: proc.stdout ?? "",
+            stderr: proc.stderr ?? "",
+          });
+        },
+        sshInteractive: () => Effect.succeed(0),
+        rsyncTransfer: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+        scpTransfer: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+      });
+
+      const testLayer = Layer.mergeAll(
+        BunServices.layer,
+        Layer.succeed(PoolStore, poolStore),
+        Layer.succeed(ReceiptStore, receiptStore),
+        Layer.succeed(QuotaStore, quotaStore),
+        Layer.succeed(ArtifactDownloader, {
+          download: () => Effect.fail(new Fault({ code: "UNSUPPORTED", message: "unused" })),
+        }),
+        mockApi,
+        mockTransport,
+      );
+
+      // C2: min=2 claims slot-reg00001 (writing $HOME/.cursor-use/lock), then fails cold launch of 2nd slot -> rolls back BOTH SQLite AND remote lock!
+      await expect(
+        Effect.runPromise(
+          poolAcquire({
+            env: "env-reg",
+            min: 2,
+            max: 2,
+            ownerId: "partial-tenant",
+            maxActiveVms: 2,
+          }).pipe(Effect.provide(testLayer)),
+        ),
+      ).rejects.toMatchObject({ code: "UPSTREAM_5XX" });
+      expect(await Effect.runPromise(poolStore.listActiveLeases())).toHaveLength(0);
+
+      // Next tenant acquires slot-reg00001 cleanly without hitting ACTIVE_LEASE_CONFLICT on $HOME/.cursor-use/lock
+      const ecoAcq = await Effect.runPromise(
+        poolAcquire({
+          env: "env-reg",
+          min: 1,
+          max: 1,
+          ownerId: "eco-tenant",
+          priority: "eco",
+          exportDescriptor: true,
+        }).pipe(Effect.provide(testLayer)),
+      );
+      if (ecoAcq.dryRun) throw new Error("expected live acquire");
+      const leaseA = ecoAcq.descriptor?.leaseId;
+      expect(typeof leaseA).toBe("string");
+      expect(leaseA?.startsWith("lease_")).toBe(true);
+
+      // C3: high-priority acquire failing due to upstream 500 (not POOL_CAPACITY_EXHAUSTED) rolls back preempted=0 on eco lease
+      await expect(
+        Effect.runPromise(
+          poolAcquire({
+            env: "env-reg",
+            min: 1,
+            max: 1,
+            ownerId: "high-tenant",
+            priority: "high",
+            maxActiveVms: 2,
+          }).pipe(Effect.provide(testLayer)),
+        ),
+      ).rejects.toMatchObject({ code: "UPSTREAM_5XX" });
+      const statusAfter500 = await Effect.runPromise(poolStatus({ env: "env-reg", syncLive: false }).pipe(Effect.provide(testLayer)));
+      expect(statusAfter500.preemptedLeaseCount).toBe(0);
+
+      // C5: ABA fencing via --lease-id
+      const renewed = await Effect.runPromise(
+        poolRenew({ leaseId: leaseA, ttlSeconds: 60 }).pipe(Effect.provide(testLayer)),
+      );
+      expect(renewed.leaseId).toBe(leaseA!);
+
+      // Expire Tenant A's lease and clear remote lock to simulate expiry + re-acquisition by Tenant B
+      const afterExpiryMs = Date.now() + 120_000;
+      expect(await Effect.runPromise(poolStore.reapExpiredLeases(afterExpiryMs))).toBe(1);
+      rmSync(join(vm1Home, ".cursor-use", "lock"), { force: true });
+
+      const tenantBAcq = await Effect.runPromise(
+        poolAcquire({
+          env: "env-reg",
+          min: 1,
+          max: 1,
+          ownerId: "tenant-b",
+          exportDescriptor: true,
+        }).pipe(Effect.provide(testLayer)),
+      );
+      if (tenantBAcq.dryRun) throw new Error("expected live acquire");
+      const leaseB = tenantBAcq.descriptor?.leaseId!;
+      expect(leaseB).not.toBe(leaseA);
+
+      // Tenant A's late release fenced with stale leaseA is a safe no-op and leaves Tenant B's lease intact
+      const staleRelease = await Effect.runPromise(
+        poolRelease({ slotId: "slot-reg00001", leaseId: leaseA }).pipe(Effect.provide(testLayer)),
+      );
+      expect(staleRelease.releasedCount).toBe(0);
+      const activeAfterStale = await Effect.runPromise(poolStore.listActiveLeases());
+      expect(activeAfterStale).toHaveLength(1);
+      expect(activeAfterStale[0]?.leaseId).toBe(leaseB);
+
+      // Tenant B's release fenced with leaseB succeeds cleanly
+      const validRelease = await Effect.runPromise(
+        poolRelease({ leaseId: leaseB, keepWarm: "5m" }).pipe(Effect.provide(testLayer)),
+      );
+      expect(validRelease.releasedCount).toBe(1);
+      expect(validRelease.items[0]?.leaseId).toBe(leaseB);
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }

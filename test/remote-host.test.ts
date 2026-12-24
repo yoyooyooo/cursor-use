@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseSshHostUrl, parseUserConfig } from "../src/platform/config.ts";
 import { parseDurationSeconds } from "../src/kernel/duration.ts";
-import { forwardToRemoteHost, resolveForwardDecision } from "../src/host/remote-host.ts";
+import {
+  buildSshBaseArgs,
+  forwardToRemoteHost,
+  resolveForwardDecision,
+  stripBenignSshMuxFallbackWarnings,
+} from "../src/host/remote-host.ts";
 import { getEmbeddedSkill, installBundledSkill } from "../src/modules/skill/service.ts";
 
 describe("human duration parser", () => {
@@ -430,4 +435,61 @@ if [ "\${CURSOR_API_KEY:-}" = "hydrated_from_xdg_env_sh" ]; then echo '{"ok":tru
     }
   });
 
+  test("hardens SSH transport keepalives and strips benign OpenSSH mux MaxSessions fallback lines without corrupting JSON stderr", () => {
+    const host = parseSshHostUrl("ssh://tester@remote-hub:2222");
+    const sshArgs = buildSshBaseArgs(host);
+    expect(sshArgs).toEqual([
+      "-T",
+      "-o", "BatchMode=yes",
+      "-o", "ConnectTimeout=10",
+      "-o", "ServerAliveInterval=15",
+      "-o", "ServerAliveCountMax=3",
+      "-p", "2222",
+      "tester@remote-hub",
+    ]);
+
+    // Standalone port-forward administrative refusal (without mux fallback) is preserved intact
+    const realRefusal = "channel 3: open failed: administratively prohibited: open failed\n";
+    expect(stripBenignSshMuxFallbackWarnings(realRefusal)).toBe(realRefusal);
+
+    const tmp = mkdtempSync(join(tmpdir(), "cursor-use-rh-muxwarn-"));
+    try {
+      const fakeSsh = join(tmp, "fake-ssh-mux.sh");
+      writeFileSync(
+        fakeSsh,
+        [
+          "#!/usr/bin/env bash",
+          "set -eu",
+          "while [ $# -gt 1 ]; do shift; done",
+          'printf "channel 11: open failed: administratively prohibited: open failed\\n" >&2',
+          'printf "mux_client_request_session: session request failed: Session open refused by peer\\n" >&2',
+          'printf "ControlSocket /tmp/mux.sock already exists, disabling multiplexing\\n" >&2',
+          'exec /bin/sh -c "$1"',
+        ].join("\n") + "\n",
+        { mode: 0o755 },
+      );
+      const fakeRemoteErrBin = join(tmp, "fake-cursor-use-err.sh");
+      writeFileSync(
+        fakeRemoteErrBin,
+        [
+          "#!/usr/bin/env bash",
+          'printf \'{"ok":false,"error":{"code":"POOL_CAPACITY_EXHAUSTED","message":"no free slots"}}\\n\' >&2',
+          "exit 1",
+        ].join("\n") + "\n",
+        { mode: 0o755 },
+      );
+      const errRes = forwardToRemoteHost(
+        host,
+        ["pool", "acquire", "--env", "env-linux", "--min", "1"],
+        { sshBin: fakeSsh, remoteBin: fakeRemoteErrBin },
+      );
+      expect(errRes.exitCode).toBe(1);
+      expect(JSON.parse(errRes.stderr)).toEqual({
+        ok: false,
+        error: { code: "POOL_CAPACITY_EXHAUSTED", message: "no free slots" },
+      });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

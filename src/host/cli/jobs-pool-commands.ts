@@ -408,6 +408,7 @@ export const poolCommand = Command.make("pool").pipe(
           positionalSelector: Argument.String("selector").pipe(Argument.optional),
           slotId: optionalString("slot-id"),
           agentId: optionalString("agent-id"),
+          leaseId: optionalString("lease-id"),
           ownerId: optionalString("owner-id"),
           keepWarm: durationStringFlag("keep-warm", { minSeconds: 0, maxSeconds: 86_400 }).pipe(
             Flag.optional,
@@ -434,13 +435,18 @@ export const poolCommand = Command.make("pool").pipe(
               const pos = optional(args.positionalSelector);
               const expSlotId = optional(args.slotId);
               const expAgentId = optional(args.agentId);
+              const expLeaseId = optional(args.leaseId);
               const expOwnerId = optional(args.ownerId);
               const slotId = expSlotId ?? (pos?.startsWith("slot-") ? pos : undefined);
               const agentId = expAgentId ?? (pos?.startsWith("bc-") ? pos : undefined);
-              const ownerId = expOwnerId ?? (pos && !pos.startsWith("slot-") && !pos.startsWith("bc-") ? pos : undefined);
+              const leaseId = expLeaseId ?? (pos?.startsWith("lease_") ? pos : undefined);
+              const ownerId =
+                expOwnerId
+                ?? (pos && !pos.startsWith("slot-") && !pos.startsWith("bc-") && !pos.startsWith("lease_") ? pos : undefined);
               return yield* poolOps.poolRelease({
                 slotId,
                 agentId,
+                leaseId,
                 ownerId,
                 keepWarm: optional(args.keepWarm),
                 archive: args.archive,
@@ -453,11 +459,11 @@ export const poolCommand = Command.make("pool").pipe(
       ),
       (args) =>
         Option.isSome(args.positionalSelector)
-        && (Option.isSome(args.slotId) || Option.isSome(args.agentId) || Option.isSome(args.ownerId))
+        && (Option.isSome(args.slotId) || Option.isSome(args.agentId) || Option.isSome(args.leaseId) || Option.isSome(args.ownerId))
           ? Effect.fail(
               new Fault({
                 code: "INVALID_INPUT",
-                message: "Do not combine a positional selector with explicit --slot-id, --agent-id, or --owner-id flags.",
+                message: "Do not combine a positional selector with explicit --slot-id, --agent-id, --lease-id, or --owner-id flags.",
               }),
             )
           : Effect.void,

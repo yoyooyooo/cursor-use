@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { Clock, Effect, Exit, Layer, Option, Schema, SynchronizedRef } from "effect";
+import { Cause, Clock, Effect, Exit, Layer, Option, Schema, SynchronizedRef } from "effect";
 import { currentIsoTimestamp, formatIsoTimestamp } from "../../kernel/clock.ts";
 import { tryLoadUserConfigSync } from "../../platform/config.ts";
 import type { ArtifactDownloader } from "../../platform/artifact-downloader.ts";
@@ -366,7 +366,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
   });
 
   const reapInline = (db: Database, nowMs: number): number => {
-    db.query("DELETE FROM pool_reservations WHERE uncertain = 0 AND expires_at_ms <= ?").run(nowMs);
+    db.query("DELETE FROM pool_reservations WHERE expires_at_ms <= ?").run(nowMs);
     const expired = db.query<LeaseRow, [number]>(
       "SELECT * FROM pool_leases WHERE released_at_ms IS NULL AND expires_at_ms <= ?",
     ).all(nowMs);
@@ -392,7 +392,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
   const countActiveCapacity = (db: Database, nowMs: number): number => {
     const leaseCount = db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM pool_leases WHERE released_at_ms IS NULL").get()?.c ?? 0;
     const resCount = db.query<{ c: number }, [number]>(
-      "SELECT COUNT(*) AS c FROM pool_reservations WHERE uncertain = 1 OR expires_at_ms > ?",
+      "SELECT COUNT(*) AS c FROM pool_reservations WHERE expires_at_ms > ?",
     ).get(nowMs)?.c ?? 0;
     return leaseCount + resCount;
   };
@@ -513,6 +513,11 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       return rows.map(rowToLease);
     }).immediate()),
 
+    findLeaseById: (leaseId) => using((db) => {
+      const row = db.query<LeaseRow, [string]>("SELECT * FROM pool_leases WHERE lease_id = ?").get(leaseId);
+      return row ? rowToLease(row) : undefined;
+    }),
+
     claimWarmSlots: (input) => withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
       reapInline(db, nowMs);
 
@@ -603,6 +608,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
                 slotId: cand.slot.slotId,
                 agentId: cand.slot.agentId,
                 requestId: reqId,
+                leaseId,
                 envName: cand.slot.envName,
                 platform: cand.slot.platform,
                 hibernateSemantics: cand.slot.hibernateSemantics,
@@ -738,6 +744,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       const finalDesc = assertZeroKeyDescriptor({
         ...checkedDesc,
         slotId: savedSlot.slotId,
+        leaseId,
         expiresAt: expiresIso,
         leaseExpiresAt: expiresIso,
       });
@@ -806,6 +813,10 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       if (input.agentId) {
         clauses.push("agent_id = ?");
         params.push(input.agentId);
+      }
+      if (input.leaseId) {
+        clauses.push("lease_id = ?");
+        params.push(input.leaseId);
       }
       if (input.ownerId) {
         clauses.push("owner_id = ?");
@@ -880,6 +891,10 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       if (input.agentId) {
         clauses.push("agent_id = ?");
         params.push(input.agentId);
+      }
+      if (input.leaseId) {
+        clauses.push("lease_id = ?");
+        params.push(input.leaseId);
       }
       if (input.ownerId) {
         clauses.push("owner_id = ?");
@@ -970,6 +985,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
           const parsed = JSON.parse(descriptorJson) as PoolSlotDescriptor;
           const next = assertZeroKeyDescriptor({
             ...parsed,
+            leaseId: parsed.leaseId ?? row.lease_id,
             expiresAt: new Date(expiresAtMs).toISOString(),
             leaseExpiresAt: new Date(expiresAtMs).toISOString(),
           });
@@ -1174,10 +1190,26 @@ export function buildPoolSlotHealScript(options: {
   return ["set -e", ...fencedLock.slice(0, 2), ...platformCheck, ...fencedLock.slice(2), "printf 'POOL_SLOT_READY\\n'"].join("\n");
 }
 
+export function buildFencedLeaseLockClearScript(leaseId: string): string {
+  return [
+    "set -e",
+    'if [ -f "$HOME/.cursor-use/lock" ] && [ ! -L "$HOME/.cursor-use/lock" ]; then',
+    '  CUR_LEASE=$(sed -n \'s/.*"leaseId":"\\([^"]*\\)".*/\\1/p\' "$HOME/.cursor-use/lock" 2>/dev/null || true)',
+    `  if [ "$CUR_LEASE" = ${shellQuote(leaseId)} ]; then`,
+    '    rm -f "$HOME/.cursor-use/lock"',
+    "  fi",
+    "fi",
+  ].join("\n");
+}
+
 function verifyAndHealWarmSlot(
   slot: PoolSlotRecord,
   lease: PoolLeaseRecord,
-  options: { readonly ttlSeconds: number; readonly keepSimulator?: boolean | undefined },
+  options: {
+    readonly ttlSeconds: number;
+    readonly keepSimulator?: boolean | undefined;
+    readonly onRemoteLockWritten?: ((target: { readonly host: string; readonly sshUser: string }) => Effect.Effect<void>) | undefined;
+  },
 ) {
   return Effect.gen(function* () {
     const transport = yield* VmTransport;
@@ -1257,12 +1289,20 @@ function verifyAndHealWarmSlot(
       sshUser = woken.sshUser === "lume" ? "lume" : slot.sshUser;
       syncDriver = woken.syncDriver ?? syncDriver;
       const checkAfterWake = yield* tryProbeHost(host);
-      if (checkAfterWake._tag === "Failure" || checkAfterWake.success.exitCode !== 0) {
+      if (
+        checkAfterWake._tag === "Failure"
+        || checkAfterWake.success.exitCode !== 0
+        || !checkAfterWake.success.stdout.includes("POOL_SLOT_READY")
+      ) {
         return yield* Effect.fail(new Fault({
           code: "POOL_WAKE_FAILED",
           message: `Post-wake ephemeral root / tmpfs verification failed on "${slot.slotId}" (${host}).`,
         }));
       }
+    }
+
+    if (options.onRemoteLockWritten) {
+      yield* options.onRemoteLockWritten({ host: host!, sshUser });
     }
 
     const finalizeNowMs = yield* Clock.currentTimeMillis;
@@ -1272,6 +1312,7 @@ function verifyAndHealWarmSlot(
       slotId: slot.slotId,
       agentId: slot.agentId,
       requestId: lease.requestId,
+      leaseId: lease.leaseId,
       envName: slot.envName,
       platform: slot.platform,
       hibernateSemantics: slot.hibernateSemantics,
@@ -1551,8 +1592,35 @@ export const poolAcquire: (
     let warmedCount = 0;
     let coldLaunchedCount = 0;
     let preemptedLeaseIds: ReadonlyArray<string> = [];
+    type RollbackLeaseItem = {
+      readonly leaseId: string;
+      readonly restoreState: PoolSlotState;
+      readonly host?: string | undefined;
+      readonly sshUser?: string | undefined;
+    };
+    const cleanupRemoteLeaseLocks = (items: ReadonlyArray<RollbackLeaseItem>) =>
+      Effect.gen(function* () {
+        const transportOpt = yield* Effect.serviceOption(VmTransport);
+        if (transportOpt._tag !== "Some") return;
+        yield* Effect.forEach(
+          items.filter((item): item is RollbackLeaseItem & { readonly host: string; readonly sshUser: string } =>
+            Boolean(item.host && item.sshUser),
+          ),
+          (item) =>
+            Effect.ignore(
+              transportOpt.value.sshExec({
+                host: item.host,
+                user: item.sshUser,
+                remoteCommand: buildFencedLeaseLockClearScript(item.leaseId),
+                connectTimeoutSeconds: 2,
+                timeoutSeconds: 4,
+              }),
+            ),
+          { concurrency: 4, discard: true },
+        );
+      });
     const rollbackStateRef = yield* SynchronizedRef.make<{
-      readonly newlyCreatedLeases: ReadonlyArray<{ readonly leaseId: string; readonly restoreState: PoolSlotState }>;
+      readonly newlyCreatedLeases: ReadonlyArray<RollbackLeaseItem>;
       readonly pendingColdReservations: ReadonlyArray<string>;
       readonly preemptedLeaseIds: ReadonlyArray<string>;
       readonly mintedDelegationId?: string | undefined;
@@ -1593,6 +1661,15 @@ export const poolAcquire: (
           const healedDesc = yield* verifyAndHealWarmSlot(item.slot, item.lease, {
             ttlSeconds: validated.ttlSeconds,
             keepSimulator: options.keepSimulator,
+            onRemoteLockWritten: !item.replayed
+              ? ({ host, sshUser }) =>
+                  SynchronizedRef.update(rollbackStateRef, (cur) => ({
+                    ...cur,
+                    newlyCreatedLeases: cur.newlyCreatedLeases.map((entry) =>
+                      entry.leaseId === item.lease.leaseId ? { ...entry, host, sshUser } : entry,
+                    ),
+                  }))
+              : undefined,
           });
           descriptors.push(healedDesc);
           warmedCount += 1;
@@ -1769,6 +1846,13 @@ export const poolAcquire: (
           const verifiedDesc = yield* verifyAndHealWarmSlot(registered.slot, registered.lease, {
             ttlSeconds: validated.ttlSeconds,
             keepSimulator: options.keepSimulator,
+            onRemoteLockWritten: ({ host, sshUser }) =>
+              SynchronizedRef.update(rollbackStateRef, (cur) => ({
+                ...cur,
+                newlyCreatedLeases: cur.newlyCreatedLeases.map((entry) =>
+                  entry.leaseId === registered.lease.leaseId ? { ...entry, host, sshUser } : entry,
+                ),
+              })),
           });
           descriptors.push(verifiedDesc);
           coldLaunchedCount += 1;
@@ -1810,18 +1894,28 @@ export const poolAcquire: (
       Effect.onExit((exit) => {
         if (Exit.isSuccess(exit)) return Effect.void;
         const wasInterrupted = Exit.hasInterrupts(exit);
+        const errOpt = Cause.findErrorOption(exit.cause);
+        const keepPreemptDrainSignal =
+          !wasInterrupted
+          && Option.isSome(errOpt)
+          && errOpt.value instanceof Fault
+          && errOpt.value.code === "POOL_CAPACITY_EXHAUSTED";
         return Effect.uninterruptible(
           Effect.gen(function* () {
             const st = yield* SynchronizedRef.get(rollbackStateRef);
             for (const reqId of st.pendingColdReservations) {
               yield* Effect.ignore(poolStore.clearColdReservation(reqId, true));
             }
-            if (st.newlyCreatedLeases.length > 0 || (wasInterrupted && st.preemptedLeaseIds.length > 0)) {
+            const unpreemptIds = keepPreemptDrainSignal ? [] : st.preemptedLeaseIds;
+            if (st.newlyCreatedLeases.length > 0) {
+              yield* cleanupRemoteLeaseLocks(st.newlyCreatedLeases);
+            }
+            if (st.newlyCreatedLeases.length > 0 || unpreemptIds.length > 0) {
               yield* Effect.ignore(
                 poolStore.rollbackFailedAcquireLeases(
                   st.newlyCreatedLeases,
                   undefined,
-                  wasInterrupted ? st.preemptedLeaseIds : [],
+                  unpreemptIds,
                 ),
               );
             }
@@ -1858,7 +1952,12 @@ export const poolAcquire: (
             yield* Effect.ignore(dlgStore.revokeForParent({ delegationId: minted.info.delegationId }));
             const st = yield* SynchronizedRef.get(rollbackStateRef);
             if (st.newlyCreatedLeases.length > 0) {
-              yield* Effect.ignore(poolStore.rollbackFailedAcquireLeases(st.newlyCreatedLeases));
+              yield* cleanupRemoteLeaseLocks(st.newlyCreatedLeases);
+            }
+            if (st.newlyCreatedLeases.length > 0 || st.preemptedLeaseIds.length > 0) {
+              yield* Effect.ignore(
+                poolStore.rollbackFailedAcquireLeases(st.newlyCreatedLeases, undefined, st.preemptedLeaseIds),
+              );
             }
           });
           let effectiveEndpoint = delegationSpec.endpoint;
@@ -2016,6 +2115,7 @@ export type PoolReleaseResult = {
   readonly items: ReadonlyArray<{
     readonly slotId: string;
     readonly agentId?: string | undefined;
+    readonly leaseId?: string | undefined;
     readonly action: string;
     readonly archived: boolean;
     readonly keepWarmSeconds?: number | undefined;
@@ -2025,6 +2125,7 @@ export type PoolReleaseResult = {
 export const poolRelease: (options: {
   readonly slotId?: string | undefined;
   readonly agentId?: string | undefined;
+  readonly leaseId?: string | undefined;
   readonly ownerId?: string | undefined;
   readonly keepWarm?: string | number | undefined;
   readonly archive?: boolean | undefined;
@@ -2051,6 +2152,7 @@ export const poolRelease: (options: {
         params: {
           ...(options.slotId ? { slotId: options.slotId } : {}),
           ...(options.agentId ? { agentId: options.agentId } : {}),
+          ...(options.leaseId ? { leaseId: options.leaseId } : {}),
           ...(options.ownerId ? { ownerId: options.ownerId } : {}),
           ...(options.keepWarm !== undefined ? { keepWarm: options.keepWarm } : {}),
           ...(options.archive !== undefined ? { archive: options.archive } : {}),
@@ -2067,8 +2169,8 @@ export const poolRelease: (options: {
     const transport = yield* VmTransport;
     const explicitKeepWarmSeconds = yield* operations.validate(() => {
       assertInput(
-        Boolean(options.slotId || options.agentId || options.ownerId),
-        "Provide at least one selector (--slot-id, --agent-id, or --owner-id) for `pool release`.",
+        Boolean(options.slotId || options.agentId || options.leaseId || options.ownerId),
+        "Provide at least one selector (--slot-id, --agent-id, --lease-id, or --owner-id) for `pool release`.",
       );
       if (options.keepWarm === undefined) return undefined;
       return parsePoolDurationSeconds(options.keepWarm, DEFAULT_POOL_KEEP_WARM_SECONDS, "--keep-warm");
@@ -2097,6 +2199,7 @@ export const poolRelease: (options: {
     const selectedRows = yield* poolStore.selectLeasesForRelease({
       slotId: options.slotId,
       agentId: options.agentId,
+      leaseId: options.leaseId,
       ownerId: options.ownerId,
       excludeSelfAgentId: selfInfo.inCloudSandbox ? selfInfo.agentId : undefined,
       protectArchiveForSelf: Boolean(options.archive),
@@ -2106,6 +2209,7 @@ export const poolRelease: (options: {
     const items: Array<{
       readonly slotId: string;
       readonly agentId: string;
+      readonly leaseId: string;
       readonly action: string;
       readonly archived: boolean;
       readonly keepWarmSeconds: number;
@@ -2138,7 +2242,14 @@ export const poolRelease: (options: {
           reason: "archived",
         });
         archivedCount += 1;
-        items.push({ slotId: slot.slotId, agentId: slot.agentId, action: "archived", archived: true, keepWarmSeconds: 0 });
+        items.push({
+          slotId: slot.slotId,
+          agentId: slot.agentId,
+          leaseId: lease.leaseId,
+          action: "archived",
+          archived: true,
+          keepWarmSeconds: 0,
+        });
         continue;
       }
       if (effectiveKeepWarm === 0) {
@@ -2158,7 +2269,14 @@ export const poolRelease: (options: {
           nextSlotState: "FROZEN",
           reason: "released",
         });
-        items.push({ slotId: slot.slotId, agentId: slot.agentId, action: "warm-sleep", archived: false, keepWarmSeconds: 0 });
+        items.push({
+          slotId: slot.slotId,
+          agentId: slot.agentId,
+          leaseId: lease.leaseId,
+          action: "warm-sleep",
+          archived: false,
+          keepWarmSeconds: 0,
+        });
         continue;
       }
       // effectiveKeepWarm > 0: keep active lease unclaimable until fenced remote cleanup succeeds
@@ -2203,6 +2321,7 @@ export const poolRelease: (options: {
       items.push({
         slotId: slot.slotId,
         agentId: slot.agentId,
+        leaseId: lease.leaseId,
         action: actionLabel,
         archived: false,
         keepWarmSeconds: effectiveKeepWarm,
@@ -2223,7 +2342,7 @@ export const poolRelease: (options: {
       parentAgentId: slot.agentId,
       parentLeaseId: lease.leaseId,
     }));
-    if (options.agentId && !parentPairs.some((p) => p.parentAgentId === options.agentId)) {
+    if (options.agentId && !options.leaseId && !options.ownerId && !parentPairs.some((p) => p.parentAgentId === options.agentId)) {
       parentPairs.push({ parentAgentId: options.agentId });
     }
     for (const pair of parentPairs) {
@@ -2630,34 +2749,6 @@ export const poolComplete: (options?: {
           traceFallbackDir,
         );
 
-        let releasedChildCount = 0;
-        let releasedItems: ReadonlyArray<{ readonly lease: PoolLeaseRecord; readonly slot: PoolSlotRecord }> = [];
-        if (options.ownerId) {
-          releasedItems = yield* poolStore.releaseLeases({
-            ownerId: options.ownerId,
-            nextSlotState: "HOT_IDLE",
-            reason: "workload-complete",
-            nowMs,
-          });
-          releasedChildCount = releasedItems.length;
-          if (releasedItems.length > 0) {
-            yield* emitLifecycleEventBestEffort(
-              {
-                eventType: "cascade_reap",
-                createdAtMs: nowMs,
-                delegationId: options.delegationId,
-                agentId: options.parentAgentId,
-                details: {
-                  releasedChildCount,
-                  leaseIds: releasedItems.map((item) => item.lease.leaseId),
-                  reason: "workload-complete",
-                },
-              },
-              traceFallbackDir,
-            );
-          }
-        }
-
         const dlgStore = yield* resolvePoolDelegationStore(traceFallbackDir);
         const bridgeIds = new Set<string>();
         if (options.delegationId) bridgeIds.add(options.delegationId);
@@ -2669,6 +2760,8 @@ export const poolComplete: (options?: {
           for (const row of parentRows) bridgeIds.add(row.delegationId);
         }
         for (const bridgeId of bridgeIds) stopReversePoolBridge(dlgStore.stateDir, bridgeId);
+        // Revoke delegations BEFORE scanning/releasing child leases so any concurrent in-flight
+        // acquire observes `revoked_at_ms !== null` and rolls back instead of leaving an orphan lease.
         const revoked = options.delegationId || options.parentAgentId
           ? yield* dlgStore.revokeForParent({
               delegationId: options.delegationId,
@@ -2676,6 +2769,39 @@ export const poolComplete: (options?: {
               nowMs,
             })
           : [];
+
+        const targetOwnerIds = new Set<string>();
+        if (options.ownerId) targetOwnerIds.add(options.ownerId);
+        for (const row of revoked) targetOwnerIds.add(row.ownerId);
+
+        const releasedItemsMut: Array<{ readonly lease: PoolLeaseRecord; readonly slot: PoolSlotRecord }> = [];
+        for (const childOwnerId of targetOwnerIds) {
+          const batch = yield* poolStore.releaseLeases({
+            ownerId: childOwnerId,
+            nextSlotState: "HOT_IDLE",
+            reason: "workload-complete",
+            nowMs,
+          });
+          releasedItemsMut.push(...batch);
+        }
+        const releasedItems: ReadonlyArray<{ readonly lease: PoolLeaseRecord; readonly slot: PoolSlotRecord }> = releasedItemsMut;
+        const releasedChildCount = releasedItems.length;
+        if (releasedItems.length > 0) {
+          yield* emitLifecycleEventBestEffort(
+            {
+              eventType: "cascade_reap",
+              createdAtMs: nowMs,
+              delegationId: options.delegationId ?? revoked[0]?.delegationId,
+              agentId: options.parentAgentId,
+              details: {
+                releasedChildCount,
+                leaseIds: releasedItems.map((item) => item.lease.leaseId),
+                reason: "workload-complete",
+              },
+            },
+            traceFallbackDir,
+          );
+        }
 
         let unpinned = false;
         let pinRemoteClear: { readonly host: string; readonly sshUser: string } | undefined;
@@ -2891,14 +3017,28 @@ export function buildPoolServeDeps(
     release: (params) => withResolvedPoolStore(poolRelease({
       slotId: params.slotId,
       agentId: params.agentId,
+      leaseId: params.leaseId,
       ownerId: params.ownerId,
       keepWarm: params.keepWarm,
       archive: false,
       allowDirty: true,
       __bypassDelegationProxy: true,
     })),
+    forceReleaseRevokedOwner: (ownerId, nowMs) =>
+      withResolvedPoolStore(
+        Effect.flatMap(PoolStore, (s) =>
+          s.releaseLeases({
+            ownerId,
+            nextSlotState: "HOT_IDLE",
+            reason: "delegation-revoked-rollback",
+            nowMs,
+          }),
+        ).pipe(Effect.asVoid),
+      ),
     listActiveLeases: (ownerId, nowMs) =>
       withResolvedPoolStore(Effect.flatMap(PoolStore, (s) => s.listActiveLeases(ownerId, nowMs))),
+    findLeaseById: (leaseId) =>
+      withResolvedPoolStore(Effect.flatMap(PoolStore, (s) => s.findLeaseById(leaseId))),
     listSlots: (nowMs) =>
       withResolvedPoolStore(Effect.flatMap(PoolStore, (s) => s.listSlots({ nowMs }))),
     renew: (params) => withResolvedPoolStore(poolRenew({
