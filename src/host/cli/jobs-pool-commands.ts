@@ -11,6 +11,7 @@ import {
 } from "../../modules/artifacts/bundle.ts";
 import {
   DEFAULT_POOL_MAX_ACTIVE_VMS,
+  MAX_POOL_ACTIVE_VMS,
   POOL_PRIORITIES,
   POOL_SLOT_STATES,
 } from "../../modules/pool/ports.ts";
@@ -284,13 +285,13 @@ export const poolCommand = Command.make("pool").pipe(
         env: Flag.String("env").pipe(
           Flag.withDescription("Target saved Cloud Agent environment name (e.g. my-linux-env, my-macos-env, my-windows-env)."),
         ),
-        min: boundedIntFlag("min", 1, 50).pipe(
+        min: boundedIntFlag("min", 1, MAX_POOL_ACTIVE_VMS).pipe(
           Flag.withDefault(1),
-          Flag.withDescription("Minimum required compute slots (1-50; default 1)."),
+          Flag.withDescription(`Minimum required compute slots (1-${MAX_POOL_ACTIVE_VMS}; default 1).`),
         ),
-        max: boundedIntFlag("max", 1, 50).pipe(
+        max: boundedIntFlag("max", 1, MAX_POOL_ACTIVE_VMS).pipe(
           Flag.optional,
-          Flag.withDescription("Maximum elastic compute slots (1-50; defaults to --min)."),
+          Flag.withDescription(`Maximum elastic compute slots (1-${MAX_POOL_ACTIVE_VMS}; defaults to --min).`),
         ),
         keepWarm: durationStringFlag("keep-warm", { minSeconds: 0, maxSeconds: 86_400 }).pipe(
           Flag.optional,
@@ -312,9 +313,9 @@ export const poolCommand = Command.make("pool").pipe(
           Flag.optional,
           Flag.withDescription("Lease priority: high | normal | eco (default: normal)."),
         ),
-        maxActiveVms: boundedIntFlag("max-active-vms", 1, 50).pipe(
+        maxActiveVms: boundedIntFlag("max-active-vms", 1, MAX_POOL_ACTIVE_VMS).pipe(
           Flag.withDefault(DEFAULT_POOL_MAX_ACTIVE_VMS),
-          Flag.withDescription("Global active pool VM ceiling (1-50; default 24)."),
+          Flag.withDescription(`Global active pool VM ceiling (1-${MAX_POOL_ACTIVE_VMS}; default 24).`),
         ),
         keepSimulator: booleanFlag("keep-simulator").pipe(
           Flag.withDescription("Pass MACOS_KEEP_SIMULATOR=1 during macOS wake self-healing."),

@@ -21,6 +21,7 @@ export const POOL_PRIORITIES = ["high", "normal", "eco"] as const;
 export type PoolPriority = (typeof POOL_PRIORITIES)[number];
 
 export const DEFAULT_POOL_MAX_ACTIVE_VMS = 24;
+export const MAX_POOL_ACTIVE_VMS = 120;
 export const DEFAULT_POOL_KEEP_WARM_SECONDS = 900; // 15m
 export const DEFAULT_POOL_LEASE_TTL_SECONDS = 1800; // 30m
 
