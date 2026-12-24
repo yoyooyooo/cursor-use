@@ -21,6 +21,7 @@ import {
   computeVmFreezePrediction,
   DEFAULT_VM_UP_TIMEOUT_SECONDS,
   listVms,
+  makeVmTransport,
   normalizeLocalSyncOperand,
   normalizePushSyncOperands,
   parseVmLabels,
@@ -2739,6 +2740,64 @@ test("AH-1703 vm reconcile refreshes the run, extends delegation, heals a dead b
     else process.env.CURSOR_USE_STATE_DIR = prevState;
     rmSync(home, { recursive: true, force: true });
     rmSync(h.stateDir, { recursive: true, force: true });
+  }
+});
+
+test("sshBaseArgs sets ServerAlive keepalives and sshExec tears down wedged mux socket on WAIT_TIMEOUT", async () => {
+  const args = sshBaseArgs(6);
+  expect(args).toContain("ConnectTimeout=6");
+  expect(args).toContain("ServerAliveInterval=5");
+  expect(args).toContain("ServerAliveCountMax=2");
+
+  // Keep stateDir path short (<= 45 bytes for muxDir) so resolveSafeSshMuxArgs enables ControlMaster
+  const shortStateDir = mkdtempSync("/tmp/cu-vmx-");
+  const binDir = mkdtempSync(join(tmpdir(), "cu-fake-ssh-bin-"));
+  const logFile = join(binDir, "ssh-invocations.log");
+  const fakeSsh = join(binDir, "ssh");
+  writeFileSync(
+    fakeSsh,
+    [
+      "#!/bin/sh",
+      `printf '%s\\n' "$*" >> "${logFile}"`,
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "exit" ]; then exit 0; fi',
+      "done",
+      "exec sleep 2",
+    ].join("\n") + "\n",
+  );
+  chmodSync(fakeSsh, 0o755);
+
+  const prevState = process.env.CURSOR_USE_STATE_DIR;
+  const prevPath = process.env.PATH;
+  process.env.CURSOR_USE_STATE_DIR = shortStateDir;
+  process.env.PATH = `${binDir}:${prevPath ?? ""}`;
+  try {
+    expect(resolveSafeSshMuxArgs().length).toBeGreaterThan(0);
+    const transport = makeVmTransport();
+    const res = await Effect.runPromise(
+      Effect.result(
+        transport.sshExec({
+          host: "100.64.9.42",
+          user: "ubuntu",
+          remoteCommand: "true",
+          connectTimeoutSeconds: 1,
+          timeoutSeconds: 0.05,
+        }),
+      ),
+    );
+    expect(res._tag).toBe("Failure");
+    if (res._tag === "Failure") {
+      expect(res.failure.code).toBe("WAIT_TIMEOUT");
+    }
+    const invocations = readFileSync(logFile, "utf8").trim().split("\n");
+    expect(invocations.some((line) => line.includes("-O exit ubuntu@100.64.9.42"))).toBe(true);
+  } finally {
+    if (prevState === undefined) delete process.env.CURSOR_USE_STATE_DIR;
+    else process.env.CURSOR_USE_STATE_DIR = prevState;
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    rmSync(shortStateDir, { recursive: true, force: true });
+    rmSync(binDir, { recursive: true, force: true });
   }
 });
 

@@ -529,6 +529,8 @@ export function sshBaseArgs(
     "-o", "StrictHostKeyChecking=accept-new",
     "-o", "LogLevel=ERROR",
     "-o", `ConnectTimeout=${connectTimeoutSeconds}`,
+    "-o", "ServerAliveInterval=5",
+    "-o", "ServerAliveCountMax=2",
     ...(options.disableMux
       ? ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
       : resolveSafeSshMuxArgs()),
@@ -720,7 +722,14 @@ export function makeVmTransport(): typeof VmTransport.Service {
           yield* tearDownStaleMux;
           return yield* runSsh(true);
         }
-        const first = yield* runSsh(false);
+        const firstRes = yield* Effect.result(runSsh(false));
+        if (firstRes._tag === "Failure") {
+          if (muxArgs.length > 0 && firstRes.failure.code === "WAIT_TIMEOUT") {
+            yield* tearDownStaleMux;
+          }
+          return yield* Effect.fail(firstRes.failure);
+        }
+        const first = firstRes.success;
         if (muxArgs.length > 0 && first.exitCode === 255 && /ControlSocket|mux_client|ControlPath/i.test(first.stderr)) {
           yield* tearDownStaleMux;
           return yield* runSsh(true);

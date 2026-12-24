@@ -29,6 +29,7 @@ export const PoolSlotDescriptorSchema = Schema.Struct({
   slotId: Schema.String,
   agentId: Schema.String,
   requestId: Schema.String,
+  leaseId: Schema.optional(Schema.String),
   envName: Schema.String,
   platform: Schema.Literals(POOL_PLATFORMS),
   hibernateSemantics: Schema.Literals(POOL_HIBERNATE_MODES),
@@ -118,6 +119,7 @@ export class PoolStore extends Context.Service<PoolStore, {
     readonly nowMs?: number | undefined;
   }) => Effect.Effect<ReadonlyArray<PoolSlotRecord>, Fault>;
   readonly listActiveLeases: (ownerId?: string, nowMs?: number) => Effect.Effect<ReadonlyArray<PoolLeaseRecord>, Fault>;
+  readonly findLeaseById: (leaseId: string) => Effect.Effect<PoolLeaseRecord | undefined, Fault>;
   readonly claimWarmSlots: (input: {
     readonly envName: string;
     readonly count?: number | undefined;
@@ -172,6 +174,7 @@ export class PoolStore extends Context.Service<PoolStore, {
   readonly selectLeasesForRelease: (input: {
     readonly slotId?: string | undefined;
     readonly agentId?: string | undefined;
+    readonly leaseId?: string | undefined;
     readonly ownerId?: string | undefined;
     readonly excludeSelfAgentId?: string | undefined;
     readonly protectArchiveForSelf?: boolean | undefined;
@@ -190,6 +193,7 @@ export class PoolStore extends Context.Service<PoolStore, {
   readonly releaseLeases: (input: {
     readonly slotId?: string | undefined;
     readonly agentId?: string | undefined;
+    readonly leaseId?: string | undefined;
     readonly ownerId?: string | undefined;
     readonly nextSlotState: PoolSlotState;
     readonly reason: string;

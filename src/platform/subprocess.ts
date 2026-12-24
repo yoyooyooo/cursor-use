@@ -1,5 +1,5 @@
 import { BunServices } from "@effect/platform-bun";
-import { Effect, Option, Stream } from "effect";
+import { Effect, Fiber, Option, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { Fault } from "../kernel/errors.ts";
 
@@ -22,6 +22,14 @@ export interface ScopedCommandOptions {
   readonly errorMessage?: string | undefined;
 }
 
+const POST_EXIT_STREAM_DRAIN_WINDOW = "200 millis";
+const STREAM_READER_INTERRUPT_TIMEOUT = "50 millis";
+
+type StreamBuffer = {
+  readonly chunks: Array<Uint8Array>;
+  bytes: number;
+};
+
 function resolveSpawnerEffect(): Effect.Effect<ChildProcessSpawner.ChildProcessSpawner["Service"]> {
   return Effect.gen(function* () {
     const existing = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
@@ -30,29 +38,30 @@ function resolveSpawnerEffect(): Effect.Effect<ChildProcessSpawner.ChildProcessS
   });
 }
 
-function collectBoundedStream(
+function pumpBoundedStream(
   stream: Stream.Stream<Uint8Array, unknown>,
+  state: StreamBuffer,
   maxBytes: number,
   mirror: NodeJS.WriteStream | undefined,
   tooLargeFault: () => Fault,
   readFault: (err: unknown) => Fault,
-): Effect.Effect<string, Fault> {
-  return Stream.runFoldEffect(
-    stream.pipe(Stream.mapError(readFault)),
-    () => ({ chunks: [] as Array<Uint8Array>, bytes: 0 }),
-    (state, chunk) => {
-      const nextBytes = state.bytes + chunk.byteLength;
-      if (nextBytes > maxBytes) {
-        return Effect.fail(tooLargeFault());
-      }
-      if (mirror) {
-        mirror.write(chunk);
-      }
-      state.chunks.push(chunk);
-      state.bytes = nextBytes;
-      return Effect.succeed(state);
-    },
-  ).pipe(Effect.map((state) => Buffer.concat(state.chunks, state.bytes).toString("utf8")));
+): Effect.Effect<void, Fault> {
+  return Stream.runForEach(stream.pipe(Stream.mapError(readFault)), (chunk) => {
+    const nextBytes = state.bytes + chunk.byteLength;
+    if (nextBytes > maxBytes) {
+      return Effect.fail(tooLargeFault());
+    }
+    if (mirror) {
+      mirror.write(chunk);
+    }
+    state.chunks.push(chunk);
+    state.bytes = nextBytes;
+    return Effect.void;
+  });
+}
+
+function failOnly<E>(fiber: Fiber.Fiber<void, E>): Effect.Effect<never, E> {
+  return Fiber.join(fiber).pipe(Effect.andThen(Effect.never));
 }
 
 export function runScopedCommand(
@@ -85,31 +94,64 @@ export function runScopedCommand(
         stdout: "pipe",
         stderr: "pipe",
       });
+      const stdoutState: StreamBuffer = { chunks: [], bytes: 0 };
+      const stderrState: StreamBuffer = { chunks: [], bytes: 0 };
+      let streamFibers: ReadonlyArray<Fiber.Fiber<void, Fault>> = [];
+      yield* Effect.addFinalizer(() =>
+        streamFibers.length === 0
+          ? Effect.void
+          : Fiber.interruptAll(streamFibers).pipe(
+              Effect.timeoutOption(STREAM_READER_INTERRUPT_TIMEOUT),
+              Effect.ignore,
+            ),
+      );
       const handle = yield* Effect.acquireRelease(
         spawner.spawn(command).pipe(Effect.mapError(makeReadFault)),
         (spawned) => spawned.kill({ forceKillAfter: "1500 millis" }).pipe(Effect.ignore),
       );
-      const [exitCode, stdout, stderr] = yield* Effect.all(
-        [
-          handle.exitCode.pipe(Effect.map(Number), Effect.mapError(makeReadFault)),
-          collectBoundedStream(
-            handle.stdout,
-            maxOutputBytes,
-            options.streamRaw ? process.stdout : undefined,
-            makeTooLargeFault,
-            makeReadFault,
-          ),
-          collectBoundedStream(
-            handle.stderr,
-            maxOutputBytes,
-            options.streamRaw ? process.stderr : undefined,
-            makeTooLargeFault,
-            makeReadFault,
-          ),
-        ],
-        { concurrency: "unbounded" },
+      const stdoutFiber = yield* Effect.forkDetach(
+        pumpBoundedStream(
+          handle.stdout,
+          stdoutState,
+          maxOutputBytes,
+          options.streamRaw ? process.stdout : undefined,
+          makeTooLargeFault,
+          makeReadFault,
+        ),
       );
-      return { exitCode, stdout, stderr };
+      const stderrFiber = yield* Effect.forkDetach(
+        pumpBoundedStream(
+          handle.stderr,
+          stderrState,
+          maxOutputBytes,
+          options.streamRaw ? process.stderr : undefined,
+          makeTooLargeFault,
+          makeReadFault,
+        ),
+      );
+      streamFibers = [stdoutFiber, stderrFiber];
+
+      // Race process exit against stream overflow/errors so maxOutputBytes fails immediately,
+      // while detached grandchildren (such as OpenSSH ControlPersist [mux]) inheriting pipe FDs
+      // cannot block completion indefinitely once the direct child process exits.
+      const exitCode = yield* Effect.raceFirst(
+        handle.exitCode.pipe(Effect.map(Number), Effect.mapError(makeReadFault)),
+        Effect.raceFirst(failOnly(stdoutFiber), failOnly(stderrFiber)),
+      );
+      const drained = yield* Fiber.joinAll(streamFibers).pipe(
+        Effect.timeoutOption(POST_EXIT_STREAM_DRAIN_WINDOW),
+      );
+      if (Option.isNone(drained)) {
+        yield* Fiber.interruptAll(streamFibers).pipe(
+          Effect.timeoutOption(STREAM_READER_INTERRUPT_TIMEOUT),
+          Effect.ignore,
+        );
+      }
+      return {
+        exitCode,
+        stdout: Buffer.concat(stdoutState.chunks, stdoutState.bytes).toString("utf8"),
+        stderr: Buffer.concat(stderrState.chunks, stderrState.bytes).toString("utf8"),
+      };
     }),
   );
 

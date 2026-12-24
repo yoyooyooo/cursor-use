@@ -66,7 +66,7 @@
 | artifacts download | --agent-id, --path, --output, --sha256, --max-bytes, --timeout | 下载到新文件，计算并可核对 SHA-256，不覆盖已有文件 |
 | artifacts bundle push / pull | push: --src, --dest, --name, --chunk-mb；pull: --agent-id, --name, --dest, --concurrency | 跨平台非压缩 `90 MiB` POSIX USTAR `.tar.partNN` 流式分卷与并发 SHA-256 校验拉取 |
 | job submit / status / resume / pull / ls / cancel | submit: 目标, --cmd, 可选 --tier, --push, --chunk-mb, --drain-after, --max-epochs | Exit-0 单回合确定性脱机作业执行器、禁自续链安全窗、同 Agent 受控 `job resume` 与校验后归档拉取 |
-| pool acquire / release / status / ls / renew / heartbeat / complete | acquire: --env, --min, --max, --keep-warm, --delegate-pool；renew: --slot-id/--agent-id/--lease-id, --ttl, --recommend-rollover-after | 温池抢锁与零 Token 续租；`pool renew` 在 run age ≥ 22h 时返回 `rolloverRecommended`；`pool complete --pid` 级联回收子租约 |
+| pool acquire / release / status / ls / renew / heartbeat / complete | acquire: --env, --min, --max, --keep-warm, --delegate-pool；release: --slot-id/--agent-id/--lease-id/--owner-id, --keep-warm, --archive；renew: --slot-id/--agent-id/--lease-id, --ttl, --recommend-rollover-after | 温池抢锁（产出含 `leaseId` 围栏的零密钥描述符）、ABA 安全释放与零 Token 续租；`pool renew` 在 run age ≥ 22h 时返回 `rolloverRecommended`；`pool complete --pid` 先吊销委派再级联回收子租约 |
 | trace | `<selector>`，可选 --limit、--event-type | 按时间顺序读取脱敏后的 `lifecycle_events` 飞行记录 |
 | projects list | 无 | 明确返回 UNSUPPORTED，不返回伪造空列表 |
 
