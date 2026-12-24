@@ -37,6 +37,16 @@ Use this reference for lease-locked warm Cloud VMs, multi-platform warm pools, T
 - `cursor-use pool status --no-sync` inspects local SQLite pool state without probing live Tailscale peers.
 - `cursor-use trace <selector> --json` reads the redacted lifecycle flight recorder. `vm reconcile` self-heals a dead reverse bridge and rotates caller keys while the master stays pinned.
 
+## Multi-VM Adversarial & 0-LLM Judge Topologies
+
+- Lease role-isolated slots up front with `cursor-use pool acquire --env <env> --min 3 --max 3 --keep-warm 15m --ttl 30m --owner-id <run-id>` and release every acquired descriptor `leaseId` unconditionally on teardown with `cursor-use pool release --lease-id <lease-id> --keep-warm 15m` so late cleanup cannot clobber a re-acquired slot.
+- **Dual-Blind Red/Blue + 0-LLM Judge (`3` slots)**:
+  - **Red slot** modifies only reproduction paths (`repro/**`) and never touches production source (`src/**`).
+  - **0-LLM Judge slot** runs deterministic shell checks via `cursor-use vm exec --name <judge-vm> --cmd '<command>'` (or direct Tailscale SSH) with zero API/LLM credentials: it verifies Red's reproduction fails (`exit != 0`) on the unpatched baseline before accepting the defect, rejecting false-positive reproductions that exit `0`.
+  - **Blue slot** receives only the target invariants, locked read-only reproduction files, and sanitized Judge failure output (never Red's prompt or reasoning), modifies only production scope (`src/**`), and passes only when the clean Judge slot confirms `repro == 0`, all prior rounds' sealed reproductions stay `0`, and the full verification suite exits `0`.
+- **N-Contender Parallel Tournament (`N + 1` slots)**: Run `N` independent candidate implementations against the same base commit on separate contender slots, then evaluate each patch sequentially on one dedicated `0-LLM Judge` slot for noise-free test and benchmark ranking.
+- **0-LLM Cross-Platform Chaos Matrix (`K` slots)**: Sync a fixed commit across `K` leased slots (such as Linux + macOS warm pools) and execute sharded fault-injection or concurrency soak suites at zero LLM token cost.
+
 ## Data-Plane Routing & Remote Host Forwarding
 
 - Use `--host ssh://[user@]host[:port]` (or `CURSOR_USE_HOST` / `config.json` `"host"`) to forward control-plane commands from a client machine to a hub host holding `CURSOR_API_KEY`.
