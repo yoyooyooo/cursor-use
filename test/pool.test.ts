@@ -702,4 +702,64 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
       rmSync(sandbox, { recursive: true, force: true });
     }
   });
+
+  test("poolAcquire dryRun supports maxActiveVms up to 120 (e.g. 80-VM fleet) and rejects > 120", async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "cu-pool-80-"));
+    try {
+      const stateDir = join(sandbox, "state");
+      const poolStore = makePoolStore(stateDir);
+      const receiptStore = makeReceiptStore(stateDir);
+      const quotaStore = makeQuotaStore(stateDir);
+      const mockApi = Layer.succeed(CursorApi, {
+        request: <T>(): Effect.Effect<T, Fault> =>
+          Effect.succeed({ items: [] } as unknown as T),
+        events: () => Stream.empty,
+      });
+      const mockTransport = Layer.succeed(VmTransport, {
+        tailscalePeers: () => Effect.succeed([]),
+        hasLocalBinary: () => Effect.succeed(true),
+        isInteractiveTty: () => false,
+        sshExec: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+        sshInteractive: () => Effect.succeed(0),
+        rsyncTransfer: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+        scpTransfer: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+      });
+      const testLayer = Layer.mergeAll(
+        BunServices.layer,
+        Layer.succeed(PoolStore, poolStore),
+        Layer.succeed(ReceiptStore, receiptStore),
+        Layer.succeed(QuotaStore, quotaStore),
+        Layer.succeed(ArtifactDownloader, {
+          download: () => Effect.fail(new Fault({ code: "UNSUPPORTED", message: "unused" })),
+        }),
+        mockApi,
+        mockTransport,
+      );
+
+      const ok80 = await Effect.runPromise(
+        poolAcquire({
+          env: "env-80",
+          min: 1,
+          max: 1,
+          maxActiveVms: 80,
+          dryRun: true,
+        }).pipe(Effect.provide(testLayer)),
+      );
+      expect(ok80.dryRun).toBe(true);
+      expect(ok80.envName).toBe("env-80");
+
+      const over = await Effect.runPromiseExit(
+        poolAcquire({
+          env: "env-over",
+          min: 1,
+          max: 1,
+          maxActiveVms: 121,
+          dryRun: true,
+        }).pipe(Effect.provide(testLayer)),
+      );
+      expect(over._tag).toBe("Failure");
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
 });

@@ -61,6 +61,7 @@ import {
   DEFAULT_POOL_KEEP_WARM_SECONDS,
   DEFAULT_POOL_LEASE_TTL_SECONDS,
   DEFAULT_POOL_MAX_ACTIVE_VMS,
+  MAX_POOL_ACTIVE_VMS,
   POOL_PRIORITIES,
   POOL_SLOT_STATES,
   PoolSlotDescriptorSchema,
@@ -1549,15 +1550,15 @@ export const poolAcquire: (
       assertInput(options.env.trim().length > 0, "--env is required for `pool acquire`.");
       const min = options.min ?? 1;
       const max = options.max ?? min;
-      assertInput(Number.isInteger(min) && min >= 1 && min <= 50, "--min must be an integer between 1 and 50.");
-      assertInput(Number.isInteger(max) && max >= min && max <= 50, "--max must be an integer >= --min and <= 50.");
+      assertInput(Number.isInteger(min) && min >= 1 && min <= MAX_POOL_ACTIVE_VMS, `--min must be an integer between 1 and ${MAX_POOL_ACTIVE_VMS}.`);
+      assertInput(Number.isInteger(max) && max >= min && max <= MAX_POOL_ACTIVE_VMS, `--max must be an integer >= --min and <= ${MAX_POOL_ACTIVE_VMS}.`);
       const keepWarmSeconds = parsePoolDurationSeconds(options.keepWarm, DEFAULT_POOL_KEEP_WARM_SECONDS, "--keep-warm");
       const ttlSeconds = options.ttlSeconds ?? Math.max(DEFAULT_POOL_LEASE_TTL_SECONDS, keepWarmSeconds);
       assertInput(Number.isInteger(ttlSeconds) && ttlSeconds >= 60 && ttlSeconds <= 86_400, "--ttl must be 60..86400 seconds.");
       const priority: PoolPriority = options.priority ?? "normal";
       assertInput((POOL_PRIORITIES as ReadonlyArray<string>).includes(priority), "--priority must be high | normal | eco.");
       const maxActiveVms = options.maxActiveVms ?? DEFAULT_POOL_MAX_ACTIVE_VMS;
-      assertInput(Number.isInteger(maxActiveVms) && maxActiveVms >= 1 && maxActiveVms <= 50, "--max-active-vms must be 1..50.");
+      assertInput(Number.isInteger(maxActiveVms) && maxActiveVms >= 1 && maxActiveVms <= MAX_POOL_ACTIVE_VMS, `--max-active-vms must be 1..${MAX_POOL_ACTIVE_VMS}.`);
       const tier = options.tier ?? "cheap";
       assertInput(["cheap", "tiny", "auto"].includes(tier), '--tier must be "cheap", "tiny", or "auto".');
       const ownerId = (options.ownerId ?? "local-controller").trim();
