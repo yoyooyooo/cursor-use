@@ -8,6 +8,7 @@ import {
   buildSshBaseArgs,
   forwardToRemoteHost,
   resolveForwardDecision,
+  resolveForwardedCommandTimeoutMs,
   stripBenignSshMuxFallbackWarnings,
 } from "../src/host/remote-host.ts";
 import { getEmbeddedSkill, installBundledSkill } from "../src/modules/skill/service.ts";
@@ -451,6 +452,22 @@ if [ "\${CURSOR_API_KEY:-}" = "hydrated_from_xdg_env_sh" ]; then echo '{"ok":tru
     // Standalone port-forward administrative refusal (without mux fallback) is preserved intact
     const realRefusal = "channel 3: open failed: administratively prohibited: open failed\n";
     expect(stripBenignSshMuxFallbackWarnings(realRefusal)).toBe(realRefusal);
+    const mixedRefusalAndMux = [
+      "channel 3: open failed: administratively prohibited: open failed",
+      "some real ssh port-forward diagnostic",
+      "channel 11: open failed: administratively prohibited: open failed",
+      "mux_client_request_session: session request failed: Session open refused by peer",
+      "ControlSocket /tmp/mux.sock already exists, disabling multiplexing",
+      "",
+    ].join("\n");
+    expect(stripBenignSshMuxFallbackWarnings(mixedRefusalAndMux)).toBe(
+      "channel 3: open failed: administratively prohibited: open failed\nsome real ssh port-forward diagnostic\n",
+    );
+
+    // Long forwarded wait timeout scales transport deadline above default 960s instead of truncating at 930s
+    expect(resolveForwardedCommandTimeoutMs(["runs", "wait", "--agent-id", "bc-1", "--run-id", "r-1", "--timeout", "1800"])).toBe(1_860_000);
+    expect(resolveForwardedCommandTimeoutMs(["run", "--env", "env-linux", "--wait-timeout=30m"])).toBe(1_860_000);
+    expect(resolveForwardedCommandTimeoutMs(["pool", "acquire", "--env", "env-linux", "--ttl", "2h"])).toBe(960_000);
 
     const tmp = mkdtempSync(join(tmpdir(), "cursor-use-rh-muxwarn-"));
     try {

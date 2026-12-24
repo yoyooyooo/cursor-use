@@ -833,12 +833,14 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
     listActiveForParent: (input: {
       readonly parentAgentId?: string | undefined;
       readonly parentLeaseId?: string | undefined;
+      readonly delegationId?: string | undefined;
       readonly nowMs?: number | undefined;
       readonly includeExpired?: boolean | undefined;
+      readonly includeRevoked?: boolean | undefined;
     } | string): Effect.Effect<ReadonlyArray<PoolDelegationRecord>, Fault> => {
       const normalized = typeof input === "string" ? { parentAgentId: input } : input;
       return withNow(normalized.nowMs, (db, nowMs) => db.transaction(() => {
-        if (!normalized.parentAgentId && !normalized.parentLeaseId) return [];
+        if (!normalized.parentAgentId && !normalized.parentLeaseId && !normalized.delegationId) return [];
         const orClauses: string[] = [];
         const params: Array<string | number> = [];
         if (normalized.parentAgentId) {
@@ -849,10 +851,15 @@ export function makePoolDelegationStore(target: string | StateDbService = defaul
           orClauses.push("parent_lease_id = ?");
           params.push(normalized.parentLeaseId);
         }
+        if (normalized.delegationId) {
+          orClauses.push("delegation_id = ?");
+          params.push(normalized.delegationId);
+        }
+        const revokedSql = normalized.includeRevoked ? "" : "revoked_at_ms IS NULL AND ";
         const expirySql = normalized.includeExpired ? "" : " AND expires_at_ms > ?";
         if (!normalized.includeExpired) params.push(nowMs);
         return db.query<DelegationRow, Array<string | number>>(
-          `SELECT * FROM pool_delegations WHERE revoked_at_ms IS NULL AND (${orClauses.join(" OR ")})${expirySql}`,
+          `SELECT * FROM pool_delegations WHERE ${revokedSql}(${orClauses.join(" OR ")})${expirySql}`,
         ).all(...params).map(rowToDelegation);
       }).immediate());
     },
@@ -1691,10 +1698,30 @@ export function handlePoolRpcRequest<R = never>(
       });
       const rollbackIfRevokedOnInterrupt = Effect.gen(function* () {
         const revCheck = yield* Effect.result(dlgStore.isDelegationRevoked(delegation.delegationId));
-        if (revCheck._tag === "Failure" || revCheck.success) {
+        if (revCheck._tag === "Success" && revCheck.success) {
           yield* rollbackRevokedChildLeases;
         }
       });
+      const rollbackSpecificAcquiredSlots = (acquiredData: unknown) =>
+        Effect.gen(function* () {
+          const slots =
+            typeof acquiredData === "object" && acquiredData !== null && Array.isArray((acquiredData as { slots?: unknown }).slots)
+              ? ((acquiredData as { slots: ReadonlyArray<{ readonly slotId?: unknown; readonly leaseId?: unknown }> }).slots)
+              : [];
+          for (const slot of slots) {
+            const leaseId = typeof slot?.leaseId === "string" && slot.leaseId ? slot.leaseId : undefined;
+            const slotId = typeof slot?.slotId === "string" && slot.slotId ? slot.slotId : undefined;
+            if (!leaseId && !slotId) continue;
+            yield* Effect.ignore(
+              deps.release({
+                ...(leaseId ? { leaseId } : {}),
+                ...(slotId ? { slotId } : {}),
+                ownerId: delegation.ownerId,
+                keepWarm: keepWarmParam,
+              }),
+            );
+          }
+        });
       const acqRes = yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const inner = yield* Effect.result(
@@ -1722,7 +1749,7 @@ export function handlePoolRpcRequest<R = never>(
           }
           const revCheck = yield* Effect.result(dlgStore.isDelegationRevoked(delegation.delegationId));
           if (revCheck._tag === "Failure") {
-            yield* rollbackRevokedChildLeases;
+            yield* rollbackSpecificAcquiredSlots(inner.success);
             return revCheck;
           }
           if (revCheck.success) {

@@ -13,6 +13,7 @@ import {
   assertZeroKeyDescriptor,
   buildDeterministicPoolVmName,
   buildFencedLeaseLockClearScript,
+  buildFencedTeardownPrecheckScript,
   buildFencedWarmReleaseScript,
   buildPoolSlotHealScript,
   makePoolStore,
@@ -99,6 +100,7 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
       expiresAtMs: Date.now() + 600_000,
     }));
     assertValidPosixAndBashSyntax(buildFencedLeaseLockClearScript("lease_lin_1"));
+    assertValidPosixAndBashSyntax(buildFencedTeardownPrecheckScript("lease_lin_1"));
     assertValidPosixAndBashSyntax(buildFencedWarmReleaseScript("lease_lin_1", Math.floor(Date.now() / 1000) + 900));
   });
 

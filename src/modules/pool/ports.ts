@@ -180,6 +180,15 @@ export class PoolStore extends Context.Service<PoolStore, {
     readonly protectArchiveForSelf?: boolean | undefined;
     readonly nowMs?: number | undefined;
   }) => Effect.Effect<ReadonlyArray<{ readonly lease: PoolLeaseRecord; readonly slot: PoolSlotRecord }>, Fault>;
+  readonly beginLeaseTeardown: (input: {
+    readonly leaseId: string;
+    readonly holdDurationMs?: number | undefined;
+    readonly nowMs?: number | undefined;
+  }) => Effect.Effect<{ readonly claimed: boolean; readonly previousExpiresAtMs?: number | undefined }, Fault>;
+  readonly abortLeaseTeardown: (input: {
+    readonly leaseId: string;
+    readonly restoreExpiresAtMs: number;
+  }) => Effect.Effect<void, Fault>;
   readonly finalizeLeaseRelease: (input: {
     readonly leaseId: string;
     readonly nextSlotState: PoolSlotState;
