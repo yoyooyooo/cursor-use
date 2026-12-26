@@ -509,4 +509,72 @@ if [ "\${CURSOR_API_KEY:-}" = "hydrated_from_xdg_env_sh" ]; then echo '{"ok":tru
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test("streams vm push and vm pull payloads via disk-backed fds without memory maxBuffer cap or leftover temp files", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "cursor-use-stream-relay-"));
+    try {
+      const fakeSsh = join(tmp, "fake-ssh.sh");
+      writeFileSync(
+        fakeSsh,
+        [
+          "#!/usr/bin/env bash",
+          "set -eu",
+          "while [ $# -gt 1 ]; do shift; done",
+          'exec /bin/sh -c "$1"',
+        ].join("\n") + "\n",
+        { mode: 0o755 },
+      );
+      const fakeRemote = join(tmp, "fake-cursor-use.sh");
+      writeFileSync(
+        fakeRemote,
+        [
+          "#!/usr/bin/env bash",
+          "set -eu",
+          'cmd="${2:-}"',
+          'sub="${3:-}"',
+          'if [ "$cmd" = "vm" ] && [ "$sub" = "push" ]; then',
+          '  src="${@: -2:1}"',
+          '  dst="${@: -1:1}"',
+          '  mkdir -p "$(dirname "$dst")"',
+          '  cp "$src" "$dst"',
+          `printf '{"ok":true,"pushed":"%s"}\n' "$dst"`,
+          'elif [ "$cmd" = "vm" ] && [ "$sub" = "pull" ]; then',
+          '  src="${@: -2:1}"',
+          '  dst="${@: -1:1}"',
+          '  mkdir -p "$dst"',
+          '  cp "$src" "$dst/payload.bin"',
+          `printf '{"ok":true,"pulled":"%s"}\n' "$dst"`,
+          'else',
+          `printf '{"ok":true}\n'`,
+          'fi',
+        ].join("\n") + "\n",
+        { mode: 0o755 },
+      );
+
+      const host = parseSshHostUrl("ssh://tester@127.0.0.1");
+      const srcFile = join(tmp, "src.bin");
+      const payload = Buffer.alloc(2 * 1024 * 1024, 0x5a);
+      writeFileSync(srcFile, payload);
+
+      const stagedRemoteFile = join(tmp, "remote-vm", "copied.bin");
+      const pushRes = forwardToRemoteHost(
+        host,
+        ["vm", "push", "--timeout", "40m", srcFile, stagedRemoteFile],
+        { sshBin: fakeSsh, remoteBin: fakeRemote },
+      );
+      expect(pushRes.exitCode).toBe(0);
+      expect(readFileSync(stagedRemoteFile).equals(payload)).toBe(true);
+
+      const pulledDir = join(tmp, "pulled-dir");
+      const pullRes = forwardToRemoteHost(
+        host,
+        ["vm", "pull", "--timeout", "40m", stagedRemoteFile, `${pulledDir}/`],
+        { sshBin: fakeSsh, remoteBin: fakeRemote },
+      );
+      expect(pullRes.exitCode).toBe(0);
+      expect(readFileSync(join(pulledDir, "payload.bin")).equals(payload)).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

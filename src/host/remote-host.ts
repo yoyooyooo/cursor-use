@@ -1,12 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
-  writeFileSync,
+  renameSync,
+  rmSync,
+  statSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parseSshHostUrl, tryLoadUserConfigSync, type ParsedSshHost } from "../platform/config.ts";
 import { parseDurationSeconds } from "../kernel/duration.ts";
@@ -227,7 +232,7 @@ export function resolveForwardDecision(
 
 const DEFAULT_REMOTE_SSH_COMMAND_TIMEOUT_MS = 960_000;
 const RELAY_SETUP_CLEANUP_TIMEOUT_MS = 30_000;
-const RELAY_TRANSFER_TIMEOUT_MS = 300_000;
+const RELAY_TRANSFER_TIMEOUT_MS = 1_800_000;
 const FORWARDED_TIMEOUT_OVERHEAD_MS = 60_000;
 const BENIGN_SSH_MUX_FALLBACK_LINE =
   /^(?:mux_client_request_session:\s+session request failed:.*|ControlSocket\s+\S+\s+already exists,\s+disabling multiplexing\r?)$/;
@@ -370,6 +375,7 @@ function stageLocalDirToRemote(
   localDir: string,
   remoteDir: string,
   env?: NodeJS.ProcessEnv,
+  timeoutMs = RELAY_TRANSFER_TIMEOUT_MS,
 ): void {
   const resolvedLocal = isAbsolute(localDir) ? localDir : resolve(process.cwd(), localDir);
   let info: ReturnType<typeof lstatSync>;
@@ -387,24 +393,45 @@ function stageLocalDirToRemote(
       message: `Local --push directory must be a non-symlinked directory: ${localDir}`,
     });
   }
-  const tarPack = spawnSync("tar", ["-cf", "-", "-C", resolvedLocal, "."], {
-    maxBuffer: 256 * 1024 * 1024,
-  });
-  if (tarPack.error || tarPack.status !== 0) {
-    throw new Fault({
-      code: "REMOTE_RELAY_ERROR",
-      message: `Failed to archive local directory "${localDir}" for remote relay.`,
-      details: { stderr: tarPack.stderr?.toString("utf8").trim() },
+  const tmpTar = join(tmpdir(), `cursor-use-stage-${randomUUID()}.tar`);
+  try {
+    const tarPack = spawnSync("tar", ["-cf", tmpTar, "-C", resolvedLocal, "."], {
+      stdio: ["ignore", "ignore", "pipe"],
     });
-  }
-  const unpackCmd = `mkdir -p ${shellQuote(remoteDir)} && tar -xf - -C ${shellQuote(remoteDir)}`;
-  const res = runSshCommand(sshBin, host, unpackCmd, { input: tarPack.stdout, env, timeoutMs: RELAY_TRANSFER_TIMEOUT_MS });
-  if (res.exitCode !== 0) {
-    throw new Fault({
-      code: "REMOTE_RELAY_ERROR",
-      message: `Failed to unpack staged directory into ${host.target}:${remoteDir}.`,
-      details: { stderr: res.stderr.trim() },
-    });
+    if (tarPack.error || tarPack.status !== 0) {
+      throw new Fault({
+        code: "REMOTE_RELAY_ERROR",
+        message: `Failed to archive local directory "${localDir}" for remote relay.`,
+        details: {
+          stderr: tarPack.stderr?.toString("utf8").trim(),
+          ...(tarPack.error ? { error: tarPack.error.message } : {}),
+        },
+      });
+    }
+    const unpackCmd = `mkdir -p ${shellQuote(remoteDir)} && tar -xf - -C ${shellQuote(remoteDir)}`;
+    const inFd = openSync(tmpTar, "r");
+    let res: ReturnType<typeof spawnSync>;
+    try {
+      res = spawnSync(sshBin, [...buildSshBaseArgs(host), unpackCmd], {
+        stdio: [inFd, "pipe", "pipe"],
+        env: env ?? process.env,
+        timeout: timeoutMs,
+      });
+    } finally {
+      closeSync(inFd);
+    }
+    if (res.error || res.status !== 0) {
+      throw new Fault({
+        code: "REMOTE_RELAY_ERROR",
+        message: `Failed to unpack staged directory into ${host.target}:${remoteDir}.`,
+        details: {
+          stderr: res.stderr?.toString("utf8").trim(),
+          ...(res.error ? { error: res.error.message } : {}),
+        },
+      });
+    }
+  } finally {
+    rmSync(tmpTar, { force: true });
   }
 }
 
@@ -415,55 +442,93 @@ function pullRemoteRelayPathToLocal(
   localPath: string,
   isFile: boolean,
   env?: NodeJS.ProcessEnv,
+  timeoutMs = RELAY_TRANSFER_TIMEOUT_MS,
 ): void {
   const resolvedLocal = isAbsolute(localPath) ? localPath : resolve(process.cwd(), localPath);
   if (isFile) {
-    const res = spawnSync(sshBin, [...buildSshBaseArgs(host), `cat ${shellQuote(remotePath)}`], {
-      env: env ?? process.env,
-      maxBuffer: 256 * 1024 * 1024,
-      timeout: RELAY_TRANSFER_TIMEOUT_MS,
-    });
-    if (res.error || res.status !== 0) {
-      throw new Fault({
-        code: "REMOTE_RELAY_ERROR",
-        message: `Failed to materialize remote file ${remotePath} into ${localPath}.`,
-        details: { stderr: res.stderr?.toString("utf8").trim() },
-      });
-    }
     mkdirSync(dirname(resolvedLocal), { recursive: true });
-    writeFileSync(resolvedLocal, res.stdout);
+    const tmpFile = join(dirname(resolvedLocal), `.cursor-use-pull-${randomUUID()}.part`);
+    try {
+      const outFd = openSync(tmpFile, "w");
+      let res: ReturnType<typeof spawnSync>;
+      try {
+        res = spawnSync(sshBin, [...buildSshBaseArgs(host), `cat ${shellQuote(remotePath)}`], {
+          stdio: ["ignore", outFd, "pipe"],
+          env: env ?? process.env,
+          timeout: timeoutMs,
+        });
+      } finally {
+        closeSync(outFd);
+      }
+      if (res.error || res.status !== 0) {
+        throw new Fault({
+          code: "REMOTE_RELAY_ERROR",
+          message: `Failed to materialize remote file ${remotePath} into ${localPath}.`,
+          details: {
+            stderr: res.stderr?.toString("utf8").trim(),
+            ...(res.error ? { error: res.error.message } : {}),
+          },
+        });
+      }
+      renameSync(tmpFile, resolvedLocal);
+    } catch (err) {
+      rmSync(tmpFile, { force: true });
+      throw err;
+    }
     return;
   }
 
-  const tarFetch = spawnSync(
-    sshBin,
-    [...buildSshBaseArgs(host), `if [ -d ${shellQuote(remotePath)} ]; then tar -cf - -C ${shellQuote(remotePath)} .; fi`],
-    {
-      env: env ?? process.env,
-      maxBuffer: 256 * 1024 * 1024,
-      timeout: RELAY_TRANSFER_TIMEOUT_MS,
-    },
-  );
-  if (tarFetch.error || tarFetch.status !== 0) {
-    throw new Fault({
-      code: "REMOTE_RELAY_ERROR",
-      message: `Failed to pull staged output directory ${remotePath} from ${host.target}.`,
-      details: { stderr: tarFetch.stderr?.toString("utf8").trim() },
-    });
-  }
-  if (tarFetch.stdout && tarFetch.stdout.length > 0) {
-    mkdirSync(resolvedLocal, { recursive: true });
-    const tarExtract = spawnSync("tar", ["-xf", "-", "-C", resolvedLocal], {
-      input: tarFetch.stdout,
-      maxBuffer: 256 * 1024 * 1024,
-    });
-    if (tarExtract.error || tarExtract.status !== 0) {
+  const tmpTar = join(tmpdir(), `cursor-use-pull-${randomUUID()}.tar`);
+  try {
+    const outFd = openSync(tmpTar, "w");
+    let tarFetch: ReturnType<typeof spawnSync>;
+    try {
+      tarFetch = spawnSync(
+        sshBin,
+        [...buildSshBaseArgs(host), `if [ -d ${shellQuote(remotePath)} ]; then tar -cf - -C ${shellQuote(remotePath)} .; fi`],
+        {
+          stdio: ["ignore", outFd, "pipe"],
+          env: env ?? process.env,
+          timeout: timeoutMs,
+        },
+      );
+    } finally {
+      closeSync(outFd);
+    }
+    if (tarFetch.error || tarFetch.status !== 0) {
       throw new Fault({
         code: "REMOTE_RELAY_ERROR",
-        message: `Failed to extract materialized artifacts into "${localPath}".`,
-        details: { stderr: tarExtract.stderr?.toString("utf8").trim() },
+        message: `Failed to pull staged output directory ${remotePath} from ${host.target}.`,
+        details: {
+          stderr: tarFetch.stderr?.toString("utf8").trim(),
+          ...(tarFetch.error ? { error: tarFetch.error.message } : {}),
+        },
       });
     }
+    if (statSync(tmpTar).size > 0) {
+      mkdirSync(resolvedLocal, { recursive: true });
+      const inFd = openSync(tmpTar, "r");
+      let tarExtract: ReturnType<typeof spawnSync>;
+      try {
+        tarExtract = spawnSync("tar", ["-xf", "-", "-C", resolvedLocal], {
+          stdio: [inFd, "ignore", "pipe"],
+        });
+      } finally {
+        closeSync(inFd);
+      }
+      if (tarExtract.error || tarExtract.status !== 0) {
+        throw new Fault({
+          code: "REMOTE_RELAY_ERROR",
+          message: `Failed to extract materialized artifacts into "${localPath}".`,
+          details: {
+            stderr: tarExtract.stderr?.toString("utf8").trim(),
+            ...(tarExtract.error ? { error: tarExtract.error.message } : {}),
+          },
+        });
+      }
+    }
+  } finally {
+    rmSync(tmpTar, { force: true });
   }
 }
 
@@ -497,6 +562,7 @@ function stageLocalPathToRemote(
   localSrc: string,
   remoteStageBase: string,
   env?: NodeJS.ProcessEnv,
+  timeoutMs = RELAY_TRANSFER_TIMEOUT_MS,
 ): string {
   const hasTrailingSlash = localSrc.endsWith("/") && localSrc.length > 1;
   const resolvedLocal = isAbsolute(localSrc) ? localSrc : resolve(process.cwd(), localSrc);
@@ -505,7 +571,7 @@ function stageLocalPathToRemote(
   }
   const st = lstatSync(resolvedLocal);
   if (st.isDirectory()) {
-    stageLocalDirToRemote(sshBin, host, resolvedLocal, remoteStageBase, env);
+    stageLocalDirToRemote(sshBin, host, resolvedLocal, remoteStageBase, env, timeoutMs);
     return hasTrailingSlash ? `${remoteStageBase}/` : remoteStageBase;
   }
   if (!st.isFile()) {
@@ -513,18 +579,29 @@ function stageLocalPathToRemote(
   }
   const baseName = resolvedLocal.split("/").pop() || "payload.bin";
   const remoteFile = join(remoteStageBase, baseName);
-  const bytes = readFileSync(resolvedLocal);
-  const res = runSshCommand(
-    sshBin,
-    host,
-    `mkdir -p ${shellQuote(remoteStageBase)} && cat > ${shellQuote(remoteFile)}`,
-    { input: bytes, env },
-  );
-  if (res.exitCode !== 0) {
+  const inFd = openSync(resolvedLocal, "r");
+  let res: ReturnType<typeof spawnSync>;
+  try {
+    res = spawnSync(
+      sshBin,
+      [...buildSshBaseArgs(host), `mkdir -p ${shellQuote(remoteStageBase)} && cat > ${shellQuote(remoteFile)}`],
+      {
+        stdio: [inFd, "pipe", "pipe"],
+        env: env ?? process.env,
+        timeout: timeoutMs,
+      },
+    );
+  } finally {
+    closeSync(inFd);
+  }
+  if (res.error || res.status !== 0) {
     throw new Fault({
       code: "REMOTE_RELAY_ERROR",
       message: `Failed to stage local file into ${host.target}:${remoteFile}.`,
-      details: { stderr: res.stderr.trim() },
+      details: {
+        stderr: res.stderr?.toString("utf8").trim(),
+        ...(res.error ? { error: res.error.message } : {}),
+      },
     });
   }
   return remoteFile;
@@ -536,6 +613,7 @@ function pullAutoRemoteRelayToLocal(
   remotePath: string,
   localPath: string,
   env?: NodeJS.ProcessEnv,
+  timeoutMs = RELAY_TRANSFER_TIMEOUT_MS,
 ): void {
   const kindRes = runSshCommand(
     sshBin,
@@ -545,9 +623,9 @@ function pullAutoRemoteRelayToLocal(
   );
   const kind = kindRes.stdout.trim();
   if (kind === "file") {
-    pullRemoteRelayPathToLocal(sshBin, host, remotePath, localPath, true, env);
+    pullRemoteRelayPathToLocal(sshBin, host, remotePath, localPath, true, env, timeoutMs);
   } else if (kind === "dir") {
-    pullRemoteRelayPathToLocal(sshBin, host, remotePath, localPath, false, env);
+    pullRemoteRelayPathToLocal(sshBin, host, remotePath, localPath, false, env, timeoutMs);
   }
 }
 
@@ -648,12 +726,22 @@ export function forwardToRemoteHost(
       }
     }
 
+    const commandTimeoutMs = resolveForwardedCommandTimeoutMs(forwardedArgs);
+    const transferTimeoutMs = Math.max(RELAY_TRANSFER_TIMEOUT_MS, commandTimeoutMs);
+
     if (key2 === "vm push") {
       const pos = findVmSyncPositionalIndices(forwardedArgs);
       if (pos) {
         const [srcIdx] = pos;
         const root = ensureRelayRoot();
-        const staged = stageLocalPathToRemote(sshBin, host, forwardedArgs[srcIdx]!, join(root, "vm-push"), env);
+        const staged = stageLocalPathToRemote(
+          sshBin,
+          host,
+          forwardedArgs[srcIdx]!,
+          join(root, "vm-push"),
+          env,
+          transferTimeoutMs,
+        );
         forwardedArgs[srcIdx] = staged;
       }
     } else if (key2 === "vm pull") {
@@ -674,7 +762,7 @@ export function forwardToRemoteHost(
       if (pushFlag.value !== undefined) {
         const root = ensureRelayRoot();
         const remotePushDir = join(root, "push");
-        stageLocalDirToRemote(sshBin, host, pushFlag.value, remotePushDir, env);
+        stageLocalDirToRemote(sshBin, host, pushFlag.value, remotePushDir, env, transferTimeoutMs);
         replaceFlagValue(forwardedArgs, ["--push"], remotePushDir);
       }
     }
@@ -722,15 +810,15 @@ export function forwardToRemoteHost(
       input: stdinBytes,
       env,
       cwd: options.cwd,
-      timeoutMs: resolveForwardedCommandTimeoutMs(forwardedArgs),
+      timeoutMs: commandTimeoutMs,
     });
 
     if (outputMappings.length > 0 && res.exitCode === 0) {
       for (const mapping of outputMappings) {
         if (mapping.autoDetectKind) {
-          pullAutoRemoteRelayToLocal(sshBin, host, mapping.remotePath, mapping.localPath, env);
+          pullAutoRemoteRelayToLocal(sshBin, host, mapping.remotePath, mapping.localPath, env, transferTimeoutMs);
         } else {
-          pullRemoteRelayPathToLocal(sshBin, host, mapping.remotePath, mapping.localPath, mapping.isFile, env);
+          pullRemoteRelayPathToLocal(sshBin, host, mapping.remotePath, mapping.localPath, mapping.isFile, env, transferTimeoutMs);
         }
       }
     }
