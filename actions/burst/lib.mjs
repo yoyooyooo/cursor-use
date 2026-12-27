@@ -830,6 +830,8 @@ export function muxSocketPath(ownerId, slotId) {
   return `/tmp/cb-${digest}`;
 }
 
+const MAX_REVERSE_FORWARDS = 16;
+
 /**
  * Parse and strictly validate loopback-only SSH reverse port-forward pairs (`remotePort:localPort`).
  * Both ports must be integers in `1024..65535` (non-privileged loopback only; zero host/flag injection).
@@ -873,6 +875,12 @@ export function parseReverseForwards(raw) {
       );
     }
     byRemote.set(remotePort, localPort);
+    if (byRemote.size > MAX_REVERSE_FORWARDS) {
+      throw new BurstError(
+        "INVALID_REVERSE_FORWARD",
+        `Too many ssh-reverse-forwards entries (maximum ${MAX_REVERSE_FORWARDS})`
+      );
+    }
   }
   return [...byRemote.entries()].map(([remotePort, localPort]) => ({ remotePort, localPort }));
 }
@@ -881,8 +889,9 @@ export function parseReverseForwards(raw) {
  * @param {string} muxPath
  * @param {string} knownHostsPath
  * @param {Array<{ remotePort: number; localPort: number }>} [reverseForwards]
+ * @param {boolean} [includeForwards]
  */
-function buildSshArgs(muxPath, knownHostsPath, reverseForwards = []) {
+function buildSshArgs(muxPath, knownHostsPath, reverseForwards = [], includeForwards = false) {
   const args = [
     "-F",
     "/dev/null",
@@ -907,12 +916,12 @@ function buildSshArgs(muxPath, knownHostsPath, reverseForwards = []) {
     "-o",
     "ControlMaster=auto",
     "-o",
-    "ControlPersist=900s",
+    "ControlPersist=120s",
     "-o",
     `ControlPath=${muxPath}`,
   ];
-  if (reverseForwards.length > 0 && !existsSync(muxPath)) {
-    args.push("-o", "ExitOnForwardFailure=no");
+  if (includeForwards && reverseForwards.length > 0) {
+    args.push("-o", "ExitOnForwardFailure=yes");
     for (const fwd of reverseForwards) {
       args.push("-R", `127.0.0.1:${fwd.remotePort}:127.0.0.1:${fwd.localPort}`);
     }
@@ -1130,13 +1139,15 @@ export async function executeBurstAction(opts = {}) {
     });
 
     const registerWorker = (/** @type {{ slotId: string; leaseId: string; vmName: string; envName: string; host: string; sshUser: string }} */ s) => {
-      const muxPath = muxSocketPath(ownerId, s.slotId || s.leaseId);
+      const muxPath = muxSocketPath(ownerId, s.leaseId || s.slotId);
+      rmSync(muxPath, { force: true });
       const target = `${s.sshUser}@${s.host}`;
       cleanupManifest.muxTargets.push({ muxPath, target });
       persistManifest();
       const worker = {
         ...s,
         muxPath,
+        muxEstablished: false,
         remoteDir: `/tmp/cursor-burst/${ownerId}`,
         quarantined: false,
         batchesRun: 0,
@@ -1144,6 +1155,30 @@ export async function executeBurstAction(opts = {}) {
       };
       leasedWorkers.push(worker);
       return worker;
+    };
+
+    /**
+     * Deterministically tear down SSH mux (and any reverse port forwards) BEFORE releasing a quarantined VM back to the warm pool.
+     * @param {typeof leasedWorkers[number]} w
+     */
+    const quarantineAndReleaseWorker = async w => {
+      w.quarantined = true;
+      w.muxEstablished = false;
+      if (existsSync(w.muxPath)) {
+        try {
+          await runSubprocess(
+            sshBin,
+            ["-o", `ControlPath=${w.muxPath}`, "-O", "exit", `${w.sshUser}@${w.host}`],
+            { env, timeoutMs: 3_000 }
+          );
+        } catch {
+          // ignore mux exit failure
+        }
+        rmSync(w.muxPath, { force: true });
+      }
+      if (w.leaseId) {
+        await provider.releaseLease({ leaseId: w.leaseId, ownerId, keepWarm }).catch(() => {});
+      }
     };
 
     const [wave1Slots] = await Promise.all([
@@ -1186,16 +1221,24 @@ export async function executeBurstAction(opts = {}) {
      * @param {number} [timeoutMs]
      * @param {string} [stdinFile]
      */
-    const sshExec = (w, remoteScript, stdinBytes = null, timeoutMs = 900_000, stdinFile) =>
-      runSubprocess(
+    const sshExec = async (w, remoteScript, stdinBytes = null, timeoutMs = 900_000, stdinFile) => {
+      const includeForwards = reverseForwards.length > 0 && (!w.muxEstablished || !existsSync(w.muxPath));
+      const res = await runSubprocess(
         sshBin,
         [
-          ...buildSshArgs(w.muxPath, knownHostsPath, reverseForwards),
+          ...buildSshArgs(w.muxPath, knownHostsPath, reverseForwards, includeForwards),
           `${w.sshUser}@${w.host}`,
           `/bin/bash -eo pipefail -c ${shQuote(remoteScript)}`,
         ],
         { env, stdinBytes, stdinFile, activeProcs, timeoutMs }
       );
+      if (res.code === 0) {
+        w.muxEstablished = true;
+      } else if (res.code === 255) {
+        w.muxEstablished = false;
+      }
+      return res;
+    };
 
     /**
      * @param {typeof leasedWorkers[number]} w
@@ -1212,13 +1255,31 @@ export async function executeBurstAction(opts = {}) {
     // Prepare on Slot-0 (if prepare-cmd specified), then snapshot prepared tree for peer workers
     let broadcastArchive = srcArchivePath;
     let observedPrepSec;
-    const slot0 = wave1Workers[0];
+    let slot0 = wave1Workers[0];
     if (!slot0) throw new BurstError("NO_SLOT0", "Missing Slot-0 worker");
 
     if (prepareCmd) {
       const prepStart = Date.now();
+      let syncedSlot0 = null;
+      let lastSyncErr = null;
+      for (const candidate of wave1Workers) {
+        try {
+          await syncArchiveToWorker(candidate, srcArchivePath);
+          syncedSlot0 = candidate;
+          break;
+        } catch (err) {
+          lastSyncErr = err;
+          process.stderr.write(
+            `::warning::[cursor-burst] ${candidate.vmName} failed initial Slot-0 SSH sync; quarantining and trying next slot (${String(err)})\n`
+          );
+          await quarantineAndReleaseWorker(candidate);
+        }
+      }
+      if (!syncedSlot0) {
+        throw lastSyncErr || new BurstError("NO_SLOT0", "All Wave-1 VMs failed initial SSH sync");
+      }
+      slot0 = syncedSlot0;
       process.stdout.write(`::group::[Prepare · ${slot0.vmName}] ${prepareCmd}\n`);
-      await syncArchiveToWorker(slot0, srcArchivePath);
       const prepRes = await sshExec(
         slot0,
         `cd ${shQuote(slot0.remoteDir)}/ws && export CI=true && ${prepareCmd}`,
@@ -1235,7 +1296,7 @@ export async function executeBurstAction(opts = {}) {
     }
 
     // Binary-safe archive pull from Slot-0 when prepareCmd ran and peer workers exist
-    if (prepareCmd && (wave1Workers.length > 1 || plan.wave2Count > 0)) {
+    if (prepareCmd && (wave1Workers.some(w => w !== slot0 && !w.quarantined) || plan.wave2Count > 0)) {
       const remoteExcludes = excludes.map(p => `--exclude=${shQuote(p)}`).join(" ");
       await new Promise((resolvePull, rejectPull) => {
         const errChunks = /** @type {Buffer[]} */ ([]);
@@ -1251,7 +1312,7 @@ export async function executeBurstAction(opts = {}) {
         const child = spawn(
           sshBin,
           [
-            ...buildSshArgs(slot0.muxPath, knownHostsPath, reverseForwards),
+            ...buildSshArgs(slot0.muxPath, knownHostsPath),
             `${slot0.sshUser}@${slot0.host}`,
             `cd ${shQuote(slot0.remoteDir)}/ws && COPYFILE_DISABLE=1 tar ${remoteExcludes} -czf - .`,
           ],
@@ -1286,9 +1347,17 @@ export async function executeBurstAction(opts = {}) {
 
     // Sync Wave-1 workers (Slot-0 already synced if prepareCmd ran)
     await Promise.all(
-      wave1Workers.map(async (w, idx) => {
-        if (idx === 0 && prepareCmd) return;
-        await syncArchiveToWorker(w, broadcastArchive);
+      wave1Workers.map(async w => {
+        if (w.quarantined) return;
+        if (w === slot0 && prepareCmd) return;
+        try {
+          await syncArchiveToWorker(w, broadcastArchive);
+        } catch (err) {
+          process.stderr.write(
+            `::warning::[cursor-burst] ${w.vmName} failed initial SSH workspace sync; quarantining slot (${String(err)})\n`
+          );
+          await quarantineAndReleaseWorker(w);
+        }
       })
     );
 
@@ -1306,6 +1375,7 @@ export async function executeBurstAction(opts = {}) {
      * @param {number} workerIdx
      */
     const runWorkerLoop = async (w, workerIdx) => {
+      if (w.quarantined) return;
       while (!aborted && !stopDispatch) {
         const batch = queue.shift();
         if (!batch) break;
@@ -1330,15 +1400,12 @@ export async function executeBurstAction(opts = {}) {
         const elapsedSec = Math.max(0.02, (Date.now() - bStart) / 1000);
 
         if (!aborted && res.code === 255 && batch.retries < 1) {
-          w.quarantined = true;
           batch.retries += 1;
           queue.unshift(batch);
           process.stderr.write(
             `::warning::[cursor-burst] ${w.vmName} SSH transport disconnected (exit 255); quarantining slot and re-queuing shard #${batch.id}\n`
           );
-          if (w.leaseId) {
-            void provider.releaseLease({ leaseId: w.leaseId, ownerId, keepWarm }).catch(() => {});
-          }
+          await quarantineAndReleaseWorker(w);
           return;
         }
 
@@ -1414,8 +1481,8 @@ export async function executeBurstAction(opts = {}) {
                 await syncArchiveToWorker(w, broadcastArchive);
                 await runWorkerLoop(w, wave1Workers.length + offset);
               } catch (err) {
-                w.quarantined = true;
                 process.stderr.write(`[cursor-burst] Wave-2 worker ${w.vmName} skipped: ${String(err)}\n`);
+                await quarantineAndReleaseWorker(w);
               }
             })
           );
@@ -1508,7 +1575,7 @@ export async function executeBurstAction(opts = {}) {
               const child = spawn(
                 sshBin,
                 [
-                  ...buildSshArgs(w.muxPath, knownHostsPath, reverseForwards),
+                  ...buildSshArgs(w.muxPath, knownHostsPath),
                   `${w.sshUser}@${w.host}`,
                   `/bin/bash -c ${shQuote(`cd ${shQuote(w.remoteDir)}/ws && shopt -s nullglob globstar 2>/dev/null || true; files=(${expr}); if [ "\${#files[@]}" -gt 0 ]; then COPYFILE_DISABLE=1 tar -czf - -- "\${files[@]}"; fi`)}`,
                 ],

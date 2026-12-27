@@ -366,16 +366,19 @@ describe("cursor-use/actions/burst", () => {
 
   test("parseReverseForwards enforces strict loopback port bounds and rejects injection", () => {
     expect(parseReverseForwards("")).toEqual([]);
-    expect(parseReverseForwards("18921:18921\n19000:19001, 18921:18921")).toEqual([
+    expect(parseReverseForwards("1024:65535\n18921:18921, 18921:18921")).toEqual([
+      { remotePort: 1024, localPort: 65535 },
       { remotePort: 18921, localPort: 18921 },
-      { remotePort: 19000, localPort: 19001 },
     ]);
-    expect(() => parseReverseForwards("22:18921")).toThrow("INVALID_REVERSE_FORWARD");
-    expect(() => parseReverseForwards("18921:80")).toThrow("INVALID_REVERSE_FORWARD");
-    expect(() => parseReverseForwards("70000:18921")).toThrow("INVALID_REVERSE_FORWARD");
+    expect(() => parseReverseForwards("1023:18921")).toThrow("INVALID_REVERSE_FORWARD");
+    expect(() => parseReverseForwards("18921:1023")).toThrow("INVALID_REVERSE_FORWARD");
+    expect(() => parseReverseForwards("65536:18921")).toThrow("INVALID_REVERSE_FORWARD");
+    expect(() => parseReverseForwards("18921:65536")).toThrow("INVALID_REVERSE_FORWARD");
     expect(() => parseReverseForwards("0.0.0.0:18921:127.0.0.1:18921")).toThrow("INVALID_REVERSE_FORWARD");
     expect(() => parseReverseForwards("-oProxyCommand=evil:18921")).toThrow("INVALID_REVERSE_FORWARD");
     expect(() => parseReverseForwards("18921:18921,18921:18922")).toThrow("INVALID_REVERSE_FORWARD");
+    const seventeen = Array.from({ length: 17 }, (_, i) => `${19000 + i}:${19000 + i}`).join(",");
+    expect(() => parseReverseForwards(seventeen)).toThrow("INVALID_REVERSE_FORWARD");
   });
 
   test("executeBurstAction forwards validated loopback ssh-reverse-forwards to worker SSH", async () => {
@@ -445,7 +448,7 @@ exit 0
       });
       const logged = readFileSync(sshLog, "utf8");
       expect(logged).toContain("-R 127.0.0.1:18921:127.0.0.1:18921");
-      expect(logged).toContain("ExitOnForwardFailure=no");
+      expect(logged).toContain("ExitOnForwardFailure=yes");
     } finally {
       server.close();
       rmSync(sockPath, { force: true });
