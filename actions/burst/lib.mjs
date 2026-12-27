@@ -316,7 +316,7 @@ export function createPoolProvider(opts = {}) {
         if (
           !res.ok &&
           req.affinity &&
-          (res.code === "UNKNOWN_PARAM" || res.code === "INVALID_PARAMS")
+          (res.code === "UNKNOWN_FIELD" || res.code === "UNKNOWN_PARAM" || res.code === "INVALID_PARAMS")
         ) {
           res = await udsBrokerRpc(candidateSock, "vm_pool.acquire", baseParams, `${req.requestId}-na`, 430_000);
         }

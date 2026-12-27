@@ -6,6 +6,10 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.11.1 - 2026-12-27
+
+- `actions/burst`: handle `UNKNOWN_FIELD` responses when falling back from `affinity` against older UDS pool brokers during rolling upgrades.
+
 ## 0.11.0 - 2026-12-27
 
 - Warm-pool zombie cooling, archived-row retention, quarantine demotion, and soft slot affinity (`src/modules/pool/`): `reapInline` automatically cools unleased `HOT_IDLE` / `IDLE_WARM` slots idle beyond 30 minutes without probe renewal to `FROZEN` and prunes `ARCHIVED` / `DEAD` rows older than 72 hours; `pool release --keep-warm 0s --allow-dirty` safely demotes SSH-disconnected VMs to `FROZEN` (`reason = "quarantined"`); `pool acquire --affinity <key>` softly boosts warm (`+45`) and frozen slots matching prior repository disk caches without blocking fallback.

@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+## 0.11.1 - 2026-12-27
+
+- `actions/burst`：兼容滚动升级期间旧版 UDS 温池 Broker 对 `affinity` 字段返回的 `UNKNOWN_FIELD` 错误码并自动无损回退。
+
 ## 0.11.0 - 2026-12-27
 
 - 温池僵尸热槽自动降温、历史归档自动清理、失联隔离降级与仓库软亲和（`src/modules/pool/`）：`reapInline` 自动将无租约且超过 30 分钟未探测续温的 `HOT_IDLE` / `IDLE_WARM` 槽位降级为 `FROZEN`，并自动回收超过 72 小时的历史 `ARCHIVED` / `DEAD` 槽位记录；`pool release --keep-warm 0s --allow-dirty` 在目标 VM SSH 失联时安全将其降级为 `FROZEN`（`reason = "quarantined"`）防止假热回流；`pool acquire --affinity <key>` 支持按仓库标签对携带本地磁盘缓存的热槽（`+45` 分）与休眠槽执行无阻塞软亲和加权。
