@@ -196,8 +196,24 @@ export function assertZeroKeyDescriptor(
   return validated;
 }
 
-export function scoreWarmSlotCandidate(slot: PoolSlotRecord, nowMs: number): number {
-  if (slot.state === "FROZEN") return -10;
+export const STALE_WARM_IDLE_COOLING_MS = 30 * 60 * 1000;
+export const ARCHIVED_SLOT_RETENTION_MS = 72 * 60 * 60 * 1000;
+export const POOL_AFFINITY_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+
+export function normalizePoolAffinityKey(raw?: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  assertInput(
+    POOL_AFFINITY_KEY_RE.test(trimmed),
+    "--affinity must be 1..128 characters matching [A-Za-z0-9._/-] and starting with an alphanumeric character.",
+  );
+  return trimmed;
+}
+
+export function scoreWarmSlotCandidate(slot: PoolSlotRecord, nowMs: number, affinityKey?: string): number {
+  const hasAffinity = Boolean(affinityKey && slot.lastAffinityKey === affinityKey);
+  if (slot.state === "FROZEN") return hasAffinity ? -5 : -10;
   if (slot.state !== "HOT_IDLE" && slot.state !== "IDLE_WARM") return Number.NEGATIVE_INFINITY;
   let score = 0;
   if (slot.state === "IDLE_WARM" && (slot.vmLeaseExpiresAtMs ?? 0) > nowMs) {
@@ -211,6 +227,9 @@ export function scoreWarmSlotCandidate(slot: PoolSlotRecord, nowMs: number): num
   if (slot.vmLeaseExpiresAtMs && slot.vmLeaseExpiresAtMs > nowMs) {
     const remSec = Math.min(VM_HOT_IDLE_WINDOW_SECONDS, Math.floor((slot.vmLeaseExpiresAtMs - nowMs) / 1000));
     score += Math.round((remSec / VM_HOT_IDLE_WINDOW_SECONDS) * 25);
+  }
+  if (hasAffinity) {
+    score += 45;
   }
   if (slot.freezeStage === "FREEZE_IMMINENT") score -= 50;
   return score;
@@ -235,6 +254,7 @@ type SlotRow = {
   idle_since_ms: number | null;
   last_probed_at_ms: number | null;
   last_error: string | null;
+  last_affinity_key?: string | null;
   updated_at: string;
 };
 
@@ -285,6 +305,7 @@ function ensurePoolSchema(db: Database): void {
       idle_since_ms INTEGER,
       last_probed_at_ms INTEGER,
       last_error TEXT,
+      last_affinity_key TEXT,
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_pool_slots_pickup
@@ -320,6 +341,10 @@ function ensurePoolSchema(db: Database): void {
       uncertain INTEGER NOT NULL DEFAULT 0
     );
   `);
+  const slotCols = db.query<{ name: string }, []>("PRAGMA table_info(pool_slots)").all();
+  if (!slotCols.some((c) => c.name === "last_affinity_key")) {
+    db.exec("ALTER TABLE pool_slots ADD COLUMN last_affinity_key TEXT;");
+  }
 }
 
 export function makePoolStore(target: string | StateDbService = defaultStateDir()): typeof PoolStore.Service {
@@ -347,6 +372,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
     ...(r.idle_since_ms !== null ? { idleSinceMs: r.idle_since_ms } : {}),
     ...(r.last_probed_at_ms !== null ? { lastProbedAtMs: r.last_probed_at_ms } : {}),
     ...(r.last_error ? { lastError: r.last_error } : {}),
+    ...(r.last_affinity_key ? { lastAffinityKey: r.last_affinity_key } : {}),
     updatedAt: r.updated_at,
   });
 
@@ -371,7 +397,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
     const expired = db.query<LeaseRow, [number]>(
       "SELECT * FROM pool_leases WHERE released_at_ms IS NULL AND expires_at_ms <= ?",
     ).all(nowMs);
-    const nowIso = new Date(nowMs).toISOString();
+    const nowIso = formatIsoTimestamp(nowMs);
     for (const l of expired) {
       const upd = db.query(
         "UPDATE pool_leases SET released_at_ms = ?, release_reason = 'ttl-expired' WHERE lease_id = ? AND released_at_ms IS NULL",
@@ -387,6 +413,41 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
         }
       }
     }
+
+    const staleWarmCutoffMs = nowMs - STALE_WARM_IDLE_COOLING_MS;
+    db.query(`
+      UPDATE pool_slots
+      SET state = 'FROZEN',
+          freeze_stage = CASE WHEN freeze_stage = 'LOCKED' THEN 'LOCKED' ELSE 'FROZEN' END,
+          updated_at = ?
+      WHERE state IN ('HOT_IDLE', 'IDLE_WARM')
+        AND NOT EXISTS (
+          SELECT 1 FROM pool_leases l
+          WHERE l.slot_id = pool_slots.slot_id AND l.released_at_ms IS NULL
+        )
+        AND (
+          (idle_since_ms IS NOT NULL AND idle_since_ms <= ?)
+          OR (vm_lease_expires_at_ms IS NOT NULL AND vm_lease_expires_at_ms <= ?)
+        )
+        AND (vm_lease_expires_at_ms IS NULL OR vm_lease_expires_at_ms <= ?)
+        AND (last_probed_at_ms IS NULL OR last_probed_at_ms <= ?)
+    `).run(nowIso, staleWarmCutoffMs, staleWarmCutoffMs, nowMs, staleWarmCutoffMs);
+
+    const archivedCutoffIso = formatIsoTimestamp(nowMs - ARCHIVED_SLOT_RETENTION_MS);
+    const staleArchived = db.query<{ slot_id: string }, [string]>(`
+      SELECT slot_id FROM pool_slots
+      WHERE state IN ('ARCHIVED', 'DEAD')
+        AND updated_at <= ?
+        AND NOT EXISTS (
+          SELECT 1 FROM pool_leases l
+          WHERE l.slot_id = pool_slots.slot_id AND l.released_at_ms IS NULL
+        )
+    `).all(archivedCutoffIso);
+    for (const row of staleArchived) {
+      db.query("DELETE FROM pool_leases WHERE slot_id = ? AND released_at_ms IS NOT NULL").run(row.slot_id);
+      db.query("DELETE FROM pool_slots WHERE slot_id = ? AND state IN ('ARCHIVED', 'DEAD')").run(row.slot_id);
+    }
+
     return expired.length;
   };
 
@@ -418,8 +479,8 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       INSERT INTO pool_slots (
         slot_id, agent_id, vm_name, env_name, platform, hibernate_semantics, state,
         host, dns_name, ssh_user, ephemeral_root, repos_root, sync_driver, freeze_stage,
-        vm_lease_expires_at_ms, idle_since_ms, last_probed_at_ms, last_error, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        vm_lease_expires_at_ms, idle_since_ms, last_probed_at_ms, last_error, last_affinity_key, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(agent_id) DO UPDATE SET
         vm_name = COALESCE(excluded.vm_name, pool_slots.vm_name),
         env_name = excluded.env_name,
@@ -437,6 +498,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
         idle_since_ms = COALESCE(excluded.idle_since_ms, pool_slots.idle_since_ms),
         last_probed_at_ms = COALESCE(excluded.last_probed_at_ms, pool_slots.last_probed_at_ms),
         last_error = excluded.last_error,
+        last_affinity_key = COALESCE(excluded.last_affinity_key, pool_slots.last_affinity_key),
         updated_at = excluded.updated_at
     `).run(
       existing?.slot_id ?? slot.slotId,
@@ -457,6 +519,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       slot.idleSinceMs ?? null,
       slot.lastProbedAtMs ?? null,
       safeErr,
+      slot.lastAffinityKey ?? null,
       slot.updatedAt,
     );
     const saved = db.query<SlotRow, [string]>("SELECT * FROM pool_slots WHERE agent_id = ?").get(slot.agentId)!;
@@ -583,7 +646,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
         ).all(input.envName)
           .map(rowToSlot)
           .filter((s) => !(input.excludeAgentIds?.has(s.agentId)))
-          .map((s) => ({ slot: s, score: scoreWarmSlotCandidate(s, nowMs) }))
+          .map((s) => ({ slot: s, score: scoreWarmSlotCandidate(s, nowMs, input.affinityKey) }))
           .filter((x) => Number.isFinite(x.score))
           .sort((a, b) => b.score - a.score || a.slot.slotId.localeCompare(b.slot.slotId));
 
@@ -593,14 +656,14 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
           const claimNowIso = formatIsoTimestamp(claimNowMs);
           const prevState = cand.slot.state;
           const upd = db.query(
-            "UPDATE pool_slots SET state = 'LEASED', updated_at = ? WHERE slot_id = ? AND state IN ('HOT_IDLE','IDLE_WARM','FROZEN')",
-          ).run(claimNowIso, cand.slot.slotId);
+            "UPDATE pool_slots SET state = 'LEASED', last_affinity_key = COALESCE(?, last_affinity_key), updated_at = ? WHERE slot_id = ? AND state IN ('HOT_IDLE','IDLE_WARM','FROZEN')",
+          ).run(input.affinityKey ?? null, claimNowIso, cand.slot.slotId);
           if (upd.changes !== 1) continue;
 
           const reqId = remainingUnfilled.shift()!;
           const leaseId = `lease_${claimNowMs.toString(36)}_${randomBytes(4).toString("hex")}`;
           const expiresAtMs = claimNowMs + input.ttlSeconds * 1000;
-          const expiresIso = new Date(expiresAtMs).toISOString();
+          const expiresIso = formatIsoTimestamp(expiresAtMs);
           const hostVal = cand.slot.host ?? "";
           const ephemVal = normalizeSlotEphemeralRoot(cand.slot.platform, cand.slot.ephemeralRoot);
           const desc = hostVal
@@ -734,7 +797,12 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       db.query("DELETE FROM pool_reservations WHERE request_id = ?").run(input.requestId);
       const checkedDesc = assertZeroKeyDescriptor(input.descriptor);
       const nowIso = formatIsoTimestamp(nowMs);
-      const savedSlot = writeSlotRow(db, { ...input.slot, state: "LEASED", updatedAt: nowIso });
+      const savedSlot = writeSlotRow(db, {
+        ...input.slot,
+        state: "LEASED",
+        ...(input.affinityKey ? { lastAffinityKey: input.affinityKey } : {}),
+        updatedAt: nowIso,
+      });
       db.query("UPDATE pool_slots SET state = 'LEASED', updated_at = ? WHERE slot_id = ?").run(
         nowIso,
         savedSlot.slotId,
@@ -1427,6 +1495,7 @@ export type PoolAcquireOptions = {
   readonly includeSelf?: boolean | undefined;
   readonly allowHostSlot0?: boolean | undefined;
   readonly ownerId?: string | undefined;
+  readonly affinity?: string | undefined;
   readonly priority?: PoolPriority | undefined;
   readonly maxActiveVms?: number | undefined;
   readonly keepSimulator?: boolean | undefined;
@@ -1508,6 +1577,7 @@ export const poolAcquire: (
           ...(options.ttlSeconds !== undefined ? { ttlSeconds: options.ttlSeconds } : {}),
           ...(options.tier !== undefined ? { tier: options.tier } : {}),
           ...(options.priority !== undefined ? { priority: options.priority } : {}),
+          ...(options.affinity !== undefined ? { affinity: options.affinity } : {}),
           ...(options.keepSimulator !== undefined ? { keepSimulator: options.keepSimulator } : {}),
           ...(options.requestId !== undefined ? { requestId: options.requestId } : {}),
           ...(options.exportDescriptor !== undefined ? { exportDescriptor: options.exportDescriptor } : {}),
@@ -1562,8 +1632,9 @@ export const poolAcquire: (
       const tier = options.tier ?? "cheap";
       assertInput(["cheap", "tiny", "auto"].includes(tier), '--tier must be "cheap", "tiny", or "auto".');
       const ownerId = (options.ownerId ?? "local-controller").trim();
+      const affinityKey = normalizePoolAffinityKey(options.affinity);
       const requestIdPrefix = options.requestId ?? `pool_${nowMs.toString(36)}_${randomBytes(3).toString("hex")}`;
-      return { min, max, keepWarmSeconds, ttlSeconds, priority, maxActiveVms, tier, ownerId, requestIdPrefix };
+      return { min, max, keepWarmSeconds, ttlSeconds, priority, maxActiveVms, tier, ownerId, affinityKey, requestIdPrefix };
     });
 
     const poolCfg = tryLoadUserConfigSync();
@@ -1717,6 +1788,7 @@ export const poolAcquire: (
           ttlSeconds: validated.ttlSeconds,
           keepWarmSeconds: validated.keepWarmSeconds,
           maxActiveVms: validated.maxActiveVms,
+          affinityKey: validated.affinityKey,
           excludeAgentIds: excludeAgents,
           nowMs: claimNowMs,
         });
@@ -1909,6 +1981,7 @@ export const poolAcquire: (
             ttlSeconds: validated.ttlSeconds,
             keepWarmSeconds: validated.keepWarmSeconds,
             descriptor: rawDesc,
+            affinityKey: validated.affinityKey,
             nowMs: regNowMs,
           });
           yield* SynchronizedRef.update(rollbackStateRef, (cur) => ({
@@ -2392,8 +2465,20 @@ export const poolRelease: (options: {
           saveBundleDir: options.saveBundleDir,
           savePatchDir: options.savePatchDir,
           allowDirty: options.allowDirty,
+          preResolvedTarget: {
+            agentId: slot.agentId,
+            ...(slot.vmName ? { vmName: slot.vmName } : {}),
+            ...(slot.host ? { host: slot.host } : {}),
+            sshUser: slot.sshUser,
+            sshReachable: Boolean(slot.host),
+            syncDriver: slot.syncDriver,
+            leased: true,
+            remainingSeconds: 0,
+            target: slot.envName,
+            environmentName: slot.envName,
+          },
         }, downHooks));
-        if (downRes._tag === "Failure") {
+        if (downRes._tag === "Failure" && !options.allowDirty) {
           yield* poolStore.abortLeaseTeardown({
             leaseId: lease.leaseId,
             restoreExpiresAtMs: claim.previousExpiresAtMs!,
@@ -2404,7 +2489,7 @@ export const poolRelease: (options: {
         yield* poolStore.finalizeLeaseRelease({
           leaseId: lease.leaseId,
           nextSlotState: "FROZEN",
-          reason: "released",
+          reason: downRes._tag === "Failure" ? "quarantined" : "released",
         });
         items.push({
           slotId: slot.slotId,

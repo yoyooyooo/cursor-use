@@ -5,11 +5,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildOwnerId,
+  buildPrepareRemoteScript,
   executeBurstAction,
   executePostCleanup,
+  formatFailureDigest,
   getInput,
+  loadTimingsLedger,
+  parseCanonicalBuildSlot,
   parseReverseForwards,
+  parseSccacheWebdavConfig,
   planAdaptiveBurst,
+  resolveBurstAffinity,
+  resolvePersistentTimingsPath,
+  saveTimingsLedger,
 } from "../actions/burst/lib.mjs";
 
 function parseGitHubCommandFile(filePath: string): Record<string, string> {
@@ -134,7 +142,9 @@ describe("cursor-use/actions/burst", () => {
             }) + "\n"
           );
         } else if (req.verb === "vm_pool.acquire") {
-          const isWave2 = String(req.params.requestId || "").endsWith("-w2");
+          const reqIdStr = String(req.params.requestId || "");
+          const isWave2 = reqIdStr.endsWith("-w2");
+          const isPrep = reqIdStr.endsWith("-prep");
           const slots = isWave2
             ? [
                 {
@@ -146,24 +156,27 @@ describe("cursor-use/actions/burst", () => {
                   sshUser: "ubuntu",
                 },
               ]
-            : [
-                {
-                  slotId: "slot-01",
-                  leaseId: "lease-01",
-                  vmName: "vm-warm-01",
-                  envName: "env-linux",
-                  tailscaleHost: "100.64.1.11",
-                  sshUser: "ubuntu",
-                },
-                {
-                  slotId: "slot-02",
-                  leaseId: "lease-02",
-                  vmName: "vm-flaky-02",
-                  envName: "env-linux",
-                  tailscaleHost: "100.64.1.12",
-                  sshUser: "ubuntu",
-                },
-              ];
+            : isPrep
+              ? [
+                  {
+                    slotId: "slot-01",
+                    leaseId: "lease-01",
+                    vmName: "vm-warm-01",
+                    envName: "env-linux",
+                    tailscaleHost: "100.64.1.11",
+                    sshUser: "ubuntu",
+                  },
+                ]
+              : [
+                  {
+                    slotId: "slot-02",
+                    leaseId: "lease-02",
+                    vmName: "vm-flaky-02",
+                    envName: "env-linux",
+                    tailscaleHost: "100.64.1.12",
+                    sshUser: "ubuntu",
+                  },
+                ];
           conn.end(JSON.stringify({ ok: true, slots }) + "\n");
         } else if (req.verb === "vm_pool.renew") {
           conn.end(JSON.stringify({ ok: true, leaseId: req.params.leaseId }) + "\n");
@@ -230,6 +243,8 @@ describe("cursor-use/actions/burst", () => {
           GITHUB_WORKSPACE: ws,
           GITHUB_RUN_ID: "777001",
           GITHUB_RUN_ATTEMPT: "1",
+          GITHUB_REPOSITORY: "acme/rust-engine",
+          CURSOR_BURST_CACHE_DIR: join(scratch, "host-cache"),
           GITHUB_STATE: ghState,
           GITHUB_OUTPUT: ghOut,
           GITHUB_STEP_SUMMARY: ghSummary,
@@ -252,9 +267,19 @@ describe("cursor-use/actions/burst", () => {
       expect(result.leasedVms).toBe(3);
       expect(existsSync(disconnectMarker)).toBe(true);
 
-      // Verify flaky VM single-lease quarantine release + final owner tombstone release
+      // Verify two-stage lazy acquire: Slot-0 (-prep, count=1, with repo affinity) acquired BEFORE peer (-w1, count=1)
+      const acquireCalls = brokerCalls.filter(c => c.verb === "vm_pool.acquire");
+      expect(acquireCalls[0]?.params.count).toBe(1);
+      expect(String(acquireCalls[0]?.params.requestId)).toEndWith("-prep");
+      expect(acquireCalls[0]?.params.affinity).toBe("acme/rust-engine");
+      expect(acquireCalls[1]?.params.count).toBe(1);
+      expect(String(acquireCalls[1]?.params.requestId)).toEndWith("-w1");
+
+      // Verify flaky VM single-lease quarantine release cools to FROZEN via keepWarm='0s' + final owner tombstone release
       expect(
-        brokerCalls.some(c => c.verb === "vm_pool.release" && c.params.leaseId === "lease-02")
+        brokerCalls.some(
+          c => c.verb === "vm_pool.release" && c.params.leaseId === "lease-02" && c.params.keepWarm === "0s"
+        )
       ).toBe(true);
       expect(
         brokerCalls.some(c => c.verb === "vm_pool.release" && c.params.ownerId === result.ownerId)
@@ -449,6 +474,172 @@ exit 0
       const logged = readFileSync(sshLog, "utf8");
       expect(logged).toContain("-R 127.0.0.1:18921:127.0.0.1:18921");
       expect(logged).toContain("ExitOnForwardFailure=yes");
+    } finally {
+      server.close();
+      rmSync(sockPath, { force: true });
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("out-of-workspace persistent timings ledger survives git clean (workspace wipe) across CI runs", () => {
+    const scratch = mkdtempSync(join(tmpdir(), "cb-timings-"));
+    try {
+      const ws = join(scratch, "work");
+      const hostCache = join(scratch, "runner-cache");
+      mkdirSync(ws, { recursive: true });
+      const wsTimings = join(ws, ".cache/cursor-burst/timings.json");
+      const env = { GITHUB_REPOSITORY: "acme/rust-engine", CURSOR_BURST_CACHE_DIR: hostCache };
+      const pPath = resolvePersistentTimingsPath(ws, ".cache/cursor-burst/timings.json", env);
+      expect(pPath.startsWith(hostCache)).toBe(true);
+
+      saveTimingsLedger(wsTimings, { items: {} }, { "slow-suite": 42.4, "fast-suite": 1.2 }, 183.5, 0.35, pPath);
+      expect(existsSync(wsTimings)).toBe(true);
+      expect(existsSync(pPath)).toBe(true);
+
+      // Simulate actions/checkout clean:true wiping workspace completely
+      rmSync(ws, { recursive: true, force: true });
+      mkdirSync(ws, { recursive: true });
+      expect(existsSync(wsTimings)).toBe(false);
+
+      const reloaded = loadTimingsLedger(wsTimings, pPath);
+      expect(reloaded.prepSec).toBe(183.5);
+      expect(reloaded.items["slow-suite"]).toBe(42.4);
+      expect(reloaded.items["fast-suite"]).toBe(1.2);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("exclude-git, canonical-build-slot, sccache-webdav-port, and bottom failure digest replay work end-to-end", async () => {
+    expect(parseCanonicalBuildSlot("false")).toBe("");
+    expect(parseCanonicalBuildSlot("true")).toBe("burst");
+    expect(parseCanonicalBuildSlot("engine")).toBe("engine");
+    expect(() => parseCanonicalBuildSlot("../evil")).toThrow("INVALID_CANONICAL_BUILD_SLOT");
+
+    expect(parseSccacheWebdavConfig("18921", "", { GITHUB_REPOSITORY: "acme/rust-engine" })).toEqual({
+      port: 18921,
+      prefix: "/rust-engine-v1",
+    });
+    expect(parseSccacheWebdavConfig("18921", "/custom-v2", {})).toEqual({
+      port: 18921,
+      prefix: "/custom-v2",
+    });
+    expect(() => parseSccacheWebdavConfig("80", "", {})).toThrow("INVALID_SCCACHE_WEBDAV_PORT");
+    expect(() => parseSccacheWebdavConfig("18921", "/../bad", {})).toThrow("INVALID_SCCACHE_WEBDAV_PREFIX");
+    expect(resolveBurstAffinity("", { GITHUB_REPOSITORY: "acme/rust-engine" })).toBe("acme/rust-engine");
+    expect(resolveBurstAffinity("off", { GITHUB_REPOSITORY: "acme/rust-engine" })).toBe("");
+
+    const prepScript = buildPrepareRemoteScript({
+      remoteWsDir: "/tmp/cursor-burst/ci-1/ws",
+      prepareCmd: 'echo "basedir=$SCCACHE_BASEDIRS"',
+      canonicalSlotSlug: "engine",
+      sccacheWebdav: { port: 18921, prefix: "/engine-v1" },
+      env: { GITHUB_SHA: "deadbeef1234", GITHUB_REF_NAME: "main" },
+    });
+    expect(prepScript).toContain('SLOT_ROOT="/tmp/engine-build-slot-$(id -u)"');
+    expect(prepScript).toContain('export SCCACHE_BASEDIRS="$FIXED_WS"');
+    expect(prepScript).toContain("http://127.0.0.1:18921");
+    expect(prepScript).toContain("export GITHUB_SHA='deadbeef1234'");
+
+    const digest = formatFailureDigest([
+      {
+        batchId: 2,
+        vmName: "vm-01",
+        code: 1,
+        items: ["studio_editor", "portable_bundle"],
+        output: "line-1\nAssertionError: expected studio headless exit 0",
+      },
+    ]);
+    expect(digest.stderrDigest).toContain("CURSOR BURST FAILURE DIGEST (1 failed micro-batch)");
+    expect(digest.stderrDigest).toContain("studio_editor, portable_bundle");
+    expect(digest.stderrDigest).toContain("AssertionError: expected studio headless exit 0");
+    expect(digest.markdownDigest).toContain("#### Failed Shards");
+
+    // End-to-end exclude-git + failure replay check
+    const scratch = mkdtempSync(join(tmpdir(), "cb-git-fail-"));
+    const sockPath = join("/tmp", `cb-gf-${process.pid}-${Date.now()}.sock`);
+    const sshLog = join(scratch, "ssh.log");
+    const fakeSsh = join(scratch, "fake-ssh.sh");
+    writeFileSync(
+      fakeSsh,
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'if [[ "$*" == *" -O exit "* ]]; then exit 0; fi',
+        'printf "%s\\n" "$*" >> "' + sshLog + '"',
+        "cmd=''",
+        "while [[ $# -gt 0 ]]; do",
+        '  case "$1" in -F|-o|-R) shift 2 ;; *@*) shift; cmd="$*"; break ;; *) shift ;; esac',
+        "done",
+        `vm_home="${scratch}/vm"`,
+        'mkdir -p "$vm_home"',
+        'rewritten="${cmd//\\/tmp\\/cursor-burst/$vm_home/cursor-burst}"',
+        'exec /bin/bash -c "$rewritten"',
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    chmodSync(fakeSsh, 0o755);
+
+    const server = createServer(conn => {
+      let buf = "";
+      conn.on("data", chunk => {
+        buf += chunk.toString("utf8");
+        const idx = buf.indexOf("\n");
+        if (idx === -1) return;
+        const req = JSON.parse(buf.slice(0, idx));
+        if (req.verb === "vm_pool.status") {
+          conn.end(JSON.stringify({ ok: true, slots: [{ id: "s1", env: "env-linux", state: "hot-idle" }], ciQuota: { availableSlots: 4 } }) + "\n");
+        } else if (req.verb === "vm_pool.acquire") {
+          // Simulate older broker rejecting 'affinity' on first try -> verifies seamless fallback!
+          if ("affinity" in (req.params || {})) {
+            conn.end(JSON.stringify({ ok: false, code: "INVALID_PARAMS", detail: "unknown affinity" }) + "\n");
+            return;
+          }
+          conn.end(
+            JSON.stringify({
+              ok: true,
+              slots: [{ slotId: "s1", leaseId: "l1", vmName: "vm-1", envName: "env-linux", host: "100.64.9.9", sshUser: "ubuntu" }],
+            }) + "\n"
+          );
+        } else if (req.verb === "vm_pool.release") {
+          conn.end(JSON.stringify({ ok: true, released: true }) + "\n");
+        }
+      });
+    });
+    await new Promise<void>(res => server.listen(sockPath, res));
+
+    try {
+      const ws = join(scratch, "repo");
+      mkdirSync(join(ws, ".git"), { recursive: true });
+      writeFileSync(join(ws, ".git", "big-pack"), "git-pack-bytes-should-not-sync", "utf8");
+      writeFileSync(join(ws, "fail.test.sh"), '#!/usr/bin/env bash\ntest ! -d .git && test "$GITHUB_SHA" = "abc123sha" && echo "BOOM_ROOT_CAUSE" && exit 1\n', "utf8");
+      const ghSummary = join(scratch, "summary.md");
+      writeFileSync(ghSummary, "", "utf8");
+
+      await expect(
+        executeBurstAction({
+          baseTmp: scratch,
+          env: {
+            ...process.env,
+            GITHUB_WORKSPACE: ws,
+            GITHUB_REPOSITORY: "acme/rust-engine",
+            GITHUB_SHA: "abc123sha",
+            GITHUB_STEP_SUMMARY: ghSummary,
+            CURSOR_BURST_CACHE_DIR: "off",
+            CURSOR_USE_BROKER_SOCK: sockPath,
+            CURSOR_BURST_SSH_BIN: fakeSsh,
+            "INPUT_SHARD-GLOBS": "*.test.sh",
+            "INPUT_SHARD-CMD": 'for f in $BURST_SHARD_ITEMS; do bash "$f"; done',
+            "INPUT_EXCLUDE-GIT": "true",
+            "INPUT_SCCACHE-WEBDAV-PORT": "18921",
+          },
+        })
+      ).rejects.toThrow("SHARD_EXECUTION_FAILED");
+
+      const summaryMd = readFileSync(ghSummary, "utf8");
+      expect(summaryMd).toContain("#### Failed Shards");
+      expect(summaryMd).toContain("BOOM_ROOT_CAUSE");
+      expect(readFileSync(sshLog, "utf8")).toContain("-R 127.0.0.1:18921:127.0.0.1:18921");
     } finally {
       server.close();
       rmSync(sockPath, { force: true });

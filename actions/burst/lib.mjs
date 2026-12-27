@@ -6,15 +6,17 @@ import {
   createReadStream,
   createWriteStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 
 export class BurstError extends Error {
@@ -292,10 +294,10 @@ export function createPoolProvider(opts = {}) {
         return { hotIdleCount, availableQuota: Math.max(0, avail) };
       },
       /**
-       * @param {{ envName: string; count: number; ttlSec: number; keepWarm: string; priority: string; ownerId: string; requestId: string; allowPartial: boolean; runnerPid?: number }} req
+       * @param {{ envName: string; count: number; ttlSec: number; keepWarm: string; priority: string; ownerId: string; requestId: string; allowPartial: boolean; runnerPid?: number; affinity?: string }} req
        */
       async acquire(req) {
-        const params = {
+        const baseParams = {
           env: req.envName,
           count: req.count,
           ttlSec: req.ttlSec,
@@ -306,7 +308,18 @@ export function createPoolProvider(opts = {}) {
           allowPartial: req.allowPartial,
           ...(req.runnerPid ? { runnerPid: req.runnerPid } : {}),
         };
-        const res = await udsBrokerRpc(candidateSock, "vm_pool.acquire", params, req.requestId, 430_000);
+        const params = {
+          ...baseParams,
+          ...(req.affinity ? { affinity: req.affinity } : {}),
+        };
+        let res = await udsBrokerRpc(candidateSock, "vm_pool.acquire", params, req.requestId, 430_000);
+        if (
+          !res.ok &&
+          req.affinity &&
+          (res.code === "UNKNOWN_PARAM" || res.code === "INVALID_PARAMS")
+        ) {
+          res = await udsBrokerRpc(candidateSock, "vm_pool.acquire", baseParams, `${req.requestId}-na`, 430_000);
+        }
         if (!res.ok) {
           throw new BurstError(String(res.code || "POOL_ACQUIRE_FAILED"), res.detail);
         }
@@ -315,7 +328,7 @@ export function createPoolProvider(opts = {}) {
           : Array.isArray(res.data?.slots)
             ? res.data.slots
             : [];
-        return slots.map((/** @type {any} */ s) => ({
+        return slots.slice(0, Math.max(1, req.count)).map((/** @type {any} */ s) => ({
           slotId: String(s.slotId || ""),
           leaseId: String(s.leaseId || ""),
           vmName: String(s.vmName || s.slotId || "vm"),
@@ -390,7 +403,7 @@ export function createPoolProvider(opts = {}) {
       return { hotIdleCount, availableQuota: 12 };
     },
     /**
-     * @param {{ envName: string; count: number; ttlSec: number; keepWarm: string; priority: string; ownerId: string; requestId: string; allowPartial: boolean }} req
+     * @param {{ envName: string; count: number; ttlSec: number; keepWarm: string; priority: string; ownerId: string; requestId: string; allowPartial: boolean; affinity?: string }} req
      */
     async acquire(req) {
       const minCount = req.allowPartial ? 1 : req.count;
@@ -415,6 +428,7 @@ export function createPoolProvider(opts = {}) {
         req.ownerId,
         "--request-id",
         req.requestId,
+        ...(req.affinity ? ["--affinity", req.affinity] : []),
         "--format",
         "json",
       ];
@@ -435,7 +449,7 @@ export function createPoolProvider(opts = {}) {
         : Array.isArray(doc?.slots)
           ? doc.slots
           : [];
-      return slots.map((/** @type {any} */ s) => ({
+      return slots.slice(0, Math.max(1, req.count)).map((/** @type {any} */ s) => ({
         slotId: String(s.slotId || ""),
         leaseId: String(s.leaseId || ""),
         vmName: String(s.vmName || s.slotId || "vm"),
@@ -460,7 +474,7 @@ export function createPoolProvider(opts = {}) {
     async releaseLease(req) {
       await runSubprocess(
         bin,
-        ["pool", "release", "--lease-id", req.leaseId, "--keep-warm", req.keepWarm, "--json"],
+        ["pool", "release", "--lease-id", req.leaseId, "--keep-warm", req.keepWarm, "--allow-dirty", "--json"],
         { env, activeProcs: opts.activeProcs, timeoutMs: 45_000 }
       );
       return { ok: true };
@@ -469,7 +483,7 @@ export function createPoolProvider(opts = {}) {
     async releaseOwner(req) {
       await runSubprocess(
         bin,
-        ["pool", "release", "--owner-id", req.ownerId, "--keep-warm", req.keepWarm, "--json"],
+        ["pool", "release", "--owner-id", req.ownerId, "--keep-warm", req.keepWarm, "--allow-dirty", "--json"],
         { env, activeProcs: opts.activeProcs, timeoutMs: 60_000 }
       );
       return { ok: true };
@@ -584,13 +598,42 @@ export async function discoverShardItems(opts) {
 }
 
 /**
- * @param {string} timingsPath
- * @returns {{ items: Record<string, number>; prepSec?: number }}
+ * Resolve an out-of-workspace persistent timings ledger path so `actions/checkout` (`clean: true`)
+ * does not wipe historical EWMA shard weights between CI runs on persistent runners.
+ * @param {string} workDir
+ * @param {string} timingsRel
+ * @param {NodeJS.ProcessEnv} [env]
  */
-export function loadTimingsLedger(timingsPath) {
+export function resolvePersistentTimingsPath(workDir, timingsRel, env = process.env) {
+  const explicitCacheRoot = (env.CURSOR_BURST_CACHE_DIR || "").trim();
+  if (explicitCacheRoot === "off" || explicitCacheRoot === "0") return "";
+  const homeRoot = (env.HOME || homedir() || "").trim();
+  const cacheBase = explicitCacheRoot || (homeRoot ? join(homeRoot, ".cache", "cursor-burst", "timings") : "");
+  if (!cacheBase) return "";
+  const resolvedWork = resolve(workDir);
+  const resolvedCache = resolve(cacheBase);
+  if (resolvedCache === resolvedWork || resolvedCache.startsWith(resolvedWork + sep)) {
+    return "";
+  }
+  const rawKey = `${env.GITHUB_REPOSITORY || resolvedWork}:${timingsRel}`;
+  const safeRepo = (env.GITHUB_REPOSITORY || "workspace")
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 48) || "workspace";
+  const hash = createHash("sha1").update(rawKey).digest("hex").slice(0, 12);
+  return join(resolvedCache, `${safeRepo}-${hash}.json`);
+}
+
+/**
+ * @param {string} filePath
+ * @returns {{ items: Record<string, number>; prepSec?: number; updatedAtMs: number } | null}
+ */
+function readSingleTimingsFile(filePath) {
   try {
-    if (!existsSync(timingsPath)) return { items: {} };
-    const doc = JSON.parse(readFileSync(timingsPath, "utf8"));
+    if (!filePath || !existsSync(filePath)) return null;
+    const lst = lstatSync(filePath);
+    if (!lst.isFile() || lst.isSymbolicLink() || lst.size > 4 * 1024 * 1024) return null;
+    const doc = JSON.parse(readFileSync(filePath, "utf8"));
     if (doc && typeof doc === "object" && doc.items && typeof doc.items === "object") {
       /** @type {Record<string, number>} */
       const clean = {};
@@ -603,12 +646,36 @@ export function loadTimingsLedger(timingsPath) {
         typeof doc.prepSec === "number" && Number.isFinite(doc.prepSec) && doc.prepSec >= 0
           ? doc.prepSec
           : undefined;
-      return { items: clean, ...(prepSec !== undefined ? { prepSec } : {}) };
+      const parsedTs = typeof doc.updatedAt === "string" ? Date.parse(doc.updatedAt) : NaN;
+      const updatedAtMs = Number.isFinite(parsedTs) ? parsedTs : lst.mtimeMs;
+      return { items: clean, ...(prepSec !== undefined ? { prepSec } : {}), updatedAtMs };
     }
   } catch {
     // ignore corrupt cache
   }
-  return { items: {} };
+  return null;
+}
+
+/**
+ * @param {string} timingsPath
+ * @param {string} [persistentPath]
+ * @returns {{ items: Record<string, number>; prepSec?: number }}
+ */
+export function loadTimingsLedger(timingsPath, persistentPath = "") {
+  const wsDoc = readSingleTimingsFile(timingsPath);
+  const hostDoc = persistentPath && persistentPath !== timingsPath ? readSingleTimingsFile(persistentPath) : null;
+  if (!wsDoc && !hostDoc) return { items: {} };
+  if (wsDoc && !hostDoc) {
+    return { items: wsDoc.items, ...(wsDoc.prepSec !== undefined ? { prepSec: wsDoc.prepSec } : {}) };
+  }
+  if (!wsDoc && hostDoc) {
+    return { items: hostDoc.items, ...(hostDoc.prepSec !== undefined ? { prepSec: hostDoc.prepSec } : {}) };
+  }
+  const [older, newer] =
+    (wsDoc?.updatedAtMs ?? 0) <= (hostDoc?.updatedAtMs ?? 0) ? [wsDoc, hostDoc] : [hostDoc, wsDoc];
+  const items = { ...(older?.items || {}), ...(newer?.items || {}) };
+  const prepSec = newer?.prepSec !== undefined ? newer.prepSec : older?.prepSec;
+  return { items, ...(prepSec !== undefined ? { prepSec } : {}) };
 }
 
 /**
@@ -617,8 +684,16 @@ export function loadTimingsLedger(timingsPath) {
  * @param {Record<string, number>} observedItems
  * @param {number | undefined} observedPrepSec
  * @param {number} [alpha]
+ * @param {string} [persistentPath]
  */
-export function saveTimingsLedger(timingsPath, prev, observedItems, observedPrepSec, alpha = 0.35) {
+export function saveTimingsLedger(
+  timingsPath,
+  prev,
+  observedItems,
+  observedPrepSec,
+  alpha = 0.35,
+  persistentPath = ""
+) {
   const merged = { ...prev.items };
   for (const [item, obs] of Object.entries(observedItems)) {
     if (!Number.isFinite(obs) || obs <= 0) continue;
@@ -633,12 +708,25 @@ export function saveTimingsLedger(timingsPath, prev, observedItems, observedPrep
         ? Number((alpha * observedPrepSec + (1 - alpha) * prepSec).toFixed(2))
         : Number(observedPrepSec.toFixed(2));
   }
+  const serialized =
+    JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), prepSec, items: merged }, null, 2) + "\n";
   mkdirSync(dirname(timingsPath), { recursive: true });
-  writeFileSync(
-    timingsPath,
-    JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), prepSec, items: merged }, null, 2) + "\n",
-    "utf8"
-  );
+  writeFileSync(timingsPath, serialized, "utf8");
+
+  if (persistentPath && persistentPath !== timingsPath) {
+    try {
+      const pDir = dirname(persistentPath);
+      if (existsSync(pDir) && lstatSync(pDir).isSymbolicLink()) return;
+      mkdirSync(pDir, { recursive: true, mode: 0o700 });
+      if (lstatSync(pDir).isSymbolicLink()) return;
+      if (existsSync(persistentPath) && lstatSync(persistentPath).isSymbolicLink()) return;
+      const tmpFile = `${persistentPath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+      writeFileSync(tmpFile, serialized, { encoding: "utf8", mode: 0o600 });
+      renameSync(tmpFile, persistentPath);
+    } catch {
+      // best-effort host cache mirror
+    }
+  }
 }
 
 /**
@@ -831,6 +919,220 @@ export function muxSocketPath(ownerId, slotId) {
 }
 
 const MAX_REVERSE_FORWARDS = 16;
+const AFFINITY_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+const SLOT_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+const WEBDAV_PREFIX_RE = /^\/?[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$/;
+
+/**
+ * @param {string} explicitRaw
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function resolveBurstAffinity(explicitRaw, env = process.env) {
+  const trimmed = (explicitRaw || "").trim();
+  if (trimmed === "off" || trimmed === "none" || trimmed === "false") return "";
+  if (trimmed) {
+    if (!AFFINITY_RE.test(trimmed)) {
+      throw new BurstError(
+        "INVALID_AFFINITY",
+        `Invalid affinity '${trimmed}' (expected 1..128 chars matching [A-Za-z0-9._/-])`
+      );
+    }
+    return trimmed;
+  }
+  const repo = (env.GITHUB_REPOSITORY || "").trim();
+  return repo && AFFINITY_RE.test(repo) ? repo : "";
+}
+
+/**
+ * Parse canonical-build-slot input ('false' -> '', 'true' -> 'burst', '<slug>' -> '<slug>').
+ * @param {string} raw
+ */
+export function parseCanonicalBuildSlot(raw) {
+  const val = (raw || "").trim();
+  if (!val || val.toLowerCase() === "false" || val === "0" || val.toLowerCase() === "off") return "";
+  if (val.toLowerCase() === "true" || val === "1") return "burst";
+  if (!SLOT_SLUG_RE.test(val) || val.includes("..")) {
+    throw new BurstError(
+      "INVALID_CANONICAL_BUILD_SLOT",
+      `Invalid canonical-build-slot '${val}' (expected 'true', 'false', or [A-Za-z0-9._-]{1,32})`
+    );
+  }
+  return val;
+}
+
+/**
+ * @param {string} portRaw
+ * @param {string} prefixRaw
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {{ port: number; prefix: string } | null}
+ */
+export function parseSccacheWebdavConfig(portRaw, prefixRaw, env = process.env) {
+  const pStr = (portRaw || "").trim();
+  if (!pStr) return null;
+  if (!/^[1-9][0-9]{3,4}$/.test(pStr)) {
+    throw new BurstError("INVALID_SCCACHE_WEBDAV_PORT", `Invalid sccache-webdav-port '${pStr}' (expected 1024..65535)`);
+  }
+  const port = Number(pStr);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    throw new BurstError("INVALID_SCCACHE_WEBDAV_PORT", `Out-of-range sccache-webdav-port '${pStr}' (must be 1024..65535)`);
+  }
+  let prefix = (prefixRaw || "").trim();
+  if (!prefix) {
+    const repoTail = ((env.GITHUB_REPOSITORY || "burst").split("/").pop() || "burst")
+      .replace(/[^A-Za-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 32) || "burst";
+    prefix = `/${repoTail}-v1`;
+  } else {
+    if (!WEBDAV_PREFIX_RE.test(prefix) || prefix.includes("..")) {
+      throw new BurstError(
+        "INVALID_SCCACHE_WEBDAV_PREFIX",
+        `Invalid sccache-webdav-prefix '${prefix}' (expected '/<slug>' matching [A-Za-z0-9._/-])`
+      );
+    }
+    if (!prefix.startsWith("/")) prefix = `/${prefix}`;
+    prefix = prefix.replace(/\/+$/, "") || "/burst-v1";
+  }
+  return { port, prefix };
+}
+
+/**
+ * @param {NodeJS.ProcessEnv} env
+ */
+function buildForwardedGitEnvExports(env) {
+  /** @type {string[]} */
+  const lines = ["unset CURSOR_API_KEY", "export CI=true"];
+  for (const key of ["GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_REF", "GITHUB_REF_NAME"]) {
+    const val = (env[key] || "").trim();
+    if (val && val.length <= 256 && !val.includes("\0")) {
+      lines.push(`export ${key}=${shQuote(val)}`);
+    }
+  }
+  return lines;
+}
+
+/**
+ * Wrap `prepare-cmd` with optional 0700 flock canonical build slot (`/tmp/<slug>-build-slot-<uid>/ws`)
+ * and loopback sccache WebDAV multilevel auto-configuration.
+ * @param {{
+ *   remoteWsDir: string;
+ *   prepareCmd: string;
+ *   canonicalSlotSlug: string;
+ *   sccacheWebdav: { port: number; prefix: string } | null;
+ *   env: NodeJS.ProcessEnv;
+ * }} opts
+ */
+export function buildPrepareRemoteScript(opts) {
+  const header = ["set -euo pipefail", ...buildForwardedGitEnvExports(opts.env)];
+  const wsQuoted = shQuote(opts.remoteWsDir);
+
+  /** @type {string[]} */
+  const sccacheWebdavLines = opts.sccacheWebdav
+    ? [
+        `if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 -o /dev/null ${shQuote(`http://127.0.0.1:${opts.sccacheWebdav.port}/`)} 2>/dev/null; then`,
+        `  export SCCACHE_WEBDAV_ENDPOINT=${shQuote(`http://127.0.0.1:${opts.sccacheWebdav.port}`)}`,
+        `  export SCCACHE_WEBDAV_KEY_PREFIX=${shQuote(opts.sccacheWebdav.prefix)}`,
+        `  export SCCACHE_MULTILEVEL_CHAIN="disk,webdav"`,
+        `  echo "[cursor-burst] sccache multilevel=disk,webdav endpoint=http://127.0.0.1:${opts.sccacheWebdav.port} prefix=${opts.sccacheWebdav.prefix}"`,
+        "else",
+        '  echo "[cursor-burst] sccache multilevel=disk-only (loopback webdav endpoint unreachable)"',
+        "fi",
+      ]
+    : [];
+
+  if (!opts.canonicalSlotSlug) {
+    return [...header, `cd ${wsQuoted}`, ...sccacheWebdavLines, opts.prepareCmd].join("\n");
+  }
+
+  return [
+    ...header,
+    `cd ${wsQuoted}`,
+    'ORIG_WS="$PWD"',
+    `SLOT_ROOT="/tmp/${opts.canonicalSlotSlug}-build-slot-$(id -u)"`,
+    'if [ -L "$SLOT_ROOT" ] || { [ -e "$SLOT_ROOT" ] && { [ ! -d "$SLOT_ROOT" ] || [ ! -O "$SLOT_ROOT" ]; }; }; then',
+    '  echo "[cursor-burst] refusing untrusted canonical build slot directory: $SLOT_ROOT" >&2',
+    "  exit 1",
+    "fi",
+    'mkdir -p "$SLOT_ROOT"',
+    'chmod 0700 "$SLOT_ROOT"',
+    'test ! -L "$SLOT_ROOT" && test -O "$SLOT_ROOT" && test "$(stat -c \'%a\' "$SLOT_ROOT" 2>/dev/null || stat -f \'%Lp\' "$SLOT_ROOT")" = "700"',
+    'export SCCACHE_SERVER_UDS="$SLOT_ROOT/sccache.sock"',
+    'exec 9>"$SLOT_ROOT/slot.lock"',
+    'flock -w 60 9 || { echo "[cursor-burst] canonical build slot $SLOT_ROOT remained locked after 60s" >&2; exit 1; }',
+    'FIXED_WS="$SLOT_ROOT/ws"',
+    'rm -rf "$FIXED_WS"',
+    "_cb_restore_ws() {",
+    "  local rc=$?",
+    "  set +e",
+    '  if [ -n "${RUSTC_WRAPPER:-}" ] && [ -f "${RUSTC_WRAPPER:-}" ] && [ ! -L "${RUSTC_WRAPPER:-}" ] && [ -x "${RUSTC_WRAPPER:-}" ]; then',
+    '    "$RUSTC_WRAPPER" --stop-server >/dev/null 2>&1 || true',
+    "  fi",
+    '  rm -f "$SCCACHE_SERVER_UDS" >/dev/null 2>&1 || true',
+    "  cd /tmp >/dev/null 2>&1 || true",
+    '  if [ -d "$FIXED_WS" ] && [ ! -e "$ORIG_WS" ]; then',
+    '    mv "$FIXED_WS" "$ORIG_WS"',
+    "  fi",
+    "  flock -u 9 >/dev/null 2>&1 || true",
+    '  return "$rc"',
+    "}",
+    "trap _cb_restore_ws EXIT",
+    "trap 'exit 130' INT",
+    "trap 'exit 143' TERM HUP",
+    'mv "$ORIG_WS" "$FIXED_WS"',
+    'cd "$FIXED_WS"',
+    'export CURSOR_BURST_CANONICAL_WS="$FIXED_WS"',
+    'export SCCACHE_BASEDIRS="$FIXED_WS"',
+    'rm -f "$SCCACHE_SERVER_UDS"',
+    ...sccacheWebdavLines,
+    opts.prepareCmd,
+  ].join("\n");
+}
+
+/**
+ * Format a bottom-of-log failure replay digest and Markdown summary section so CLI Agents running
+ * `tail` on failed GitHub Actions step logs immediately see every failing shard and stack trace.
+ * @param {Array<{ batchId: number; vmName: string; code: number; items: string[]; output: string }>} failures
+ * @param {{ maxLinesPerBatch?: number; maxCharsPerBatch?: number }} [opts]
+ */
+export function formatFailureDigest(failures, opts = {}) {
+  if (!Array.isArray(failures) || failures.length === 0) {
+    return { stderrDigest: "", markdownDigest: "" };
+  }
+  const maxLines = opts.maxLinesPerBatch ?? 60;
+  const maxChars = opts.maxCharsPerBatch ?? 8192;
+  /** @type {string[]} */
+  const errLines = [
+    "",
+    `========== CURSOR BURST FAILURE DIGEST (${failures.length} failed micro-batch${failures.length === 1 ? "" : "es"}) ==========`,
+  ];
+  /** @type {string[]} */
+  const mdLines = ["", "#### Failed Shards", ""];
+
+  for (const f of failures) {
+    const header = `[Shard #${f.batchId} · ${f.vmName} · exit ${f.code}] items: ${f.items.join(", ")}`;
+    errLines.push(`--- ${header} ---`);
+    const rawOut = (f.output || "").trim();
+    let tailText = "(no stdout/stderr captured)";
+    if (rawOut) {
+      const split = rawOut.split(/\r?\n/);
+      const sliced = split.length > maxLines ? [`... (${split.length - maxLines} earlier lines omitted) ...`, ...split.slice(-maxLines)] : split;
+      tailText = sliced.join("\n");
+      if (tailText.length > maxChars) {
+        tailText = `... (truncated to last ${maxChars} chars) ...\n` + tailText.slice(-maxChars);
+      }
+    }
+    errLines.push(tailText);
+    mdLines.push(`- **Shard #${f.batchId}** (\`${f.vmName}\`, \`exit ${f.code}\`): \`${f.items.join("`, `")}\``);
+    mdLines.push("```text");
+    mdLines.push(tailText.replace(/```/g, "'''"));
+    mdLines.push("```");
+  }
+  errLines.push("==========================================================================", "");
+  return {
+    stderrDigest: errLines.join("\n"),
+    markdownDigest: mdLines.join("\n"),
+  };
+}
 
 /**
  * Parse and strictly validate loopback-only SSH reverse port-forward pairs (`remotePort:localPort`).
@@ -1013,7 +1315,21 @@ export async function executeBurstAction(opts = {}) {
   const timingsRel = getInput("timings-file", ".cache/cursor-burst/timings.json", env);
   const failFast = getInput("fail-fast", "false", env).toLowerCase() === "true";
   const explicitBrokerSock = getInput("broker-socket", "", env);
-  const reverseForwards = parseReverseForwards(getInput("ssh-reverse-forwards", "", env));
+  const affinity = resolveBurstAffinity(getInput("affinity", "", env), env);
+  const excludeGit = getInput("exclude-git", "false", env).toLowerCase() === "true";
+  const canonicalSlotSlug = parseCanonicalBuildSlot(getInput("canonical-build-slot", "false", env));
+  const sccacheWebdav = parseSccacheWebdavConfig(
+    getInput("sccache-webdav-port", "", env),
+    getInput("sccache-webdav-prefix", "", env),
+    env
+  );
+  const combinedReverseForwardsRaw = [
+    getInput("ssh-reverse-forwards", "", env),
+    sccacheWebdav ? `${sccacheWebdav.port}:${sccacheWebdav.port}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const reverseForwards = parseReverseForwards(combinedReverseForwardsRaw);
 
   if (!shardCmd) {
     throw new BurstError("MISSING_SHARD_CMD", "Input 'shard-cmd' is required");
@@ -1089,7 +1405,8 @@ export async function executeBurstAction(opts = {}) {
   try {
     const items = await discoverShardItems({ workDir, discoverCmd, shardGlobs, env });
     const timingsPath = resolve(workDir, timingsRel);
-    const timings = loadTimingsLedger(timingsPath);
+    const persistentTimingsPath = resolvePersistentTimingsPath(workDir, timingsRel, env);
+    const timings = loadTimingsLedger(timingsPath, persistentTimingsPath);
     const poolStat = await provider.status(envName);
 
     const plan = planAdaptiveBurst({
@@ -1117,6 +1434,9 @@ export async function executeBurstAction(opts = {}) {
       .split(/\r?\n/)
       .map(s => s.trim())
       .filter(Boolean);
+    if (excludeGit && !excludes.includes(".git")) {
+      excludes.push(".git");
+    }
     const tarExcludeArgs = [
       ...excludes.flatMap(pattern => ["--exclude", pattern]),
       "--exclude",
@@ -1177,30 +1497,55 @@ export async function executeBurstAction(opts = {}) {
         rmSync(w.muxPath, { force: true });
       }
       if (w.leaseId) {
-        await provider.releaseLease({ leaseId: w.leaseId, ownerId, keepWarm }).catch(() => {});
+        // Release with keepWarm='0s' so dead/disconnected SSH-255 slots cool to FROZEN instead of re-entering HOT_IDLE
+        await provider.releaseLease({ leaseId: w.leaseId, ownerId, keepWarm: "0s" }).catch(() => {});
       }
     };
 
-    const [wave1Slots] = await Promise.all([
+    /**
+     * Register only non-duplicate worker slots.
+     * @param {Array<{ slotId: string; leaseId: string; vmName: string; envName: string; host: string; sshUser: string }>} slots
+     */
+    const registerUniqueWorkers = slots => {
+      /** @type {typeof leasedWorkers} */
+      const added = [];
+      for (const s of slots) {
+        const dup = leasedWorkers.some(
+          existing =>
+            (s.leaseId && existing.leaseId === s.leaseId) ||
+            (s.slotId && existing.slotId === s.slotId && !existing.quarantined)
+        );
+        if (!dup) {
+          added.push(registerWorker(s));
+        }
+      }
+      return added;
+    };
+
+    const initialAcquireCount = prepareCmd ? 1 : plan.wave1Count;
+    const initialRequestId = prepareCmd ? `${ownerId}-prep` : `${ownerId}-w1`;
+
+    const [initialSlots] = await Promise.all([
       provider.acquire({
         envName,
-        count: plan.wave1Count,
+        count: initialAcquireCount,
         ttlSec: leaseTtlSec,
         keepWarm,
         priority,
         ownerId,
-        requestId: `${ownerId}-w1`,
+        requestId: initialRequestId,
         allowPartial: true,
         runnerPid: process.pid,
+        ...(affinity ? { affinity } : {}),
       }),
       packLocalPromise,
     ]);
 
-    if (wave1Slots.length === 0) {
+    if (initialSlots.length === 0) {
       throw new BurstError("EMPTY_POOL_ALLOCATION", "Wave-1 acquire returned 0 VM slots");
     }
-    const wave1Workers = wave1Slots.map(registerWorker);
-    const warmHitVms = Math.min(wave1Workers.length, poolStat.hotIdleCount);
+    const wave1Workers = registerUniqueWorkers(initialSlots);
+    let warmHitVms = Math.min(wave1Workers.length, poolStat.hotIdleCount);
 
     // Start sliding lease heartbeat loop
     heartbeatTimer = setInterval(() => {
@@ -1276,16 +1621,43 @@ export async function executeBurstAction(opts = {}) {
         }
       }
       if (!syncedSlot0) {
+        const replacementSlots = await provider.acquire({
+          envName,
+          count: 1,
+          ttlSec: leaseTtlSec,
+          keepWarm,
+          priority,
+          ownerId,
+          requestId: `${ownerId}-prep-r1`,
+          allowPartial: true,
+          runnerPid: process.pid,
+        });
+        const replacements = registerUniqueWorkers(replacementSlots);
+        wave1Workers.push(...replacements);
+        for (const candidate of replacements) {
+          try {
+            await syncArchiveToWorker(candidate, srcArchivePath);
+            syncedSlot0 = candidate;
+            break;
+          } catch (err) {
+            lastSyncErr = err;
+            await quarantineAndReleaseWorker(candidate);
+          }
+        }
+      }
+      if (!syncedSlot0) {
         throw lastSyncErr || new BurstError("NO_SLOT0", "All Wave-1 VMs failed initial SSH sync");
       }
       slot0 = syncedSlot0;
+      const prepScript = buildPrepareRemoteScript({
+        remoteWsDir: `${slot0.remoteDir}/ws`,
+        prepareCmd,
+        canonicalSlotSlug,
+        sccacheWebdav,
+        env,
+      });
       process.stdout.write(`::group::[Prepare · ${slot0.vmName}] ${prepareCmd}\n`);
-      const prepRes = await sshExec(
-        slot0,
-        `cd ${shQuote(slot0.remoteDir)}/ws && export CI=true && ${prepareCmd}`,
-        null,
-        1_200_000
-      );
+      const prepRes = await sshExec(slot0, prepScript, null, 1_200_000);
       process.stdout.write(prepRes.stdout);
       if (prepRes.stderr) process.stderr.write(prepRes.stderr);
       process.stdout.write("::endgroup::\n");
@@ -1295,10 +1667,15 @@ export async function executeBurstAction(opts = {}) {
       observedPrepSec = (Date.now() - prepStart) / 1000;
     }
 
-    // Binary-safe archive pull from Slot-0 when prepareCmd ran and peer workers exist
-    if (prepareCmd && (wave1Workers.some(w => w !== slot0 && !w.quarantined) || plan.wave2Count > 0)) {
+    // Stage-2 Lazy Peer Acquire + Binary-safe archive pull from Slot-0 after prepareCmd completes
+    const lazyPeerCount = prepareCmd ? Math.max(0, plan.wave1Count - 1) : 0;
+    const needPreparedPull =
+      Boolean(prepareCmd) &&
+      (lazyPeerCount > 0 || wave1Workers.some(w => w !== slot0 && !w.quarantined) || plan.wave2Count > 0);
+
+    if (needPreparedPull) {
       const remoteExcludes = excludes.map(p => `--exclude=${shQuote(p)}`).join(" ");
-      await new Promise((resolvePull, rejectPull) => {
+      const pullPreparedPromise = new Promise((resolvePull, rejectPull) => {
         const errChunks = /** @type {Buffer[]} */ ([]);
         const outStream = createWriteStream(prepArchivePath);
         let settled = false;
@@ -1343,6 +1720,33 @@ export async function executeBurstAction(opts = {}) {
           }
         });
       });
+
+      const lazyAcquirePromise =
+        lazyPeerCount > 0
+          ? provider
+              .acquire({
+                envName,
+                count: lazyPeerCount,
+                ttlSec: leaseTtlSec,
+                keepWarm,
+                priority,
+                ownerId,
+                requestId: `${ownerId}-w1`,
+                allowPartial: true,
+                runnerPid: process.pid,
+              })
+              .catch(err => {
+                process.stderr.write(`[cursor-burst] warning: lazy Wave-1 peer acquire degraded to Slot-0: ${String(err)}\n`);
+                return [];
+              })
+          : Promise.resolve([]);
+
+      const [, lazyPeers] = await Promise.all([pullPreparedPromise, lazyAcquirePromise]);
+      if (lazyPeers.length > 0) {
+        const addedPeers = registerUniqueWorkers(lazyPeers);
+        wave1Workers.push(...addedPeers);
+        warmHitVms = Math.min(wave1Workers.filter(w => !w.quarantined).length, poolStat.hotIdleCount);
+      }
     }
 
     // Sync Wave-1 workers (Slot-0 already synced if prepareCmd ran)
@@ -1385,12 +1789,13 @@ export async function executeBurstAction(opts = {}) {
         const shardFile = `${batchTmp}/items.txt`;
         const quotedItems = batch.items.map(shQuote).join(" ");
         const remoteCmd = [
+          ...buildForwardedGitEnvExports(env),
           `mkdir -p ${shQuote(batchTmp)}`,
           `cat > ${shQuote(shardFile)}`,
           `cleanup_b() { rm -rf ${shQuote(batchTmp)} >/dev/null 2>&1 || true; }`,
           `trap cleanup_b EXIT`,
           `cd ${shQuote(w.remoteDir)}/ws`,
-          `export CI=true TMPDIR=${shQuote(batchTmp)} BURST_SHARD_FILE=${shQuote(shardFile)} BURST_WORKER_INDEX=${workerIdx} BURST_SLOT_ID=${shQuote(w.slotId)}`,
+          `export TMPDIR=${shQuote(batchTmp)} BURST_SHARD_FILE=${shQuote(shardFile)} BURST_WORKER_INDEX=${workerIdx} BURST_SLOT_ID=${shQuote(w.slotId)}`,
           `export BURST_SHARD_ITEMS=${shQuote(batch.items.join(" "))}`,
           `set -- ${quotedItems}`,
           shardCmd,
@@ -1530,7 +1935,7 @@ export async function executeBurstAction(opts = {}) {
       process.stdout.write(`::group::[Finalize · ${finalWorker.vmName}] ${finalizeCmd}\n`);
       const finRes = await sshExec(
         finalWorker,
-        `cd ${shQuote(finalWorker.remoteDir)}/ws && export CI=true && ${finalizeCmd}`,
+        [...buildForwardedGitEnvExports(env), `cd ${shQuote(finalWorker.remoteDir)}/ws`, finalizeCmd].join("\n"),
         null,
         600_000
       );
@@ -1602,7 +2007,7 @@ export async function executeBurstAction(opts = {}) {
 
     // Update EWMA timings ledger when run completed without failures
     if (failures.length === 0 && Object.keys(observedItemSec).length > 0) {
-      saveTimingsLedger(timingsPath, timings, observedItemSec, observedPrepSec);
+      saveTimingsLedger(timingsPath, timings, observedItemSec, observedPrepSec, 0.35, persistentTimingsPath);
     }
 
     const wallClockSec = Math.max(0.1, (Date.now() - startedMs) / 1000);
@@ -1625,6 +2030,8 @@ export async function executeBurstAction(opts = {}) {
       )
       .join("\n");
 
+    const failureDigest = formatFailureDigest(failures);
+
     appendStepSummary(
       [
         `### Cursor Burst CI Summary (${failures.length === 0 ? "Passed" : "Failed"})`,
@@ -1636,11 +2043,15 @@ export async function executeBurstAction(opts = {}) {
         "| Worker VM | Environment | Batches Executed | Busy Compute | Final State |",
         "| :--- | :--- | ---: | ---: | :--- |",
         summaryRows,
+        ...(failureDigest.markdownDigest ? [failureDigest.markdownDigest] : []),
       ].join("\n"),
       env
     );
 
     if (failures.length > 0) {
+      if (failureDigest.stderrDigest) {
+        process.stderr.write(failureDigest.stderrDigest);
+      }
       throw new BurstError(
         "SHARD_EXECUTION_FAILED",
         `${failures.length} micro-batch(es) failed across ${items.length} shard items`

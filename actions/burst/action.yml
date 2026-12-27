@@ -114,6 +114,31 @@ inputs:
     required: false
     default: ""
 
+  affinity:
+    description: "Optional soft slot-affinity key (defaults to $GITHUB_REPOSITORY when valid) so warm or frozen slots with matching local disk caches are preferred for Slot-0."
+    required: false
+    default: ""
+
+  exclude-git:
+    description: "If 'true', exclude the top-level .git directory from workspace tar archives and forward GITHUB_SHA / GITHUB_REF / GITHUB_REF_NAME into remote shells."
+    required: false
+    default: "false"
+
+  canonical-build-slot:
+    description: "If 'true' (or a slug matching [A-Za-z0-9._-]{1,32}), run prepare-cmd inside a 0700 flock-guarded /tmp/<slug>-build-slot-<uid>/ws directory via O(1) atomic mv with automatic EXIT restoration and SCCACHE_BASEDIRS/SCCACHE_SERVER_UDS exported."
+    required: false
+    default: "false"
+
+  sccache-webdav-port:
+    description: "Optional loopback TCP port (1024-65535) on the runner host exposing an sccache WebDAV store; automatically configures ssh-reverse-forwards and exports SCCACHE_MULTILEVEL_CHAIN='disk,webdav' during prepare-cmd when reachable."
+    required: false
+    default: ""
+
+  sccache-webdav-prefix:
+    description: "Optional key prefix passed via SCCACHE_WEBDAV_KEY_PREFIX when sccache-webdav-port is active (defaults to '/<repo-name>-v1')."
+    required: false
+    default: ""
+
 outputs:
   owner-id:
     description: "Deterministic CI lease owner identifier used for fencing and teardown."
