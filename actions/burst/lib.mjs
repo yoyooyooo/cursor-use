@@ -1,0 +1,1524 @@
+// @ts-check
+import { spawn } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join, posix, relative, resolve, sep } from "node:path";
+
+export class BurstError extends Error {
+  /**
+   * @param {string} code
+   * @param {string} [message]
+   */
+  constructor(code, message) {
+    super(message ? `${code}: ${message}` : code);
+    this.name = "BurstError";
+    this.code = code;
+  }
+}
+
+/**
+ * @param {string} name
+ * @param {string} [fallback]
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function getInput(name, fallback = "", env = process.env) {
+  const exactKey = `INPUT_${name.replace(/ /g, "_").toUpperCase()}`;
+  const underKey = `INPUT_${name.replace(/[- ]/g, "_").toUpperCase()}`;
+  const raw = env[exactKey] ?? env[underKey];
+  if (typeof raw !== "string") return fallback;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : fallback;
+}
+
+/**
+ * @param {string | undefined} filePath
+ * @param {string} key
+ * @param {string} value
+ */
+function appendCommandFile(filePath, key, value) {
+  if (!filePath) return;
+  const delim = `ghadelim_${randomUUID().replace(/-/g, "")}`;
+  appendFileSync(filePath, `${key}<<${delim}\n${value}\n${delim}\n`, "utf8");
+}
+
+/**
+ * @param {string} key
+ * @param {string} value
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function saveState(key, value, env = process.env) {
+  if (env.GITHUB_STATE) {
+    appendCommandFile(env.GITHUB_STATE, key, value);
+  }
+}
+
+/**
+ * @param {string} key
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function getState(key, env = process.env) {
+  return env[`STATE_${key}`] ?? "";
+}
+
+/**
+ * @param {string} key
+ * @param {string | number} value
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function setOutput(key, value, env = process.env) {
+  if (env.GITHUB_OUTPUT) {
+    appendCommandFile(env.GITHUB_OUTPUT, key, String(value));
+  }
+}
+
+/**
+ * @param {string} markdown
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function appendStepSummary(markdown, env = process.env) {
+  if (env.GITHUB_STEP_SUMMARY) {
+    appendFileSync(env.GITHUB_STEP_SUMMARY, `${markdown}\n`, "utf8");
+  }
+}
+
+/**
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function buildOwnerId(env = process.env) {
+  const rawRun = (env.GITHUB_RUN_ID || String(Date.now())).replace(/[^0-9]/g, "");
+  const runDigits = (rawRun || "1").slice(0, 18);
+  const rawAttempt = (env.GITHUB_RUN_ATTEMPT || "1").replace(/[^0-9]/g, "");
+  const attemptDigits = (rawAttempt || "1").slice(0, 3);
+  const nonce = randomBytes(4).toString("hex");
+  return `ci-${runDigits}-${attemptDigits}-${nonce}`;
+}
+
+/**
+ * @param {string} ownerId
+ * @param {string} [baseTmp]
+ */
+export function localCleanupManifestPath(ownerId, baseTmp = tmpdir()) {
+  return join(baseTmp, `cb-cleanup-${ownerId}.json`);
+}
+
+/**
+ * @param {string} socketPath
+ * @param {string} verb
+ * @param {Record<string, unknown>} params
+ * @param {string} idempotencyKey
+ * @param {number} [timeoutMs]
+ * @returns {Promise<Record<string, any>>}
+ */
+export function udsBrokerRpc(socketPath, verb, params, idempotencyKey, timeoutMs = 430_000) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let buffer = "";
+    const client = createConnection(socketPath);
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      client.destroy();
+      rejectPromise(new BurstError("BROKER_TIMEOUT", `${verb} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    const finish = (/** @type {Error | null} */ err, /** @type {Record<string, any> | null} */ res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      client.destroy();
+      if (err) rejectPromise(err);
+      else resolvePromise(res ?? { ok: false, code: "EMPTY_RESPONSE" });
+    };
+
+    client.on("error", err => {
+      finish(new BurstError("BROKER_CONNECT_ERROR", err.message), null);
+    });
+
+    client.on("connect", () => {
+      const payload = JSON.stringify({ v: 1, verb, idempotencyKey, params }) + "\n";
+      client.write(payload);
+    });
+
+    client.on("data", chunk => {
+      buffer += chunk.toString("utf8");
+      const nl = buffer.indexOf("\n");
+      if (nl !== -1) {
+        const line = buffer.slice(0, nl).trim();
+        try {
+          finish(null, JSON.parse(line));
+        } catch (err) {
+          finish(new BurstError("BROKER_INVALID_JSON", String(err)), null);
+        }
+      }
+    });
+
+    client.on("end", () => {
+      if (!settled) {
+        const line = buffer.trim();
+        if (line) {
+          try {
+            finish(null, JSON.parse(line));
+            return;
+          } catch {
+            // fall through
+          }
+        }
+        finish(new BurstError("BROKER_EOF", "Socket closed before response newline"), null);
+      }
+    });
+  });
+}
+
+/**
+ * @param {string} cmd
+ * @param {string[]} args
+ * @param {{ cwd?: string; env?: NodeJS.ProcessEnv; stdinBytes?: Buffer | null; activeProcs?: Set<import("node:child_process").ChildProcess>; timeoutMs?: number }} [opts]
+ * @returns {Promise<{ code: number; stdout: string; stderr: string }>}
+ */
+export function runSubprocess(cmd, args, opts = {}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(cmd, args, {
+      cwd: opts.cwd,
+      env: opts.env ?? process.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    opts.activeProcs?.add(child);
+    /** @type {Buffer[]} */
+    const outChunks = [];
+    /** @type {Buffer[]} */
+    const errChunks = [];
+    let timer = null;
+    if (opts.timeoutMs && opts.timeoutMs > 0) {
+      timer = setTimeout(() => {
+        child.kill("SIGTERM");
+      }, opts.timeoutMs);
+    }
+    child.stdout.on("data", c => outChunks.push(Buffer.from(c)));
+    child.stderr.on("data", c => errChunks.push(Buffer.from(c)));
+    child.on("error", err => {
+      if (timer) clearTimeout(timer);
+      opts.activeProcs?.delete(child);
+      rejectPromise(err);
+    });
+    child.on("close", code => {
+      if (timer) clearTimeout(timer);
+      opts.activeProcs?.delete(child);
+      resolvePromise({
+        code: code ?? 1,
+        stdout: Buffer.concat(outChunks).toString("utf8"),
+        stderr: Buffer.concat(errChunks).toString("utf8"),
+      });
+    });
+    if (opts.stdinBytes && opts.stdinBytes.length > 0) {
+      child.stdin.end(opts.stdinBytes);
+    } else {
+      child.stdin.end();
+    }
+  });
+}
+
+/**
+ * @param {string} text
+ */
+function parseLastJsonObject(text) {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const lines = trimmed.split(/\r?\n/).reverse();
+    for (const line of lines) {
+      const s = line.trim();
+      if (!s) continue;
+      try {
+        return JSON.parse(s);
+      } catch {
+        continue;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * @param {{ brokerSocket?: string; cursorUseBin?: string; env?: NodeJS.ProcessEnv; activeProcs?: Set<import("node:child_process").ChildProcess> }} opts
+ */
+export function createPoolProvider(opts = {}) {
+  const env = opts.env ?? process.env;
+  const candidateSock = (opts.brokerSocket || env.CURSOR_USE_BROKER_SOCK || "").trim();
+  if (candidateSock && existsSync(candidateSock)) {
+    return {
+      mode: /** @type {const} */ ("uds-broker"),
+      socketPath: candidateSock,
+      /** @param {string} envName */
+      async status(envName) {
+        const key = `st-${Date.now()}-${randomBytes(3).toString("hex")}`;
+        const res = await udsBrokerRpc(candidateSock, "vm_pool.status", {}, key, 15_000);
+        if (!res.ok) {
+          return { hotIdleCount: 0, availableQuota: 8 };
+        }
+        const slots = Array.isArray(res.slots) ? res.slots : [];
+        const hotIdleCount = slots.filter(
+          s => s && s.env === envName && (s.state === "hot-idle" || s.state === "HOT_IDLE")
+        ).length;
+        const quota = res.ciQuota || {};
+        const avail =
+          envName === "env-macos" && typeof quota.availableMacosSlots === "number"
+            ? quota.availableMacosSlots
+            : typeof quota.availableSlots === "number"
+              ? quota.availableSlots
+              : 12;
+        return { hotIdleCount, availableQuota: Math.max(0, avail) };
+      },
+      /**
+       * @param {{ envName: string; count: number; ttlSec: number; keepWarm: string; priority: string; ownerId: string; requestId: string; allowPartial: boolean; runnerPid?: number }} req
+       */
+      async acquire(req) {
+        const params = {
+          env: req.envName,
+          count: req.count,
+          ttlSec: req.ttlSec,
+          keepWarm: req.keepWarm,
+          priority: req.priority,
+          ownerId: req.ownerId,
+          requestId: req.requestId,
+          allowPartial: req.allowPartial,
+          ...(req.runnerPid ? { runnerPid: req.runnerPid } : {}),
+        };
+        const res = await udsBrokerRpc(candidateSock, "vm_pool.acquire", params, req.requestId, 430_000);
+        if (!res.ok) {
+          throw new BurstError(String(res.code || "POOL_ACQUIRE_FAILED"), res.detail);
+        }
+        const slots = Array.isArray(res.slots)
+          ? res.slots
+          : Array.isArray(res.data?.slots)
+            ? res.data.slots
+            : [];
+        return slots.map((/** @type {any} */ s) => ({
+          slotId: String(s.slotId || ""),
+          leaseId: String(s.leaseId || ""),
+          vmName: String(s.vmName || s.slotId || "vm"),
+          envName: String(s.envName || req.envName),
+          host: String(s.tailscaleHost || s.host || ""),
+          sshUser: String(s.sshUser || (req.envName === "env-macos" ? "lume" : "ubuntu")),
+        }));
+      },
+      /** @param {{ leaseId: string; ttlSec: number }} req */
+      async renew(req) {
+        const key = `ren-${req.leaseId.slice(0, 24)}-${Date.now()}`;
+        const res = await udsBrokerRpc(
+          candidateSock,
+          "vm_pool.renew",
+          { leaseId: req.leaseId, ttlSec: req.ttlSec },
+          key,
+          30_000
+        );
+        if (!res.ok) {
+          throw new BurstError(String(res.code || "POOL_RENEW_FAILED"), res.detail);
+        }
+        return res;
+      },
+      /** @param {{ leaseId: string; ownerId: string; keepWarm: string }} req */
+      async releaseLease(req) {
+        const key = `rel-l-${req.leaseId.slice(0, 24)}-${Date.now()}`;
+        return udsBrokerRpc(
+          candidateSock,
+          "vm_pool.release",
+          { leaseId: req.leaseId, ownerId: req.ownerId, keepWarm: req.keepWarm },
+          key,
+          45_000
+        );
+      },
+      /** @param {{ ownerId: string; keepWarm: string }} req */
+      async releaseOwner(req) {
+        const key = `rel-o-${req.ownerId.slice(0, 32)}-${Date.now()}`;
+        return udsBrokerRpc(
+          candidateSock,
+          "vm_pool.release",
+          { ownerId: req.ownerId, keepWarm: req.keepWarm },
+          key,
+          60_000
+        );
+      },
+    };
+  }
+
+  const bin = opts.cursorUseBin || env.CURSOR_USE_BIN || "cursor-use";
+  return {
+    mode: /** @type {const} */ ("direct-cli"),
+    socketPath: "",
+    /** @param {string} envName */
+    async status(envName) {
+      const res = await runSubprocess(bin, ["pool", "status", "--no-sync", "--json"], {
+        env,
+        activeProcs: opts.activeProcs,
+        timeoutMs: 15_000,
+      });
+      const doc = parseLastJsonObject(res.stdout);
+      const rawSlots = Array.isArray(doc?.data?.slots)
+        ? doc.data.slots
+        : Array.isArray(doc?.slots)
+          ? doc.slots
+          : [];
+      const hotIdleCount = rawSlots.filter(
+        (/** @type {any} */ s) =>
+          s &&
+          (s.envName === envName || s.env === envName) &&
+          ["HOT_IDLE", "IDLE_WARM", "hot-idle"].includes(String(s.state))
+      ).length;
+      return { hotIdleCount, availableQuota: 12 };
+    },
+    /**
+     * @param {{ envName: string; count: number; ttlSec: number; keepWarm: string; priority: string; ownerId: string; requestId: string; allowPartial: boolean }} req
+     */
+    async acquire(req) {
+      const minCount = req.allowPartial ? 1 : req.count;
+      const args = [
+        "pool",
+        "acquire",
+        "--env",
+        req.envName,
+        "--min",
+        String(minCount),
+        "--max",
+        String(req.count),
+        "--ttl",
+        String(req.ttlSec),
+        "--keep-warm",
+        req.keepWarm,
+        "--tier",
+        "cheap",
+        "--priority",
+        req.priority,
+        "--owner-id",
+        req.ownerId,
+        "--request-id",
+        req.requestId,
+        "--format",
+        "json",
+      ];
+      const res = await runSubprocess(bin, args, {
+        env,
+        activeProcs: opts.activeProcs,
+        timeoutMs: 430_000,
+      });
+      const doc = parseLastJsonObject(res.stdout);
+      if (res.code !== 0 || !doc || doc.ok === false) {
+        throw new BurstError(
+          String(doc?.code || doc?.error?.code || "CLI_POOL_ACQUIRE_FAILED"),
+          res.stderr.trim() || res.stdout.trim()
+        );
+      }
+      const slots = Array.isArray(doc?.data?.slots)
+        ? doc.data.slots
+        : Array.isArray(doc?.slots)
+          ? doc.slots
+          : [];
+      return slots.map((/** @type {any} */ s) => ({
+        slotId: String(s.slotId || ""),
+        leaseId: String(s.leaseId || ""),
+        vmName: String(s.vmName || s.slotId || "vm"),
+        envName: String(s.envName || req.envName),
+        host: String(s.tailscaleHost || s.host || ""),
+        sshUser: String(s.sshUser || (req.envName === "env-macos" ? "lume" : "ubuntu")),
+      }));
+    },
+    /** @param {{ leaseId: string; ttlSec: number }} req */
+    async renew(req) {
+      const res = await runSubprocess(
+        bin,
+        ["pool", "renew", "--lease-id", req.leaseId, "--ttl", String(req.ttlSec), "--json"],
+        { env, activeProcs: opts.activeProcs, timeoutMs: 30_000 }
+      );
+      if (res.code !== 0) {
+        throw new BurstError("CLI_POOL_RENEW_FAILED", res.stderr.trim());
+      }
+      return parseLastJsonObject(res.stdout) ?? { ok: true };
+    },
+    /** @param {{ leaseId: string; keepWarm: string }} req */
+    async releaseLease(req) {
+      await runSubprocess(
+        bin,
+        ["pool", "release", "--lease-id", req.leaseId, "--keep-warm", req.keepWarm, "--json"],
+        { env, activeProcs: opts.activeProcs, timeoutMs: 45_000 }
+      );
+      return { ok: true };
+    },
+    /** @param {{ ownerId: string; keepWarm: string }} req */
+    async releaseOwner(req) {
+      await runSubprocess(
+        bin,
+        ["pool", "release", "--owner-id", req.ownerId, "--keep-warm", req.keepWarm, "--json"],
+        { env, activeProcs: opts.activeProcs, timeoutMs: 60_000 }
+      );
+      return { ok: true };
+    },
+  };
+}
+
+/**
+ * @param {string} pattern
+ * @returns {RegExp}
+ */
+export function globToRegExp(pattern) {
+  const norm = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
+  let re = "^";
+  for (let i = 0; i < norm.length; i++) {
+    const ch = norm[i];
+    if (ch === "*") {
+      if (norm[i + 1] === "*") {
+        if (norm[i + 2] === "/") {
+          re += "(?:.+/)?";
+          i += 2;
+        } else {
+          re += ".*";
+          i += 1;
+        }
+      } else {
+        re += "[^/]*";
+      }
+    } else if (ch === "?") {
+      re += "[^/]";
+    } else if ("+.^$|()[]{}".includes(ch ?? "")) {
+      re += `\\${ch}`;
+    } else {
+      re += ch;
+    }
+  }
+  re += "$";
+  return new RegExp(re);
+}
+
+/**
+ * @param {string} rootDir
+ * @returns {string[]}
+ */
+function walkRelativeFiles(rootDir) {
+  /** @type {string[]} */
+  const out = [];
+  /** @param {string} dir */
+  function visit(dir) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === ".git" || entry.name === "node_modules") continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        visit(full);
+      } else if (entry.isFile()) {
+        const rel = relative(rootDir, full).split(sep).join(posix.sep);
+        out.push(rel);
+      }
+    }
+  }
+  visit(rootDir);
+  return out.sort();
+}
+
+/**
+ * @param {{ workDir: string; discoverCmd?: string; shardGlobs?: string; env?: NodeJS.ProcessEnv }} opts
+ * @returns {Promise<string[]>}
+ */
+export async function discoverShardItems(opts) {
+  if (opts.discoverCmd && opts.discoverCmd.trim()) {
+    const res = await runSubprocess("/bin/bash", ["-eo", "pipefail", "-c", opts.discoverCmd], {
+      cwd: opts.workDir,
+      env: opts.env,
+      timeoutMs: 60_000,
+    });
+    if (res.code !== 0) {
+      throw new BurstError("DISCOVER_FAILED", res.stderr.trim() || `exit ${res.code}`);
+    }
+    const seen = new Set();
+    /** @type {string[]} */
+    const items = [];
+    for (const line of res.stdout.split(/\r?\n/)) {
+      const s = line.trim();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        items.push(s);
+      }
+    }
+    if (items.length === 0) {
+      throw new BurstError("NO_SHARD_ITEMS", "discover-cmd returned 0 items");
+    }
+    return items;
+  }
+
+  const rawPatterns = (opts.shardGlobs || "")
+    .split(/[\r\n\s]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  if (rawPatterns.length === 0) {
+    throw new BurstError("MISSING_DISCOVERY", "Either discover-cmd or shard-globs must be provided");
+  }
+  const positives = rawPatterns.filter(p => !p.startsWith("!")).map(globToRegExp);
+  const negatives = rawPatterns.filter(p => p.startsWith("!")).map(p => globToRegExp(p.slice(1)));
+  const allFiles = walkRelativeFiles(opts.workDir);
+  const matched = allFiles.filter(
+    f => positives.some(rx => rx.test(f)) && !negatives.some(rx => rx.test(f))
+  );
+  if (matched.length === 0) {
+    throw new BurstError("NO_SHARD_ITEMS", `No files matched shard-globs: ${rawPatterns.join(", ")}`);
+  }
+  return matched;
+}
+
+/**
+ * @param {string} timingsPath
+ * @returns {{ items: Record<string, number>; prepSec?: number }}
+ */
+export function loadTimingsLedger(timingsPath) {
+  try {
+    if (!existsSync(timingsPath)) return { items: {} };
+    const doc = JSON.parse(readFileSync(timingsPath, "utf8"));
+    if (doc && typeof doc === "object" && doc.items && typeof doc.items === "object") {
+      /** @type {Record<string, number>} */
+      const clean = {};
+      for (const [k, v] of Object.entries(doc.items)) {
+        if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+          clean[k] = v;
+        }
+      }
+      const prepSec =
+        typeof doc.prepSec === "number" && Number.isFinite(doc.prepSec) && doc.prepSec >= 0
+          ? doc.prepSec
+          : undefined;
+      return { items: clean, ...(prepSec !== undefined ? { prepSec } : {}) };
+    }
+  } catch {
+    // ignore corrupt cache
+  }
+  return { items: {} };
+}
+
+/**
+ * @param {string} timingsPath
+ * @param {{ items: Record<string, number>; prepSec?: number }} prev
+ * @param {Record<string, number>} observedItems
+ * @param {number | undefined} observedPrepSec
+ * @param {number} [alpha]
+ */
+export function saveTimingsLedger(timingsPath, prev, observedItems, observedPrepSec, alpha = 0.35) {
+  const merged = { ...prev.items };
+  for (const [item, obs] of Object.entries(observedItems)) {
+    if (!Number.isFinite(obs) || obs <= 0) continue;
+    const old = merged[item];
+    const next = old !== undefined ? alpha * obs + (1 - alpha) * old : obs;
+    merged[item] = Math.max(0.05, Number(next.toFixed(3)));
+  }
+  let prepSec = prev.prepSec;
+  if (observedPrepSec !== undefined && Number.isFinite(observedPrepSec) && observedPrepSec >= 0) {
+    prepSec =
+      prepSec !== undefined
+        ? Number((alpha * observedPrepSec + (1 - alpha) * prepSec).toFixed(2))
+        : Number(observedPrepSec.toFixed(2));
+  }
+  mkdirSync(dirname(timingsPath), { recursive: true });
+  writeFileSync(
+    timingsPath,
+    JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), prepSec, items: merged }, null, 2) + "\n",
+    "utf8"
+  );
+}
+
+/**
+ * @param {{
+ *   items: string[];
+ *   timings: { items: Record<string, number>; prepSec?: number };
+ *   batchTargetSec: number;
+ *   batchMaxItems: number;
+ *   sharding: string;
+ *   minVms: number;
+ *   maxVms: number;
+ *   targetDurationSec: number;
+ *   hotIdleCount: number;
+ *   availableQuota: number;
+ *   coldBurstPolicy: string;
+ *   hasPrepareCmd: boolean;
+ * }} cfg
+ */
+export function planAdaptiveBurst(cfg) {
+  const knownVals = Object.values(cfg.timings.items)
+    .filter(v => Number.isFinite(v) && v > 0)
+    .sort((a, b) => a - b);
+  const defaultEst =
+    knownVals.length > 0
+      ? knownVals[Math.min(knownVals.length - 1, Math.floor(knownVals.length * 0.75))] ?? 2.5
+      : 2.5;
+
+  const weighted = cfg.items.map(item => ({
+    item,
+    estSec: Math.max(0.05, cfg.timings.items[item] ?? defaultEst),
+  }));
+  // LPT: Longest Processing Time first
+  weighted.sort((a, b) => b.estSec - a.estSec || a.item.localeCompare(b.item));
+
+  const totalWorkSec = weighted.reduce((acc, x) => acc + x.estSec, 0);
+  const maxItemSec = weighted[0]?.estSec ?? 0;
+
+  /** @type {Array<{ id: number; items: string[]; estSec: number; itemWeights: number[]; retries: number }>} */
+  const batches = [];
+  const maxPerBatch = Math.max(1, cfg.batchMaxItems);
+  const targetBatch = Math.max(0.5, cfg.batchTargetSec);
+
+  for (const entry of weighted) {
+    const last = batches[batches.length - 1];
+    if (
+      last &&
+      last.items.length < maxPerBatch &&
+      last.estSec + entry.estSec <= targetBatch
+    ) {
+      last.items.push(entry.item);
+      last.itemWeights.push(entry.estSec);
+      last.estSec += entry.estSec;
+    } else {
+      batches.push({
+        id: batches.length + 1,
+        items: [entry.item],
+        itemWeights: [entry.estSec],
+        estSec: entry.estSec,
+        retries: 0,
+      });
+    }
+  }
+
+  const quotaFloor = Math.max(1, cfg.availableQuota);
+  const cap = Math.max(1, Math.min(cfg.maxVms, quotaFloor, batches.length));
+  const minReq = Math.max(1, Math.min(cfg.minVms, cap));
+
+  if (cfg.sharding !== "auto") {
+    const explicit = Math.max(minReq, Math.min(cap, Number.parseInt(cfg.sharding, 10) || 1));
+    if (cfg.coldBurstPolicy === "two-wave" && cfg.hotIdleCount > 0 && explicit > cfg.hotIdleCount) {
+      return {
+        batches,
+        totalWorkSec,
+        maxItemSec,
+        desiredTotalVms: explicit,
+        wave1Count: cfg.hotIdleCount,
+        wave2Count: explicit - cfg.hotIdleCount,
+      };
+    }
+    const clamped =
+      cfg.coldBurstPolicy === "warm-only" && cfg.hotIdleCount > 0
+        ? Math.min(explicit, cfg.hotIdleCount)
+        : explicit;
+    return {
+      batches,
+      totalWorkSec,
+      maxItemSec,
+      desiredTotalVms: clamped,
+      wave1Count: clamped,
+      wave2Count: 0,
+    };
+  }
+
+  // Adaptive SLA sizing
+  if (totalWorkSec <= 25 || batches.length <= 1) {
+    return {
+      batches,
+      totalWorkSec,
+      maxItemSec,
+      desiredTotalVms: minReq,
+      wave1Count: minReq,
+      wave2Count: 0,
+    };
+  }
+
+  const cPrep = cfg.hasPrepareCmd ? (cfg.timings.prepSec ?? 10) : 1;
+  const cWarm = 4;
+  const cCold = 35;
+  const minColdGainSec = 20;
+
+  const denomUnit = Math.max(maxItemSec, Math.min(targetBatch, totalWorkSec));
+  const kEff = Math.max(minReq, Math.min(cap, Math.ceil(totalWorkSec / Math.max(1, denomUnit))));
+  const effectiveBudget = Math.max(15, cfg.targetDurationSec - cPrep - cWarm);
+  const kSla = Math.max(minReq, Math.min(kEff, Math.ceil(totalWorkSec / effectiveBudget)));
+
+  if (cfg.coldBurstPolicy === "eager") {
+    return {
+      batches,
+      totalWorkSec,
+      maxItemSec,
+      desiredTotalVms: kSla,
+      wave1Count: kSla,
+      wave2Count: 0,
+    };
+  }
+
+  if (cfg.hotIdleCount <= 0) {
+    const coldOnly = cfg.coldBurstPolicy === "warm-only" ? minReq : kSla;
+    return {
+      batches,
+      totalWorkSec,
+      maxItemSec,
+      desiredTotalVms: coldOnly,
+      wave1Count: coldOnly,
+      wave2Count: 0,
+    };
+  }
+
+  const k1 = Math.max(minReq, Math.min(kSla, cfg.hotIdleCount, cap));
+  if (cfg.coldBurstPolicy === "warm-only" || kSla <= k1) {
+    return {
+      batches,
+      totalWorkSec,
+      maxItemSec,
+      desiredTotalVms: k1,
+      wave1Count: k1,
+      wave2Count: 0,
+    };
+  }
+
+  const tWarmOnly = cPrep + cWarm + Math.max(maxItemSec, totalWorkSec / k1);
+  const headStartWork = k1 * Math.max(0, cCold - cPrep - cWarm);
+  const tTwoWave = cCold + cWarm + Math.max(0, totalWorkSec - headStartWork) / kSla;
+
+  if (tWarmOnly - tTwoWave >= minColdGainSec) {
+    return {
+      batches,
+      totalWorkSec,
+      maxItemSec,
+      desiredTotalVms: kSla,
+      wave1Count: k1,
+      wave2Count: kSla - k1,
+    };
+  }
+
+  return {
+    batches,
+    totalWorkSec,
+    maxItemSec,
+    desiredTotalVms: k1,
+    wave1Count: k1,
+    wave2Count: 0,
+  };
+}
+
+/**
+ * @param {string} str
+ */
+function shQuote(str) {
+  return `'${str.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * @param {string} ownerId
+ * @param {string} slotId
+ */
+export function muxSocketPath(ownerId, slotId) {
+  const digest = createHash("sha1").update(`${ownerId}:${slotId}`).digest("hex").slice(0, 14);
+  return `/tmp/cb-${digest}`;
+}
+
+/**
+ * @param {string} muxPath
+ * @param {string} knownHostsPath
+ */
+function buildSshArgs(muxPath, knownHostsPath) {
+  return [
+    "-F",
+    "/dev/null",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "StrictHostKeyChecking=accept-new",
+    "-o",
+    `UserKnownHostsFile=${knownHostsPath}`,
+    "-o",
+    "IdentityAgent=none",
+    "-o",
+    "PasswordAuthentication=no",
+    "-o",
+    "KbdInteractiveAuthentication=no",
+    "-o",
+    "ConnectTimeout=15",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+    "-o",
+    "ControlMaster=auto",
+    "-o",
+    "ControlPersist=120s",
+    "-o",
+    `ControlPath=${muxPath}`,
+  ];
+}
+
+/**
+ * @param {{
+ *   ownerId: string;
+ *   brokerSocket?: string;
+ *   cursorUseBin?: string;
+ *   keepWarm: string;
+ *   tempPaths?: string[];
+ *   muxTargets?: Array<{ muxPath: string; target: string }>;
+ *   sshBin?: string;
+ *   env?: NodeJS.ProcessEnv;
+ * }} manifest
+ */
+export async function performZeroOrphanCleanup(manifest) {
+  const sshBin = manifest.sshBin || manifest.env?.CURSOR_BURST_SSH_BIN || "ssh";
+  if (Array.isArray(manifest.muxTargets)) {
+    await Promise.all(
+      manifest.muxTargets.map(async m => {
+        if (existsSync(m.muxPath)) {
+          try {
+            await runSubprocess(sshBin, ["-o", `ControlPath=${m.muxPath}`, "-O", "exit", m.target], {
+              env: manifest.env,
+              timeoutMs: 3_000,
+            });
+          } catch {
+            // ignore mux close errors
+          }
+          rmSync(m.muxPath, { force: true });
+        }
+      })
+    );
+  }
+  if (manifest.ownerId) {
+    const provider = createPoolProvider({
+      brokerSocket: manifest.brokerSocket,
+      cursorUseBin: manifest.cursorUseBin,
+      env: manifest.env,
+    });
+    try {
+      await provider.releaseOwner({
+        ownerId: manifest.ownerId,
+        keepWarm: manifest.keepWarm || "15m",
+      });
+    } catch (err) {
+      process.stderr.write(`[cursor-burst] warning: releaseOwner(${manifest.ownerId}) failed: ${String(err)}\n`);
+    }
+  }
+  if (Array.isArray(manifest.tempPaths)) {
+    for (const p of manifest.tempPaths) {
+      if (p) rmSync(p, { recursive: true, force: true });
+    }
+  }
+}
+
+/**
+ * @param {{ env?: NodeJS.ProcessEnv; baseTmp?: string }} [opts]
+ */
+export async function executeBurstAction(opts = {}) {
+  const env = opts.env ?? process.env;
+  const baseTmp = opts.baseTmp ?? tmpdir();
+  const startedMs = Date.now();
+
+  const envName = getInput("env", "env-linux", env);
+  const relWorkDir = getInput("working-directory", ".", env);
+  const ghWorkspace = env.GITHUB_WORKSPACE || process.cwd();
+  const workDir = resolve(ghWorkspace, relWorkDir);
+  const discoverCmd = getInput("discover-cmd", "", env);
+  const shardGlobs = getInput("shard-globs", "", env);
+  const prepareCmd = getInput("prepare-cmd", "", env);
+  const shardCmd = getInput("shard-cmd", "", env);
+  const finalizeCmd = getInput("finalize-cmd", "", env);
+  const batchTargetSec = Number.parseFloat(getInput("batch-target-sec", "8", env)) || 8;
+  const batchMaxItems = Number.parseInt(getInput("batch-max-items", "16", env), 10) || 16;
+  const sharding = getInput("sharding", "auto", env);
+  const maxVms = Math.max(1, Number.parseInt(getInput("max-vms", "8", env), 10) || 8);
+  const minVms = Math.max(1, Number.parseInt(getInput("min-vms", "1", env), 10) || 1);
+  const targetDurationSec = Number.parseFloat(getInput("target-duration-sec", "90", env)) || 90;
+  const coldBurstPolicy = getInput("cold-burst-policy", "two-wave", env);
+  const priority = getInput("priority", "normal", env);
+  const keepWarm = getInput("keep-warm", "15m", env);
+  const syncExcludesRaw = getInput("sync-excludes", ".turbo\nnode_modules/.cache", env);
+  const collectGlobsRaw = getInput("collect-globs", "", env);
+  const timingsRel = getInput("timings-file", ".cache/cursor-burst/timings.json", env);
+  const failFast = getInput("fail-fast", "false", env).toLowerCase() === "true";
+  const explicitBrokerSock = getInput("broker-socket", "", env);
+
+  if (!shardCmd) {
+    throw new BurstError("MISSING_SHARD_CMD", "Input 'shard-cmd' is required");
+  }
+
+  const sshBin = env.CURSOR_BURST_SSH_BIN || "ssh";
+  const leaseTtlSec = Number.parseInt(env.CURSOR_BURST_LEASE_TTL_SEC || "180", 10) || 180;
+  const heartbeatMs = Number.parseInt(env.CURSOR_BURST_HEARTBEAT_MS || "45000", 10) || 45_000;
+
+  /** @type {Set<import("node:child_process").ChildProcess>} */
+  const activeProcs = new Set();
+  const provider = createPoolProvider({
+    brokerSocket: explicitBrokerSock,
+    env,
+    activeProcs,
+  });
+
+  // STEP 1: Pre-register ownerId in GITHUB_STATE & local manifest BEFORE any Broker RPC!
+  const ownerId = buildOwnerId(env);
+  const knownHostsPath = join(baseTmp, `cb-kh-${ownerId}`);
+  const srcArchivePath = join(baseTmp, `cb-src-${ownerId}.tar.gz`);
+  const prepArchivePath = join(baseTmp, `cb-prep-${ownerId}.tar.gz`);
+  const manifestFile = localCleanupManifestPath(ownerId, baseTmp);
+
+  /** @type {{ ownerId: string; brokerSocket: string; keepWarm: string; tempPaths: string[]; muxTargets: Array<{ muxPath: string; target: string }> }} */
+  const cleanupManifest = {
+    ownerId,
+    brokerSocket: provider.socketPath,
+    keepWarm,
+    tempPaths: [knownHostsPath, srcArchivePath, prepArchivePath, manifestFile],
+    muxTargets: [],
+  };
+  const persistManifest = () => {
+    writeFileSync(manifestFile, JSON.stringify(cleanupManifest), "utf8");
+  };
+  persistManifest();
+  saveState("BURST_OWNER_ID", ownerId, env);
+  saveState("BURST_MANIFEST_PATH", manifestFile, env);
+  saveState("BURST_CLEANUP_JSON", JSON.stringify(cleanupManifest), env);
+
+  let aborted = false;
+  let cleanedUp = false;
+  const teardownOnce = async () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    for (const child of activeProcs) {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+    }
+    await performZeroOrphanCleanup({ ...cleanupManifest, sshBin, env });
+  };
+
+  /** @param {NodeJS.Signals} sig */
+  const onSignal = sig => {
+    if (aborted) return;
+    aborted = true;
+    process.stderr.write(`\n[cursor-burst] received ${sig}; draining SSH children and tombstoning owner ${ownerId}...\n`);
+    void teardownOnce().finally(() => {
+      process.exit(sig === "SIGINT" ? 130 : 143);
+    });
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
+  /** @type {ReturnType<typeof setInterval> | null} */
+  let heartbeatTimer = null;
+  /** @type {Array<{ slotId: string; leaseId: string; vmName: string; envName: string; host: string; sshUser: string; muxPath: string; remoteDir: string; quarantined?: boolean; batchesRun: number; busySec: number }>} */
+  const leasedWorkers = [];
+
+  try {
+    const items = await discoverShardItems({ workDir, discoverCmd, shardGlobs, env });
+    const timingsPath = resolve(workDir, timingsRel);
+    const timings = loadTimingsLedger(timingsPath);
+    const poolStat = await provider.status(envName);
+
+    const plan = planAdaptiveBurst({
+      items,
+      timings,
+      batchTargetSec,
+      batchMaxItems,
+      sharding,
+      minVms,
+      maxVms,
+      targetDurationSec,
+      hotIdleCount: poolStat.hotIdleCount,
+      availableQuota: poolStat.availableQuota,
+      coldBurstPolicy,
+      hasPrepareCmd: Boolean(prepareCmd),
+    });
+
+    process.stdout.write(
+      `[cursor-burst] owner=${ownerId} provider=${provider.mode} items=${items.length} batches=${plan.batches.length} ` +
+        `estWork=${plan.totalWorkSec.toFixed(1)}s hotIdle=${poolStat.hotIdleCount} wave1=${plan.wave1Count} wave2=${plan.wave2Count}\n`
+    );
+
+    // Pack source archive locally while/before acquiring Wave-1
+    const excludes = syncExcludesRaw
+      .split(/\r?\n/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    const tarExcludeArgs = [
+      ...excludes.flatMap(pattern => ["--exclude", pattern]),
+      "--exclude",
+      "burst-artifacts",
+    ];
+
+    const packLocalPromise = runSubprocess(
+      "tar",
+      [...tarExcludeArgs, "-czf", srcArchivePath, "."],
+      {
+        cwd: workDir,
+        env: { ...env, COPYFILE_DISABLE: "1" },
+        activeProcs,
+        timeoutMs: 120_000,
+      }
+    ).then(res => {
+      if (res.code !== 0) {
+        throw new BurstError("PACK_WORKSPACE_FAILED", res.stderr.trim() || `tar exit ${res.code}`);
+      }
+    });
+
+    const registerWorker = (/** @type {{ slotId: string; leaseId: string; vmName: string; envName: string; host: string; sshUser: string }} */ s) => {
+      const muxPath = muxSocketPath(ownerId, s.slotId || s.leaseId);
+      const target = `${s.sshUser}@${s.host}`;
+      cleanupManifest.muxTargets.push({ muxPath, target });
+      persistManifest();
+      const worker = {
+        ...s,
+        muxPath,
+        remoteDir: `/tmp/cursor-burst/${ownerId}`,
+        quarantined: false,
+        batchesRun: 0,
+        busySec: 0,
+      };
+      leasedWorkers.push(worker);
+      return worker;
+    };
+
+    const [wave1Slots] = await Promise.all([
+      provider.acquire({
+        envName,
+        count: plan.wave1Count,
+        ttlSec: leaseTtlSec,
+        keepWarm,
+        priority,
+        ownerId,
+        requestId: `${ownerId}-w1`,
+        allowPartial: true,
+        runnerPid: process.pid,
+      }),
+      packLocalPromise,
+    ]);
+
+    if (wave1Slots.length === 0) {
+      throw new BurstError("EMPTY_POOL_ALLOCATION", "Wave-1 acquire returned 0 VM slots");
+    }
+    const wave1Workers = wave1Slots.map(registerWorker);
+    const warmHitVms = Math.min(wave1Workers.length, poolStat.hotIdleCount);
+
+    // Start sliding lease heartbeat loop
+    heartbeatTimer = setInterval(() => {
+      if (aborted) return;
+      for (const w of leasedWorkers) {
+        if (w.quarantined || !w.leaseId) continue;
+        void provider.renew({ leaseId: w.leaseId, ttlSec: leaseTtlSec }).catch(err => {
+          process.stderr.write(`[cursor-burst] renew warning (${w.vmName}): ${String(err)}\n`);
+        });
+      }
+    }, heartbeatMs);
+    if (typeof heartbeatTimer.unref === "function") heartbeatTimer.unref();
+
+    /**
+     * @param {typeof leasedWorkers[number]} w
+     * @param {string} remoteScript
+     * @param {Buffer | null} [stdinBytes]
+     * @param {number} [timeoutMs]
+     */
+    const sshExec = (w, remoteScript, stdinBytes = null, timeoutMs = 900_000) =>
+      runSubprocess(
+        sshBin,
+        [
+          ...buildSshArgs(w.muxPath, knownHostsPath),
+          `${w.sshUser}@${w.host}`,
+          `/bin/bash -eo pipefail -c ${shQuote(remoteScript)}`,
+        ],
+        { env, stdinBytes, activeProcs, timeoutMs }
+      );
+
+    /**
+     * @param {typeof leasedWorkers[number]} w
+     * @param {string} archiveFile
+     */
+    const syncArchiveToWorker = async (w, archiveFile) => {
+      const bytes = readFileSync(archiveFile);
+      const script = `rm -rf ${shQuote(w.remoteDir)} && mkdir -p ${shQuote(w.remoteDir)}/ws && tar -xzf - -C ${shQuote(w.remoteDir)}/ws`;
+      const res = await sshExec(w, script, bytes, 180_000);
+      if (res.code !== 0) {
+        throw new BurstError("WORKER_SYNC_FAILED", `${w.vmName}: ${res.stderr.trim() || res.stdout.trim()}`);
+      }
+    };
+
+    // Prepare on Slot-0 (if prepare-cmd specified), then snapshot prepared tree for peer workers
+    let broadcastArchive = srcArchivePath;
+    let observedPrepSec;
+    const slot0 = wave1Workers[0];
+    if (!slot0) throw new BurstError("NO_SLOT0", "Missing Slot-0 worker");
+
+    if (prepareCmd) {
+      const prepStart = Date.now();
+      process.stdout.write(`::group::[Prepare · ${slot0.vmName}] ${prepareCmd}\n`);
+      await syncArchiveToWorker(slot0, srcArchivePath);
+      const prepRes = await sshExec(
+        slot0,
+        `cd ${shQuote(slot0.remoteDir)}/ws && export CI=true && ${prepareCmd}`,
+        null,
+        1_200_000
+      );
+      process.stdout.write(prepRes.stdout);
+      if (prepRes.stderr) process.stderr.write(prepRes.stderr);
+      process.stdout.write("::endgroup::\n");
+      if (prepRes.code !== 0) {
+        throw new BurstError("PREPARE_CMD_FAILED", `prepare-cmd exited with code ${prepRes.code}`);
+      }
+      observedPrepSec = (Date.now() - prepStart) / 1000;
+    }
+
+    // Binary-safe archive pull from Slot-0 when prepareCmd ran and peer workers exist
+    if (prepareCmd && (wave1Workers.length > 1 || plan.wave2Count > 0)) {
+      const remoteExcludes = excludes.map(p => `--exclude=${shQuote(p)}`).join(" ");
+      await new Promise((resolvePull, rejectPull) => {
+        const outChunks = /** @type {Buffer[]} */ ([]);
+        const errChunks = /** @type {Buffer[]} */ ([]);
+        const child = spawn(
+          sshBin,
+          [
+            ...buildSshArgs(slot0.muxPath, knownHostsPath),
+            `${slot0.sshUser}@${slot0.host}`,
+            `cd ${shQuote(slot0.remoteDir)}/ws && COPYFILE_DISABLE=1 tar ${remoteExcludes} -czf - .`,
+          ],
+          { env, stdio: ["ignore", "pipe", "pipe"] }
+        );
+        activeProcs.add(child);
+        child.stdout.on("data", c => outChunks.push(Buffer.from(c)));
+        child.stderr.on("data", c => errChunks.push(Buffer.from(c)));
+        child.on("error", err => {
+          activeProcs.delete(child);
+          rejectPull(err);
+        });
+        child.on("close", code => {
+          activeProcs.delete(child);
+          if (code !== 0) {
+            rejectPull(new BurstError("PULL_PREPARED_ARCHIVE_FAILED", Buffer.concat(errChunks).toString("utf8")));
+          } else {
+            writeFileSync(prepArchivePath, Buffer.concat(outChunks));
+            broadcastArchive = prepArchivePath;
+            resolvePull(undefined);
+          }
+        });
+      });
+    }
+
+    // Sync Wave-1 workers (Slot-0 already synced if prepareCmd ran)
+    await Promise.all(
+      wave1Workers.map(async (w, idx) => {
+        if (idx === 0 && prepareCmd) return;
+        await syncArchiveToWorker(w, broadcastArchive);
+      })
+    );
+
+    // Shared Work-Stealing Queue
+    const queue = [...plan.batches];
+    /** @type {Record<string, number>} */
+    const observedItemSec = {};
+    /** @type {Array<{ batchId: number; vmName: string; code: number; items: string[]; output: string }>} */
+    const failures = [];
+    let serialCpuSec = 0;
+    let stopDispatch = false;
+
+    /**
+     * @param {typeof leasedWorkers[number]} w
+     * @param {number} workerIdx
+     */
+    const runWorkerLoop = async (w, workerIdx) => {
+      while (!aborted && !stopDispatch) {
+        const batch = queue.shift();
+        if (!batch) break;
+        const bStart = Date.now();
+        const itemPayload = Buffer.from(batch.items.join("\n") + "\n", "utf8");
+        const batchTmp = `${w.remoteDir}/tmp-b${batch.id}`;
+        const shardFile = `${batchTmp}/items.txt`;
+        const quotedItems = batch.items.map(shQuote).join(" ");
+        const remoteCmd = [
+          `mkdir -p ${shQuote(batchTmp)}`,
+          `cat > ${shQuote(shardFile)}`,
+          `cleanup_b() { rm -rf ${shQuote(batchTmp)} >/dev/null 2>&1 || true; }`,
+          `trap cleanup_b EXIT`,
+          `cd ${shQuote(w.remoteDir)}/ws`,
+          `export CI=true TMPDIR=${shQuote(batchTmp)} BURST_SHARD_FILE=${shQuote(shardFile)} BURST_WORKER_INDEX=${workerIdx} BURST_SLOT_ID=${shQuote(w.slotId)}`,
+          `export BURST_SHARD_ITEMS=${shQuote(batch.items.join(" "))}`,
+          `set -- ${quotedItems}`,
+          shardCmd,
+        ].join("\n");
+
+        const res = await sshExec(w, remoteCmd, itemPayload, 900_000);
+        const elapsedSec = Math.max(0.02, (Date.now() - bStart) / 1000);
+
+        if (!aborted && res.code === 255 && batch.retries < 1) {
+          w.quarantined = true;
+          batch.retries += 1;
+          queue.unshift(batch);
+          process.stderr.write(
+            `::warning::[cursor-burst] ${w.vmName} SSH transport disconnected (exit 255); quarantining slot and re-queuing shard #${batch.id}\n`
+          );
+          if (w.leaseId) {
+            void provider.releaseLease({ leaseId: w.leaseId, ownerId, keepWarm }).catch(() => {});
+          }
+          return;
+        }
+
+        w.batchesRun += 1;
+        w.busySec += elapsedSec;
+        serialCpuSec += elapsedSec;
+
+        const totalPriorWeight = batch.itemWeights.reduce((a, b) => a + b, 0) || batch.items.length;
+        batch.items.forEach((it, idx) => {
+          const share = (batch.itemWeights[idx] ?? 1) / totalPriorWeight;
+          observedItemSec[it] = elapsedSec * share;
+        });
+
+        const combinedOut = [res.stdout.trimEnd(), res.stderr.trimEnd()].filter(Boolean).join("\n");
+        if (res.code === 0) {
+          process.stdout.write(
+            `::group::[Shard #${batch.id} · ${w.vmName} · ${elapsedSec.toFixed(2)}s] ${batch.items.length} item(s) passed\n`
+          );
+          if (combinedOut) process.stdout.write(`${combinedOut}\n`);
+          process.stdout.write("::endgroup::\n");
+        } else {
+          failures.push({
+            batchId: batch.id,
+            vmName: w.vmName,
+            code: res.code,
+            items: batch.items,
+            output: combinedOut,
+          });
+          process.stderr.write(
+            `\n::error::[Shard #${batch.id} · ${w.vmName}] failed (exit ${res.code}) on: ${batch.items.join(", ")}\n`
+          );
+          if (combinedOut) process.stderr.write(`${combinedOut}\n`);
+          if (failFast) {
+            stopDispatch = true;
+          }
+        }
+      }
+    };
+
+    /** @type {Promise<void>[]} */
+    const workerPromises = wave1Workers.map((w, idx) => runWorkerLoop(w, idx));
+
+    // Async Wave-2 Cold-Burst Join: start acquiring immediately without blocking Wave-1!
+    let wave2Promise = Promise.resolve();
+    if (plan.wave2Count > 0) {
+      wave2Promise = (async () => {
+        try {
+          if (aborted || stopDispatch || queue.length === 0) return;
+          const wave2Slots = await provider.acquire({
+            envName,
+            count: plan.wave2Count,
+            ttlSec: leaseTtlSec,
+            keepWarm,
+            priority,
+            ownerId,
+            requestId: `${ownerId}-w2`,
+            allowPartial: true,
+            runnerPid: process.pid,
+          });
+          if (aborted || stopDispatch || queue.length === 0) return;
+          const wave2Workers = wave2Slots.map(registerWorker);
+          await Promise.all(
+            wave2Workers.map(async (w, offset) => {
+              if (aborted || stopDispatch || queue.length === 0) return;
+              try {
+                await syncArchiveToWorker(w, broadcastArchive);
+                await runWorkerLoop(w, wave1Workers.length + offset);
+              } catch (err) {
+                w.quarantined = true;
+                process.stderr.write(`[cursor-burst] Wave-2 worker ${w.vmName} skipped: ${String(err)}\n`);
+              }
+            })
+          );
+        } catch (err) {
+          process.stderr.write(`[cursor-burst] Wave-2 elastic expansion skipped: ${String(err)}\n`);
+        }
+      })();
+    }
+
+    await Promise.all([...workerPromises, wave2Promise]);
+
+    // Fallback recovery if ALL Wave-1 workers suffered SSH 255 disconnect while items remained
+    if (!aborted && !stopDispatch && queue.length > 0 && failures.length === 0) {
+      const rescueSlots = await provider.acquire({
+        envName,
+        count: 1,
+        ttlSec: leaseTtlSec,
+        keepWarm,
+        priority,
+        ownerId,
+        requestId: `${ownerId}-rescue`,
+        allowPartial: true,
+        runnerPid: process.pid,
+      });
+      if (rescueSlots[0]) {
+        const rw = registerWorker(rescueSlots[0]);
+        await syncArchiveToWorker(rw, broadcastArchive);
+        await runWorkerLoop(rw, leasedWorkers.length - 1);
+      }
+    }
+
+    // Optional finalize-cmd on healthy worker (prefer Slot-0)
+    if (!aborted && failures.length === 0 && finalizeCmd) {
+      const finalWorker = leasedWorkers.find(w => !w.quarantined) ?? slot0;
+      process.stdout.write(`::group::[Finalize · ${finalWorker.vmName}] ${finalizeCmd}\n`);
+      const finRes = await sshExec(
+        finalWorker,
+        `cd ${shQuote(finalWorker.remoteDir)}/ws && export CI=true && ${finalizeCmd}`,
+        null,
+        600_000
+      );
+      process.stdout.write(finRes.stdout);
+      if (finRes.stderr) process.stderr.write(finRes.stderr);
+      process.stdout.write("::endgroup::\n");
+      if (finRes.code !== 0) {
+        throw new BurstError("FINALIZE_CMD_FAILED", `finalize-cmd exited with code ${finRes.code}`);
+      }
+    }
+
+    // Optional artifact collection + clean remote ephemeral workspace on all healthy workers
+    const collectGlobs = collectGlobsRaw
+      .split(/\r?\n/)
+      .map(s => s.trim())
+      .filter(s => s.length > 0 && /^[A-Za-z0-9._/*?-]+$/.test(s) && !s.startsWith("/") && !s.includes(".."));
+
+    await Promise.all(
+      leasedWorkers
+        .filter(w => !w.quarantined)
+        .map(async w => {
+          if (collectGlobs.length > 0) {
+            const outDir = resolve(workDir, "burst-artifacts", w.slotId || w.vmName);
+            mkdirSync(outDir, { recursive: true });
+            const expr = collectGlobs.join(" ");
+            await new Promise(resolveCol => {
+              const chunks = /** @type {Buffer[]} */ ([]);
+              const child = spawn(
+                sshBin,
+                [
+                  ...buildSshArgs(w.muxPath, knownHostsPath),
+                  `${w.sshUser}@${w.host}`,
+                  `/bin/bash -c ${shQuote(`cd ${shQuote(w.remoteDir)}/ws && shopt -s nullglob globstar 2>/dev/null || true; files=(${expr}); if [ "\${#files[@]}" -gt 0 ]; then COPYFILE_DISABLE=1 tar -czf - "\${files[@]}"; fi`)}`,
+                ],
+                { env, stdio: ["ignore", "pipe", "ignore"] }
+              );
+              child.stdout.on("data", c => chunks.push(Buffer.from(c)));
+              child.on("close", async () => {
+                const buf = Buffer.concat(chunks);
+                if (buf.length > 0) {
+                  const tmpTar = join(outDir, ".collect.tar.gz");
+                  writeFileSync(tmpTar, buf);
+                  await runSubprocess("tar", ["-xzf", tmpTar, "-C", outDir], { env });
+                  rmSync(tmpTar, { force: true });
+                }
+                resolveCol(undefined);
+              });
+            });
+          }
+          await sshExec(w, `rm -rf ${shQuote(w.remoteDir)}`, null, 15_000).catch(() => {});
+        })
+    );
+
+    // Update EWMA timings ledger when run completed without failures
+    if (failures.length === 0 && Object.keys(observedItemSec).length > 0) {
+      saveTimingsLedger(timingsPath, timings, observedItemSec, observedPrepSec);
+    }
+
+    const wallClockSec = Math.max(0.1, (Date.now() - startedMs) / 1000);
+    const effectiveSerial = serialCpuSec + (observedPrepSec ?? 0);
+    const speedup = effectiveSerial / wallClockSec;
+
+    setOutput("owner-id", ownerId, env);
+    setOutput("provider-mode", provider.mode, env);
+    setOutput("leased-vms", leasedWorkers.length, env);
+    setOutput("warm-hit-vms", warmHitVms, env);
+    setOutput("shard-items-count", items.length, env);
+    setOutput("serial-cpu-sec", effectiveSerial.toFixed(2), env);
+    setOutput("wall-clock-sec", wallClockSec.toFixed(2), env);
+    setOutput("speedup-factor", speedup.toFixed(2), env);
+
+    const summaryRows = leasedWorkers
+      .map(
+        w =>
+          `| \`${w.vmName}\` | \`${w.envName}\` | ${w.batchesRun} | ${w.busySec.toFixed(1)}s | ${w.quarantined ? "Quarantined (SSH 255)" : "Released Warm"} |`
+      )
+      .join("\n");
+
+    appendStepSummary(
+      [
+        `### Cursor Burst CI Summary (${failures.length === 0 ? "Passed" : "Failed"})`,
+        "",
+        `- **Provider**: \`${provider.mode}\` · **Owner**: \`${ownerId}\` · **VMs Leased**: **${leasedWorkers.length}** (${warmHitVms} warm hit)`,
+        `- **Items / Micro-Batches**: **${items.length}** items across **${plan.batches.length}** batches`,
+        `- **Cumulative Compute vs. Wall Clock**: **${effectiveSerial.toFixed(1)}s** -> **${wallClockSec.toFixed(1)}s** (**${speedup.toFixed(2)}x** effective speedup)`,
+        "",
+        "| Worker VM | Environment | Batches Executed | Busy Compute | Final State |",
+        "| :--- | :--- | ---: | ---: | :--- |",
+        summaryRows,
+      ].join("\n"),
+      env
+    );
+
+    if (failures.length > 0) {
+      throw new BurstError(
+        "SHARD_EXECUTION_FAILED",
+        `${failures.length} micro-batch(es) failed across ${items.length} shard items`
+      );
+    }
+
+    return {
+      ownerId,
+      providerMode: provider.mode,
+      leasedVms: leasedWorkers.length,
+      warmHitVms,
+      itemsCount: items.length,
+      wallClockSec,
+      serialCpuSec: effectiveSerial,
+    };
+  } finally {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    await teardownOnce();
+  }
+}
+
+/**
+ * @param {{ env?: NodeJS.ProcessEnv }} [opts]
+ */
+export async function executePostCleanup(opts = {}) {
+  const env = opts.env ?? process.env;
+  const manifestPath = getState("BURST_MANIFEST_PATH", env);
+  const rawJson = getState("BURST_CLEANUP_JSON", env);
+  const ownerId = getState("BURST_OWNER_ID", env);
+
+  let manifest = null;
+  if (manifestPath && existsSync(manifestPath)) {
+    try {
+      manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    } catch {
+      // fallback to state JSON
+    }
+  }
+  if (!manifest && rawJson) {
+    try {
+      manifest = JSON.parse(rawJson);
+    } catch {
+      // fallback to bare ownerId
+    }
+  }
+  if (!manifest && ownerId) {
+    manifest = {
+      ownerId,
+      brokerSocket: getInput("broker-socket", "", env) || env.CURSOR_USE_BROKER_SOCK || "",
+      keepWarm: getInput("keep-warm", "15m", env),
+      tempPaths: manifestPath ? [manifestPath] : [],
+      muxTargets: [],
+    };
+  }
+  if (!manifest || !manifest.ownerId) {
+    return { skipped: true };
+  }
+  await performZeroOrphanCleanup({ ...manifest, env });
+  return { skipped: false, ownerId: manifest.ownerId };
+}

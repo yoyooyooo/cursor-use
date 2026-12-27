@@ -1,0 +1,365 @@
+import { describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  buildOwnerId,
+  executeBurstAction,
+  executePostCleanup,
+  getInput,
+  planAdaptiveBurst,
+} from "../actions/burst/lib.mjs";
+
+function parseGitHubCommandFile(filePath: string): Record<string, string> {
+  if (!existsSync(filePath)) return {};
+  const text = readFileSync(filePath, "utf8");
+  const out: Record<string, string> = {};
+  const lines = text.split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i] ?? "";
+    const match = line.match(/^([^<]+)<<(ghadelim_[a-f0-9]+)$/);
+    if (!match) {
+      i += 1;
+      continue;
+    }
+    const key = match[1]!;
+    const delim = match[2]!;
+    i += 1;
+    const buf: string[] = [];
+    while (i < lines.length && lines[i] !== delim) {
+      buf.push(lines[i]!);
+      i += 1;
+    }
+    out[key] = buf.join("\n");
+    i += 1;
+  }
+  return out;
+}
+
+describe("cursor-use/actions/burst", () => {
+  test("getInput resolves hyphenated and underscored GitHub Actions inputs", () => {
+    expect(getInput("shard-cmd", "", { "INPUT_SHARD-CMD": " bun test " })).toBe("bun test");
+    expect(getInput("shard-cmd", "", { INPUT_SHARD_CMD: "pytest" })).toBe("pytest");
+    expect(getInput("max-vms", "8", {})).toBe("8");
+    expect(buildOwnerId({ GITHUB_RUN_ID: "987654321", GITHUB_RUN_ATTEMPT: "2" })).toMatch(
+      /^ci-987654321-2-[0-9a-f]{8}$/
+    );
+  });
+
+  test("planAdaptiveBurst enforces small-workload floor, cold-boot hysteresis, and two-wave split", () => {
+    // 1) Small PR <= 25s -> 1 warm VM
+    const small = planAdaptiveBurst({
+      items: ["a.test.ts", "b.test.ts", "c.test.ts"],
+      timings: { items: { "a.test.ts": 5, "b.test.ts": 4, "c.test.ts": 3 } },
+      batchTargetSec: 6,
+      batchMaxItems: 4,
+      sharding: "auto",
+      minVms: 1,
+      maxVms: 8,
+      targetDurationSec: 90,
+      hotIdleCount: 4,
+      availableQuota: 12,
+      coldBurstPolicy: "two-wave",
+      hasPrepareCmd: true,
+    });
+    expect(small.wave1Count).toBe(1);
+    expect(small.wave2Count).toBe(0);
+
+    // 2) Medium suite (210s across 30 items, 3 warm VMs) -> stays at 3 warm VMs (cold boot wouldn't save >= 20s)
+    const medItems = Array.from({ length: 30 }, (_, i) => `t${i}.test.ts`);
+    const medTimings = Object.fromEntries(medItems.map(k => [k, 7]));
+    const medium = planAdaptiveBurst({
+      items: medItems,
+      timings: { items: medTimings, prepSec: 10 },
+      batchTargetSec: 8,
+      batchMaxItems: 4,
+      sharding: "auto",
+      minVms: 1,
+      maxVms: 10,
+      targetDurationSec: 90,
+      hotIdleCount: 3,
+      availableQuota: 12,
+      coldBurstPolicy: "two-wave",
+      hasPrepareCmd: true,
+    });
+    expect(medium.wave1Count).toBe(3);
+    expect(medium.wave2Count).toBe(0);
+
+    // 3) Heavy suite (960s across 120 items, 3 warm VMs) -> Wave-1 starts 3 warm VMs, Wave-2 bursts 7 cold VMs
+    const heavyItems = Array.from({ length: 120 }, (_, i) => `h${i}.test.ts`);
+    const heavyTimings = Object.fromEntries(heavyItems.map(k => [k, 8]));
+    const heavy = planAdaptiveBurst({
+      items: heavyItems,
+      timings: { items: heavyTimings, prepSec: 10 },
+      batchTargetSec: 8,
+      batchMaxItems: 4,
+      sharding: "auto",
+      minVms: 1,
+      maxVms: 10,
+      targetDurationSec: 90,
+      hotIdleCount: 3,
+      availableQuota: 12,
+      coldBurstPolicy: "two-wave",
+      hasPrepareCmd: true,
+    });
+    expect(heavy.wave1Count).toBe(3);
+    expect(heavy.wave2Count).toBe(7);
+  });
+
+  test("end-to-end UDS broker work-stealing, Slot-0 prepare broadcast, SSH 255 failover, and artifact collection", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "cb-e2e-"));
+    const sockPath = join("/tmp", `cb-twin-${process.pid}-${Date.now()}.sock`);
+    const brokerCalls: Array<{ verb: string; params: Record<string, unknown> }> = [];
+
+    const server = createServer(conn => {
+      let buf = "";
+      conn.on("data", chunk => {
+        buf += chunk.toString("utf8");
+        const idx = buf.indexOf("\n");
+        if (idx === -1) return;
+        const req = JSON.parse(buf.slice(0, idx));
+        brokerCalls.push({ verb: req.verb, params: req.params });
+        if (req.verb === "vm_pool.status") {
+          conn.end(
+            JSON.stringify({
+              ok: true,
+              slots: [
+                { id: "slot-01", env: "env-linux", state: "hot-idle", host: "" },
+                { id: "slot-02", env: "env-linux", state: "hot-idle", host: "" },
+              ],
+              ciQuota: { availableSlots: 8 },
+            }) + "\n"
+          );
+        } else if (req.verb === "vm_pool.acquire") {
+          const isWave2 = String(req.params.requestId || "").endsWith("-w2");
+          const slots = isWave2
+            ? [
+                {
+                  slotId: "slot-03",
+                  leaseId: "lease-03",
+                  vmName: "vm-cold-03",
+                  envName: "env-linux",
+                  tailscaleHost: "100.64.1.13",
+                  sshUser: "ubuntu",
+                },
+              ]
+            : [
+                {
+                  slotId: "slot-01",
+                  leaseId: "lease-01",
+                  vmName: "vm-warm-01",
+                  envName: "env-linux",
+                  tailscaleHost: "100.64.1.11",
+                  sshUser: "ubuntu",
+                },
+                {
+                  slotId: "slot-02",
+                  leaseId: "lease-02",
+                  vmName: "vm-flaky-02",
+                  envName: "env-linux",
+                  tailscaleHost: "100.64.1.12",
+                  sshUser: "ubuntu",
+                },
+              ];
+          conn.end(JSON.stringify({ ok: true, slots }) + "\n");
+        } else if (req.verb === "vm_pool.renew") {
+          conn.end(JSON.stringify({ ok: true, leaseId: req.params.leaseId }) + "\n");
+        } else if (req.verb === "vm_pool.release") {
+          conn.end(JSON.stringify({ ok: true, released: true, tombstoned: Boolean(req.params.ownerId) }) + "\n");
+        }
+      });
+    });
+
+    await new Promise<void>(res => server.listen(sockPath, res));
+
+    try {
+      const ws = join(scratch, "repo");
+      mkdirSync(join(ws, "suites"), { recursive: true });
+      for (let i = 1; i <= 6; i++) {
+        writeFileSync(join(ws, "suites", `s${i}.test.sh`), `#!/usr/bin/env bash\necho "ok-${i}"\n`, "utf8");
+      }
+
+      // Fake SSH binary mapping each VM host IP to an isolated local root directory
+      const vmRootBase = join(scratch, "vms");
+      const disconnectMarker = join(scratch, "flaky-disconnected");
+      const fakeSsh = join(scratch, "fake-ssh.sh");
+      writeFileSync(
+        fakeSsh,
+        [
+          "#!/usr/bin/env bash",
+          "set -euo pipefail",
+          'if [[ "$*" == *" -O exit "* ]]; then exit 0; fi',
+          "target=''",
+          "cmd=''",
+          "while [[ $# -gt 0 ]]; do",
+          "  case \"$1\" in",
+          "    -F|-o) shift 2 ;;",
+          "    *@*) target=\"$1\"; shift; cmd=\"$*\"; break ;;",
+          "    *) shift ;;",
+          "  esac",
+          "done",
+          "host=\"${target#*@}\"",
+          `vm_home="${vmRootBase}/\${host}"`,
+          'mkdir -p "$vm_home"',
+          // Inject a one-time SSH 255 transport drop on 100.64.1.12 during shard execution
+          `if [[ "$host" == "100.64.1.12" && "$cmd" == *"BURST_SHARD_FILE"* && ! -f "${disconnectMarker}" ]]; then`,
+          `  touch "${disconnectMarker}"`,
+          "  exit 255",
+          "fi",
+          'rewritten="${cmd//\\/tmp\\/cursor-burst/$vm_home/cursor-burst}"',
+          'exec /bin/bash -c "$rewritten"',
+        ].join("\n") + "\n",
+        "utf8"
+      );
+      chmodSync(fakeSsh, 0o755);
+
+      const ghState = join(scratch, "gh-state");
+      const ghOut = join(scratch, "gh-output");
+      const ghSummary = join(scratch, "gh-summary.md");
+      writeFileSync(ghState, "", "utf8");
+      writeFileSync(ghOut, "", "utf8");
+      writeFileSync(ghSummary, "", "utf8");
+
+      const result = await executeBurstAction({
+        baseTmp: scratch,
+        env: {
+          ...process.env,
+          GITHUB_WORKSPACE: ws,
+          GITHUB_RUN_ID: "777001",
+          GITHUB_RUN_ATTEMPT: "1",
+          GITHUB_STATE: ghState,
+          GITHUB_OUTPUT: ghOut,
+          GITHUB_STEP_SUMMARY: ghSummary,
+          CURSOR_USE_BROKER_SOCK: sockPath,
+          CURSOR_BURST_SSH_BIN: fakeSsh,
+          "INPUT_SHARD-GLOBS": "suites/*.test.sh",
+          "INPUT_PREPARE-CMD": 'echo "prepared-ok" > built.marker',
+          "INPUT_SHARD-CMD":
+            'test "$(cat built.marker)" = "prepared-ok" && mkdir -p reports && for f in $BURST_SHARD_ITEMS; do bash "$f"; echo "{\\"file\\":\\"$f\\"}" > "reports/$(basename "$f").json"; done',
+          "INPUT_FINALIZE-CMD": 'test "$(cat built.marker)" = "prepared-ok"',
+          "INPUT_COLLECT-GLOBS": "reports/*.json",
+          "INPUT_BATCH-MAX-ITEMS": "2",
+          "INPUT_SHARDING": "3",
+          "INPUT_COLD-BURST-POLICY": "two-wave",
+        },
+      });
+
+      expect(result.providerMode).toBe("uds-broker");
+      expect(result.itemsCount).toBe(6);
+      expect(result.leasedVms).toBe(3);
+      expect(existsSync(disconnectMarker)).toBe(true);
+
+      // Verify flaky VM single-lease quarantine release + final owner tombstone release
+      expect(
+        brokerCalls.some(c => c.verb === "vm_pool.release" && c.params.leaseId === "lease-02")
+      ).toBe(true);
+      expect(
+        brokerCalls.some(c => c.verb === "vm_pool.release" && c.params.ownerId === result.ownerId)
+      ).toBe(true);
+
+      // Verify timings ledger & collected artifacts from healthy workers
+      expect(existsSync(join(ws, ".cache/cursor-burst/timings.json"))).toBe(true);
+      const outputs = parseGitHubCommandFile(ghOut);
+      expect(outputs["shard-items-count"]).toBe("6");
+      expect(outputs["provider-mode"]).toBe("uds-broker");
+      expect(readFileSync(ghSummary, "utf8")).toContain("Quarantined (SSH 255)");
+
+      // Verify post.mjs idempotent re-run via saved GITHUB_STATE
+      const savedStates = parseGitHubCommandFile(ghState);
+      expect(savedStates.BURST_OWNER_ID).toBe(result.ownerId);
+      const postRes = await executePostCleanup({
+        env: {
+          ...process.env,
+          CURSOR_USE_BROKER_SOCK: sockPath,
+          STATE_BURST_OWNER_ID: savedStates.BURST_OWNER_ID,
+          STATE_BURST_CLEANUP_JSON: savedStates.BURST_CLEANUP_JSON,
+        },
+      });
+      expect(postRes.skipped).toBe(false);
+      expect(postRes.ownerId).toBe(result.ownerId);
+    } finally {
+      server.close();
+      rmSync(sockPath, { force: true });
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("pre-registers ownerId before acquire so post.mjs tombstones an in-flight cancelled acquire", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "cb-cancel-"));
+    const sockPath = join("/tmp", `cb-race-${process.pid}-${Date.now()}.sock`);
+    let notifyAcquireEntered!: () => void;
+    const acquireEntered = new Promise<void>(res => {
+      notifyAcquireEntered = res;
+    });
+    let releaseBlockedAcquire!: (resp: string) => void;
+    const tombstonedOwners = new Set<string>();
+
+    const server = createServer(conn => {
+      let buf = "";
+      conn.on("data", chunk => {
+        buf += chunk.toString("utf8");
+        const idx = buf.indexOf("\n");
+        if (idx === -1) return;
+        const req = JSON.parse(buf.slice(0, idx));
+        if (req.verb === "vm_pool.status") {
+          conn.end(JSON.stringify({ ok: true, slots: [], ciQuota: { availableSlots: 4 } }) + "\n");
+        } else if (req.verb === "vm_pool.acquire") {
+          releaseBlockedAcquire = (payload: string) => conn.end(payload + "\n");
+          notifyAcquireEntered();
+        } else if (req.verb === "vm_pool.release") {
+          if (req.params.ownerId) tombstonedOwners.add(String(req.params.ownerId));
+          conn.end(JSON.stringify({ ok: true, released: true, tombstoned: true }) + "\n");
+        }
+      });
+    });
+    await new Promise<void>(res => server.listen(sockPath, res));
+
+    try {
+      const ws = join(scratch, "repo");
+      mkdirSync(ws, { recursive: true });
+      writeFileSync(join(ws, "one.test.ts"), "export {};\n", "utf8");
+      const ghState = join(scratch, "gh-state");
+      writeFileSync(ghState, "", "utf8");
+
+      const mainPromise = executeBurstAction({
+        baseTmp: scratch,
+        env: {
+          ...process.env,
+          GITHUB_WORKSPACE: ws,
+          GITHUB_RUN_ID: "999111",
+          GITHUB_RUN_ATTEMPT: "1",
+          GITHUB_STATE: ghState,
+          CURSOR_USE_BROKER_SOCK: sockPath,
+          "INPUT_SHARD-GLOBS": "*.test.ts",
+          "INPUT_SHARD-CMD": "true",
+        },
+      });
+
+      await acquireEntered;
+      // While vm_pool.acquire is still in-flight (no leaseId returned yet!), verify GITHUB_STATE already has BURST_OWNER_ID
+      const statesWhileInFlight = parseGitHubCommandFile(ghState);
+      expect(statesWhileInFlight.BURST_OWNER_ID).toMatch(/^ci-999111-1-/);
+
+      // Simulate Runner.Worker invoking post.mjs after SIGKILLing main.mjs mid-acquire
+      await executePostCleanup({
+        env: {
+          ...process.env,
+          CURSOR_USE_BROKER_SOCK: sockPath,
+          STATE_BURST_OWNER_ID: statesWhileInFlight.BURST_OWNER_ID,
+          STATE_BURST_CLEANUP_JSON: statesWhileInFlight.BURST_CLEANUP_JSON,
+        },
+      });
+      expect(tombstonedOwners.has(statesWhileInFlight.BURST_OWNER_ID!)).toBe(true);
+
+      // Unblock acquire with OWNER_TOMBSTONED from broker
+      releaseBlockedAcquire(JSON.stringify({ ok: false, code: "OWNER_TOMBSTONED" }));
+      await expect(mainPromise).rejects.toThrow("OWNER_TOMBSTONED");
+    } finally {
+      server.close();
+      rmSync(sockPath, { force: true });
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+});
