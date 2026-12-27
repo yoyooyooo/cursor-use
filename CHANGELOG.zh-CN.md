@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+## 0.11.2 - 2026-12-27
+
+- `src/modules/pool/service.ts`：并发唤醒与校验已认领的 `FROZEN`/温热槽位（`concurrency: 6`），对无法唤醒的失效休眠槽位执行单槽故障隔离与自动归档（不拖垮 `--min < --max` 弹性获取批次），休眠同分槽位按最近探测活跃时间倒序择优，并在 `reapInline` 中自动归档失活超过 24 小时的过期槽位。
+
 ## 0.11.1 - 2026-12-27
 
 - `actions/burst`：兼容滚动升级期间旧版 UDS 温池 Broker 对 `affinity` 字段返回的 `UNKNOWN_FIELD` 错误码并自动无损回退。

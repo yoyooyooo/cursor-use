@@ -904,6 +904,167 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
       expect(relQuarantine.releasedCount).toBe(1);
       const afterQuarantine = await Effect.runPromise(poolStore.listSlots({ envName: "env-linux", nowMs: baseNow }));
       expect(afterQuarantine.find(s => s.slotId === "slot-rust-b")?.state).toBe("FROZEN");
+
+      // >24h unleased FROZEN slot transitions to ARCHIVED in reapInline, and recency tie-breaker prefers newer FROZEN slots
+      await Effect.runPromise(poolStore.upsertSlot({
+        slotId: "slot-000-ancient-frozen",
+        agentId: "bc-000-ancient-frozen-111111111111",
+        vmName: "pool-ancient-frozen",
+        envName: "env-linux",
+        platform: "linux",
+        hibernateSemantics: "ram_and_disk",
+        state: "FROZEN",
+        host: "100.64.99.90",
+        sshUser: "ubuntu",
+        ephemeralRoot: "/dev/shm/cursor-slot",
+        reposRoot: "/workspace",
+        syncDriver: "rsync",
+        idleSinceMs: baseNow - 26 * 3600_000,
+        lastProbedAtMs: baseNow - 26 * 3600_000,
+        updatedAt: new Date(baseNow - 25 * 3600_000).toISOString(),
+      }));
+      await Effect.runPromise(poolStore.upsertSlot({
+        slotId: "slot-aaa-older-frozen",
+        agentId: "bc-aaa-older-frozen-111111111111",
+        vmName: "pool-older-frozen",
+        envName: "env-linux",
+        platform: "linux",
+        hibernateSemantics: "ram_and_disk",
+        state: "FROZEN",
+        host: "100.64.99.91",
+        sshUser: "ubuntu",
+        ephemeralRoot: "/dev/shm/cursor-slot",
+        reposRoot: "/workspace",
+        syncDriver: "rsync",
+        idleSinceMs: baseNow - 4 * 3600_000,
+        lastProbedAtMs: baseNow - 4 * 3600_000,
+        updatedAt: new Date(baseNow - 4 * 3600_000).toISOString(),
+      }));
+      await Effect.runPromise(poolStore.upsertSlot({
+        slotId: "slot-zzz-recent-frozen",
+        agentId: "bc-zzz-recent-frozen-111111111111",
+        vmName: "pool-recent-frozen",
+        envName: "env-linux",
+        platform: "linux",
+        hibernateSemantics: "ram_and_disk",
+        state: "FROZEN",
+        host: "100.64.99.92",
+        sshUser: "ubuntu",
+        ephemeralRoot: "/dev/shm/cursor-slot",
+        reposRoot: "/workspace",
+        syncDriver: "rsync",
+        idleSinceMs: baseNow - 3600_000,
+        lastProbedAtMs: baseNow - 3600_000,
+        updatedAt: new Date(baseNow - 3600_000).toISOString(),
+      }));
+
+      const after24hReap = await Effect.runPromise(poolStore.listSlots({ envName: "env-linux", nowMs: baseNow }));
+      expect(after24hReap.find(s => s.slotId === "slot-000-ancient-frozen")?.state).toBe("ARCHIVED");
+
+      const claimedRecent = await Effect.runPromise(
+        poolStore.claimWarmSlots({
+          envName: "env-linux",
+          count: 3,
+          requestIds: ["req-recency-1", "req-recency-2", "req-recency-3"],
+          ownerId: "ci-recency-1",
+          priority: "normal",
+          ttlSeconds: 300,
+          keepWarmSeconds: 900,
+          maxActiveVms: 12,
+          nowMs: baseNow,
+        }),
+      );
+      const claimedIds = claimedRecent.claimed.map(c => c.slot.slotId);
+      expect(claimedIds).toContain("slot-zzz-recent-frozen");
+      expect(claimedIds).not.toContain("slot-aaa-older-frozen");
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("v0.11.2: poolAcquire wakes multiple FROZEN slots concurrently and archives dead FROZEN slots without aborting partial acquire", async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "cu-pool-v0112-"));
+    try {
+      const stateDir = join(sandbox, "state");
+      const poolStore = makePoolStore(stateDir);
+      const now = Date.now();
+      const slotSpecs = [
+        { slotId: "slot-f1", agentId: "bc-f1111111-1111-1111-1111-111111111111", host: "100.64.88.11" },
+        { slotId: "slot-f2", agentId: "bc-f2222222-2222-2222-2222-222222222222", host: "100.64.88.12" },
+        { slotId: "slot-f3-dead", agentId: "bc-f3333333-3333-3333-3333-333333333333", host: "100.64.88.13" },
+      ];
+      for (const s of slotSpecs) {
+        await Effect.runPromise(poolStore.upsertSlot({
+          slotId: s.slotId,
+          agentId: s.agentId,
+          vmName: `pool-${s.slotId}`,
+          envName: "env-linux",
+          platform: "linux",
+          hibernateSemantics: "ram_and_disk",
+          state: "FROZEN",
+          host: s.host,
+          sshUser: "ubuntu",
+          ephemeralRoot: "/dev/shm/cursor-slot",
+          reposRoot: "/workspace",
+          syncDriver: "rsync",
+          idleSinceMs: now - 3600_000,
+          lastProbedAtMs: now - 3600_000,
+          updatedAt: new Date(now - 3600_000).toISOString(),
+        }));
+      }
+
+      let inFlightProbes = 0;
+      let peakConcurrentProbes = 0;
+      const parallelLayer = Layer.mergeAll(
+        BunServices.layer,
+        Layer.succeed(PoolStore, poolStore),
+        Layer.succeed(ReceiptStore, makeReceiptStore(stateDir)),
+        Layer.succeed(QuotaStore, makeQuotaStore(stateDir)),
+        Layer.succeed(ArtifactDownloader, {
+          download: () => Effect.fail(new Fault({ code: "UNSUPPORTED", message: "unused" })),
+        }),
+        Layer.succeed(CursorApi, {
+          request: () => Effect.fail(new Fault({ code: "AGENT_ARCHIVED", message: "agent already destroyed upstream", status: 404 })),
+          events: () => Stream.empty,
+        }),
+        Layer.succeed(VmTransport, {
+          tailscalePeers: () => Effect.succeed([
+            { ip: "100.64.88.11", hostName: "pool-slot-f1", dnsName: "f1.ts.net", online: true, tags: ["tag:cursor-cloud"] },
+            { ip: "100.64.88.12", hostName: "pool-slot-f2", dnsName: "f2.ts.net", online: true, tags: ["tag:cursor-cloud"] },
+          ]),
+          hasLocalBinary: () => Effect.succeed(true),
+          isInteractiveTty: () => false,
+          sshExec: (req) =>
+            Effect.gen(function* () {
+              inFlightProbes += 1;
+              peakConcurrentProbes = Math.max(peakConcurrentProbes, inFlightProbes);
+              yield* Effect.sleep("40 millis");
+              inFlightProbes -= 1;
+              if (req.host === "100.64.88.13") {
+                return yield* Effect.fail(new Fault({ code: "SSH_FAILED", message: "dead host" }));
+              }
+              return { exitCode: 0, stdout: "POOL_SLOT_READY\n", stderr: "" };
+            }),
+          sshInteractive: () => Effect.succeed(0),
+          rsyncTransfer: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+          scpTransfer: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+        }),
+      );
+
+      const res = await Effect.runPromise(
+        poolAcquire({
+          env: "env-linux",
+          min: 1,
+          max: 3,
+          ownerId: "ci-parallel-wake",
+        }).pipe(Effect.provide(parallelLayer)),
+      );
+      if (res.dryRun) throw new Error("expected live acquire");
+      expect(res.slots.map(s => s.slotId).sort()).toEqual(["slot-f1", "slot-f2"]);
+      expect(peakConcurrentProbes).toBeGreaterThanOrEqual(2);
+
+      const postSlots = await Effect.runPromise(poolStore.listSlots({ envName: "env-linux" }));
+      expect(postSlots.find(s => s.slotId === "slot-f3-dead")?.state).toBe("ARCHIVED");
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }
