@@ -831,11 +831,59 @@ export function muxSocketPath(ownerId, slotId) {
 }
 
 /**
+ * Parse and strictly validate loopback-only SSH reverse port-forward pairs (`remotePort:localPort`).
+ * Both ports must be integers in `1024..65535` (non-privileged loopback only; zero host/flag injection).
+ * @param {string} raw
+ * @returns {Array<{ remotePort: number; localPort: number }>}
+ */
+export function parseReverseForwards(raw) {
+  if (!raw || !raw.trim()) return [];
+  /** @type {Map<number, number>} */
+  const byRemote = new Map();
+  for (const token of raw.split(/[\r\n,]+/)) {
+    const entry = token.trim();
+    if (!entry) continue;
+    const m = /^([1-9][0-9]{3,4}):([1-9][0-9]{3,4})$/.exec(entry);
+    if (!m) {
+      throw new BurstError(
+        "INVALID_REVERSE_FORWARD",
+        `Invalid ssh-reverse-forwards entry '${entry}' (expected 'remotePort:localPort' in 1024..65535)`
+      );
+    }
+    const remotePort = Number(m[1]);
+    const localPort = Number(m[2]);
+    if (
+      !Number.isInteger(remotePort) ||
+      !Number.isInteger(localPort) ||
+      remotePort < 1024 ||
+      remotePort > 65535 ||
+      localPort < 1024 ||
+      localPort > 65535
+    ) {
+      throw new BurstError(
+        "INVALID_REVERSE_FORWARD",
+        `Out-of-range ssh-reverse-forwards entry '${entry}' (ports must be within 1024..65535)`
+      );
+    }
+    const prev = byRemote.get(remotePort);
+    if (prev !== undefined && prev !== localPort) {
+      throw new BurstError(
+        "INVALID_REVERSE_FORWARD",
+        `Conflicting ssh-reverse-forwards bindings for remote port ${remotePort}`
+      );
+    }
+    byRemote.set(remotePort, localPort);
+  }
+  return [...byRemote.entries()].map(([remotePort, localPort]) => ({ remotePort, localPort }));
+}
+
+/**
  * @param {string} muxPath
  * @param {string} knownHostsPath
+ * @param {Array<{ remotePort: number; localPort: number }>} [reverseForwards]
  */
-function buildSshArgs(muxPath, knownHostsPath) {
-  return [
+function buildSshArgs(muxPath, knownHostsPath, reverseForwards = []) {
+  const args = [
     "-F",
     "/dev/null",
     "-o",
@@ -859,10 +907,17 @@ function buildSshArgs(muxPath, knownHostsPath) {
     "-o",
     "ControlMaster=auto",
     "-o",
-    "ControlPersist=120s",
+    "ControlPersist=900s",
     "-o",
     `ControlPath=${muxPath}`,
   ];
+  if (reverseForwards.length > 0 && !existsSync(muxPath)) {
+    args.push("-o", "ExitOnForwardFailure=no");
+    for (const fwd of reverseForwards) {
+      args.push("-R", `127.0.0.1:${fwd.remotePort}:127.0.0.1:${fwd.localPort}`);
+    }
+  }
+  return args;
 }
 
 /**
@@ -949,6 +1004,7 @@ export async function executeBurstAction(opts = {}) {
   const timingsRel = getInput("timings-file", ".cache/cursor-burst/timings.json", env);
   const failFast = getInput("fail-fast", "false", env).toLowerCase() === "true";
   const explicitBrokerSock = getInput("broker-socket", "", env);
+  const reverseForwards = parseReverseForwards(getInput("ssh-reverse-forwards", "", env));
 
   if (!shardCmd) {
     throw new BurstError("MISSING_SHARD_CMD", "Input 'shard-cmd' is required");
@@ -1134,7 +1190,7 @@ export async function executeBurstAction(opts = {}) {
       runSubprocess(
         sshBin,
         [
-          ...buildSshArgs(w.muxPath, knownHostsPath),
+          ...buildSshArgs(w.muxPath, knownHostsPath, reverseForwards),
           `${w.sshUser}@${w.host}`,
           `/bin/bash -eo pipefail -c ${shQuote(remoteScript)}`,
         ],
@@ -1195,7 +1251,7 @@ export async function executeBurstAction(opts = {}) {
         const child = spawn(
           sshBin,
           [
-            ...buildSshArgs(slot0.muxPath, knownHostsPath),
+            ...buildSshArgs(slot0.muxPath, knownHostsPath, reverseForwards),
             `${slot0.sshUser}@${slot0.host}`,
             `cd ${shQuote(slot0.remoteDir)}/ws && COPYFILE_DISABLE=1 tar ${remoteExcludes} -czf - .`,
           ],
@@ -1452,7 +1508,7 @@ export async function executeBurstAction(opts = {}) {
               const child = spawn(
                 sshBin,
                 [
-                  ...buildSshArgs(w.muxPath, knownHostsPath),
+                  ...buildSshArgs(w.muxPath, knownHostsPath, reverseForwards),
                   `${w.sshUser}@${w.host}`,
                   `/bin/bash -c ${shQuote(`cd ${shQuote(w.remoteDir)}/ws && shopt -s nullglob globstar 2>/dev/null || true; files=(${expr}); if [ "\${#files[@]}" -gt 0 ]; then COPYFILE_DISABLE=1 tar -czf - -- "\${files[@]}"; fi`)}`,
                 ],

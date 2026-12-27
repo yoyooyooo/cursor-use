@@ -109,6 +109,11 @@ inputs:
     required: false
     default: ""
 
+  ssh-reverse-forwards:
+    description: "Optional newline or comma-separated 'remotePort:localPort' pairs (1024-65535) bound to 127.0.0.1 over each worker's SSH mux master during the lease."
+    required: false
+    default: ""
+
 outputs:
   owner-id:
     description: "Deterministic CI lease owner identifier used for fencing and teardown."
