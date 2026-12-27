@@ -1,0 +1,134 @@
+name: "Cursor Burst CI Sharding"
+description: "Adaptive zero-key multi-VM work-stealing test and build sharding via local UDS pool broker or cursor-use CLI."
+author: "yoyooyooo"
+
+inputs:
+  env:
+    description: "Target Cursor Cloud managed environment ('env-linux' or 'env-macos')."
+    required: false
+    default: "env-linux"
+
+  working-directory:
+    description: "Workspace directory relative to GITHUB_WORKSPACE to sync and execute in."
+    required: false
+    default: "."
+
+  discover-cmd:
+    description: "Shell command executed locally in working-directory outputting newline-delimited shard items."
+    required: false
+    default: ""
+
+  shard-globs:
+    description: "Whitespace or newline-separated glob patterns to discover shard items when discover-cmd is empty."
+    required: false
+    default: ""
+
+  prepare-cmd:
+    description: "Command executed once on Slot-0 before snapshotting and broadcasting the prepared workspace to peer VMs."
+    required: false
+    default: ""
+
+  shard-cmd:
+    description: "Command executed per stolen micro-batch on worker VMs (receives BURST_SHARD_FILE, BURST_SHARD_ITEMS, BURST_WORKER_INDEX)."
+    required: true
+
+  finalize-cmd:
+    description: "Optional command executed once on Slot-0 after all parallel micro-batches succeed."
+    required: false
+    default: ""
+
+  batch-target-sec:
+    description: "Target duration (seconds) per stolen micro-batch."
+    required: false
+    default: "8"
+
+  batch-max-items:
+    description: "Maximum items packed into a single micro-batch (set '1' for strict one-item-per-invocation isolation)."
+    required: false
+    default: "16"
+
+  sharding:
+    description: "'auto' for adaptive SLA-driven VM sizing, or an explicit integer VM count ('1'..'12')."
+    required: false
+    default: "auto"
+
+  max-vms:
+    description: "Maximum Cloud VMs leased by this job."
+    required: false
+    default: "8"
+
+  min-vms:
+    description: "Minimum Cloud VMs required for Wave-1 start."
+    required: false
+    default: "1"
+
+  target-duration-sec:
+    description: "Target wall-clock completion SLA (seconds) when sharding='auto'."
+    required: false
+    default: "90"
+
+  cold-burst-policy:
+    description: "Cold-boot expansion policy beyond HOT_IDLE slots: 'two-wave', 'warm-only', or 'eager'."
+    required: false
+    default: "two-wave"
+
+  priority:
+    description: "Pool lease priority ('normal' or 'eco')."
+    required: false
+    default: "normal"
+
+  keep-warm:
+    description: "Warm retention duration when releasing VMs back to the pool (e.g. '15m')."
+    required: false
+    default: "15m"
+
+  sync-excludes:
+    description: "Newline-separated tar exclude patterns applied when streaming the workspace."
+    required: false
+    default: |
+      .turbo
+      node_modules/.cache
+
+  collect-globs:
+    description: "Optional newline-separated relative tar paths/globs pulled back from each worker into ./burst-artifacts/<slotId>/."
+    required: false
+    default: ""
+
+  timings-file:
+    description: "Path (relative to working-directory) for reading and updating EWMA per-item execution timings."
+    required: false
+    default: ".cache/cursor-burst/timings.json"
+
+  fail-fast:
+    description: "If 'true', stop dispatching remaining micro-batches after the first non-zero batch exit."
+    required: false
+    default: "false"
+
+  broker-socket:
+    description: "Optional local Unix domain socket path for zero-key pool broker (defaults to $CURSOR_USE_BROKER_SOCK when present)."
+    required: false
+    default: ""
+
+outputs:
+  owner-id:
+    description: "Deterministic CI lease owner identifier used for fencing and teardown."
+  provider-mode:
+    description: "Selected backend provider ('uds-broker' or 'direct-cli')."
+  leased-vms:
+    description: "Peak Cloud VMs leased across Wave-1 and Wave-2."
+  warm-hit-vms:
+    description: "Number of VMs satisfied immediately from HOT_IDLE warm pool."
+  shard-items-count:
+    description: "Total discovered shardable items executed."
+  serial-cpu-sec:
+    description: "Cumulative batch compute seconds across all workers."
+  wall-clock-sec:
+    description: "End-to-end action wall-clock seconds."
+  speedup-factor:
+    description: "Effective speedup ratio (serial-cpu-sec / wall-clock-sec)."
+
+runs:
+  using: "node24"
+  main: "main.mjs"
+  post: "post.mjs"
+  post-if: "always()"

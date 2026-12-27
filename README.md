@@ -172,6 +172,7 @@ cursor-use skill --install --dest ~/.agents/skills --json
 - [CLI contract](docs/protocols/cli.md)
 - [Request recovery](docs/runbook/request-recovery.md)
 - [Documentation map](docs/README.md)
+- [GitHub Action (`actions/burst`)](actions/burst/README.md)
 - [Wire-Twin verification harness](.agents/skills/verify-cursor-use/SKILL.md)
 - [Changelog](CHANGELOG.md) | [中文变更记录](CHANGELOG.zh-CN.md)
 - [Contributing](CONTRIBUTING.md)

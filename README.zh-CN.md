@@ -148,6 +148,7 @@ cursor-use skill --install --dest ~/.agents/skills --json
 - [CLI 契约](docs/protocols/cli.md)
 - [请求恢复](docs/runbook/request-recovery.md)
 - [文档导航](docs/README.md)
+- [GitHub Action 分片加速 (`actions/burst`)](actions/burst/README.md)
 - [变更记录](CHANGELOG.zh-CN.md) | [English changelog](CHANGELOG.md)
 - [贡献指南](CONTRIBUTING.md)
 - [安全策略](SECURITY.md)
