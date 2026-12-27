@@ -3,6 +3,8 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   appendFileSync,
+  createReadStream,
+  createWriteStream,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -183,7 +185,7 @@ export function udsBrokerRpc(socketPath, verb, params, idempotencyKey, timeoutMs
 /**
  * @param {string} cmd
  * @param {string[]} args
- * @param {{ cwd?: string; env?: NodeJS.ProcessEnv; stdinBytes?: Buffer | null; activeProcs?: Set<import("node:child_process").ChildProcess>; timeoutMs?: number }} [opts]
+ * @param {{ cwd?: string; env?: NodeJS.ProcessEnv; stdinBytes?: Buffer | null; stdinFile?: string; activeProcs?: Set<import("node:child_process").ChildProcess>; timeoutMs?: number }} [opts]
  * @returns {Promise<{ code: number; stdout: string; stderr: string }>}
  */
 export function runSubprocess(cmd, args, opts = {}) {
@@ -204,6 +206,7 @@ export function runSubprocess(cmd, args, opts = {}) {
         child.kill("SIGTERM");
       }, opts.timeoutMs);
     }
+    child.stdin.on("error", () => {});
     child.stdout.on("data", c => outChunks.push(Buffer.from(c)));
     child.stderr.on("data", c => errChunks.push(Buffer.from(c)));
     child.on("error", err => {
@@ -220,7 +223,14 @@ export function runSubprocess(cmd, args, opts = {}) {
         stderr: Buffer.concat(errChunks).toString("utf8"),
       });
     });
-    if (opts.stdinBytes && opts.stdinBytes.length > 0) {
+    if (opts.stdinFile) {
+      const rs = createReadStream(opts.stdinFile);
+      rs.on("error", err => {
+        child.kill("SIGTERM");
+        rejectPromise(err);
+      });
+      rs.pipe(child.stdin);
+    } else if (opts.stdinBytes && opts.stdinBytes.length > 0) {
       child.stdin.end(opts.stdinBytes);
     } else {
       child.stdin.end();
@@ -1118,8 +1128,9 @@ export async function executeBurstAction(opts = {}) {
      * @param {string} remoteScript
      * @param {Buffer | null} [stdinBytes]
      * @param {number} [timeoutMs]
+     * @param {string} [stdinFile]
      */
-    const sshExec = (w, remoteScript, stdinBytes = null, timeoutMs = 900_000) =>
+    const sshExec = (w, remoteScript, stdinBytes = null, timeoutMs = 900_000, stdinFile) =>
       runSubprocess(
         sshBin,
         [
@@ -1127,7 +1138,7 @@ export async function executeBurstAction(opts = {}) {
           `${w.sshUser}@${w.host}`,
           `/bin/bash -eo pipefail -c ${shQuote(remoteScript)}`,
         ],
-        { env, stdinBytes, activeProcs, timeoutMs }
+        { env, stdinBytes, stdinFile, activeProcs, timeoutMs }
       );
 
     /**
@@ -1135,9 +1146,8 @@ export async function executeBurstAction(opts = {}) {
      * @param {string} archiveFile
      */
     const syncArchiveToWorker = async (w, archiveFile) => {
-      const bytes = readFileSync(archiveFile);
       const script = `rm -rf ${shQuote(w.remoteDir)} && mkdir -p ${shQuote(w.remoteDir)}/ws && tar -xzf - -C ${shQuote(w.remoteDir)}/ws`;
-      const res = await sshExec(w, script, bytes, 180_000);
+      const res = await sshExec(w, script, null, 180_000, archiveFile);
       if (res.code !== 0) {
         throw new BurstError("WORKER_SYNC_FAILED", `${w.vmName}: ${res.stderr.trim() || res.stdout.trim()}`);
       }
@@ -1172,8 +1182,16 @@ export async function executeBurstAction(opts = {}) {
     if (prepareCmd && (wave1Workers.length > 1 || plan.wave2Count > 0)) {
       const remoteExcludes = excludes.map(p => `--exclude=${shQuote(p)}`).join(" ");
       await new Promise((resolvePull, rejectPull) => {
-        const outChunks = /** @type {Buffer[]} */ ([]);
         const errChunks = /** @type {Buffer[]} */ ([]);
+        const outStream = createWriteStream(prepArchivePath);
+        let settled = false;
+        const failPull = (/** @type {Error} */ err) => {
+          if (settled) return;
+          settled = true;
+          outStream.destroy();
+          rmSync(prepArchivePath, { force: true });
+          rejectPull(err);
+        };
         const child = spawn(
           sshBin,
           [
@@ -1184,20 +1202,27 @@ export async function executeBurstAction(opts = {}) {
           { env, stdio: ["ignore", "pipe", "pipe"] }
         );
         activeProcs.add(child);
-        child.stdout.on("data", c => outChunks.push(Buffer.from(c)));
+        outStream.on("error", err => {
+          child.kill("SIGTERM");
+          failPull(err);
+        });
+        child.stdout.pipe(outStream);
         child.stderr.on("data", c => errChunks.push(Buffer.from(c)));
         child.on("error", err => {
           activeProcs.delete(child);
-          rejectPull(err);
+          failPull(err);
         });
         child.on("close", code => {
           activeProcs.delete(child);
           if (code !== 0) {
-            rejectPull(new BurstError("PULL_PREPARED_ARCHIVE_FAILED", Buffer.concat(errChunks).toString("utf8")));
+            failPull(new BurstError("PULL_PREPARED_ARCHIVE_FAILED", Buffer.concat(errChunks).toString("utf8")));
           } else {
-            writeFileSync(prepArchivePath, Buffer.concat(outChunks));
-            broadcastArchive = prepArchivePath;
-            resolvePull(undefined);
+            outStream.end(() => {
+              if (settled) return;
+              settled = true;
+              broadcastArchive = prepArchivePath;
+              resolvePull(undefined);
+            });
           }
         });
       });
@@ -1305,7 +1330,7 @@ export async function executeBurstAction(opts = {}) {
     if (plan.wave2Count > 0) {
       wave2Promise = (async () => {
         try {
-          if (aborted || stopDispatch || queue.length === 0) return;
+          if (aborted || stopDispatch || failures.length > 0 || queue.length === 0) return;
           const wave2Slots = await provider.acquire({
             envName,
             count: plan.wave2Count,
@@ -1317,8 +1342,15 @@ export async function executeBurstAction(opts = {}) {
             allowPartial: true,
             runnerPid: process.pid,
           });
-          if (aborted || stopDispatch || queue.length === 0) return;
           const wave2Workers = wave2Slots.map(registerWorker);
+          if (aborted || stopDispatch || failures.length > 0 || queue.length === 0) {
+            for (const w of wave2Workers) {
+              if (w.leaseId) {
+                void provider.releaseLease({ leaseId: w.leaseId, ownerId, keepWarm }).catch(() => {});
+              }
+            }
+            return;
+          }
           await Promise.all(
             wave2Workers.map(async (w, offset) => {
               if (aborted || stopDispatch || queue.length === 0) return;
@@ -1359,9 +1391,19 @@ export async function executeBurstAction(opts = {}) {
       }
     }
 
+    if (!aborted && !stopDispatch && failures.length === 0 && queue.length > 0) {
+      throw new BurstError(
+        "UNEXECUTED_SHARDS_REMAINING",
+        `${queue.length} micro-batch(es) remained unexecuted after worker exhaustion`
+      );
+    }
+
     // Optional finalize-cmd on healthy worker (prefer Slot-0)
     if (!aborted && failures.length === 0 && finalizeCmd) {
-      const finalWorker = leasedWorkers.find(w => !w.quarantined) ?? slot0;
+      const finalWorker = leasedWorkers.find(w => !w.quarantined);
+      if (!finalWorker) {
+        throw new BurstError("NO_HEALTHY_WORKER", "No non-quarantined VM worker remained for finalize-cmd");
+      }
       process.stdout.write(`::group::[Finalize · ${finalWorker.vmName}] ${finalizeCmd}\n`);
       const finRes = await sshExec(
         finalWorker,
@@ -1381,37 +1423,53 @@ export async function executeBurstAction(opts = {}) {
     const collectGlobs = collectGlobsRaw
       .split(/\r?\n/)
       .map(s => s.trim())
-      .filter(s => s.length > 0 && /^[A-Za-z0-9._/*?-]+$/.test(s) && !s.startsWith("/") && !s.includes(".."));
+      .filter(
+        s =>
+          s.length > 0 &&
+          /^[A-Za-z0-9._/*?-]+$/.test(s) &&
+          !s.startsWith("/") &&
+          !s.startsWith("-") &&
+          !s.includes("..")
+      );
 
     await Promise.all(
       leasedWorkers
         .filter(w => !w.quarantined)
         .map(async w => {
           if (collectGlobs.length > 0) {
-            const outDir = resolve(workDir, "burst-artifacts", w.slotId || w.vmName);
+            const rawSlotDir = w.slotId || w.vmName || "worker";
+            const safeSlotDir =
+              /^[A-Za-z0-9._-]+$/.test(rawSlotDir) && !rawSlotDir.includes("..")
+                ? rawSlotDir
+                : createHash("sha1").update(rawSlotDir).digest("hex").slice(0, 12);
+            const outDir = resolve(workDir, "burst-artifacts", safeSlotDir);
             mkdirSync(outDir, { recursive: true });
             const expr = collectGlobs.join(" ");
+            const tmpTar = join(outDir, ".collect.tar.gz");
             await new Promise(resolveCol => {
-              const chunks = /** @type {Buffer[]} */ ([]);
+              const outStream = createWriteStream(tmpTar);
+              let wroteBytes = false;
               const child = spawn(
                 sshBin,
                 [
                   ...buildSshArgs(w.muxPath, knownHostsPath),
                   `${w.sshUser}@${w.host}`,
-                  `/bin/bash -c ${shQuote(`cd ${shQuote(w.remoteDir)}/ws && shopt -s nullglob globstar 2>/dev/null || true; files=(${expr}); if [ "\${#files[@]}" -gt 0 ]; then COPYFILE_DISABLE=1 tar -czf - "\${files[@]}"; fi`)}`,
+                  `/bin/bash -c ${shQuote(`cd ${shQuote(w.remoteDir)}/ws && shopt -s nullglob globstar 2>/dev/null || true; files=(${expr}); if [ "\${#files[@]}" -gt 0 ]; then COPYFILE_DISABLE=1 tar -czf - -- "\${files[@]}"; fi`)}`,
                 ],
                 { env, stdio: ["ignore", "pipe", "ignore"] }
               );
-              child.stdout.on("data", c => chunks.push(Buffer.from(c)));
+              child.stdout.on("data", c => {
+                if (c.length > 0) wroteBytes = true;
+              });
+              child.stdout.pipe(outStream);
               child.on("close", async () => {
-                const buf = Buffer.concat(chunks);
-                if (buf.length > 0) {
-                  const tmpTar = join(outDir, ".collect.tar.gz");
-                  writeFileSync(tmpTar, buf);
-                  await runSubprocess("tar", ["-xzf", tmpTar, "-C", outDir], { env });
+                outStream.end(async () => {
+                  if (wroteBytes && existsSync(tmpTar)) {
+                    await runSubprocess("tar", ["--no-same-owner", "-xzf", tmpTar, "-C", outDir], { env });
+                  }
                   rmSync(tmpTar, { force: true });
-                }
-                resolveCol(undefined);
+                  resolveCol(undefined);
+                });
               });
             });
           }
