@@ -8,6 +8,7 @@ import {
   executeBurstAction,
   executePostCleanup,
   getInput,
+  parseReverseForwards,
   planAdaptiveBurst,
 } from "../actions/burst/lib.mjs";
 
@@ -356,6 +357,95 @@ describe("cursor-use/actions/burst", () => {
       // Unblock acquire with OWNER_TOMBSTONED from broker
       releaseBlockedAcquire(JSON.stringify({ ok: false, code: "OWNER_TOMBSTONED" }));
       await expect(mainPromise).rejects.toThrow("OWNER_TOMBSTONED");
+    } finally {
+      server.close();
+      rmSync(sockPath, { force: true });
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("parseReverseForwards enforces strict loopback port bounds and rejects injection", () => {
+    expect(parseReverseForwards("")).toEqual([]);
+    expect(parseReverseForwards("18921:18921\n19000:19001, 18921:18921")).toEqual([
+      { remotePort: 18921, localPort: 18921 },
+      { remotePort: 19000, localPort: 19001 },
+    ]);
+    expect(() => parseReverseForwards("22:18921")).toThrow("INVALID_REVERSE_FORWARD");
+    expect(() => parseReverseForwards("18921:80")).toThrow("INVALID_REVERSE_FORWARD");
+    expect(() => parseReverseForwards("70000:18921")).toThrow("INVALID_REVERSE_FORWARD");
+    expect(() => parseReverseForwards("0.0.0.0:18921:127.0.0.1:18921")).toThrow("INVALID_REVERSE_FORWARD");
+    expect(() => parseReverseForwards("-oProxyCommand=evil:18921")).toThrow("INVALID_REVERSE_FORWARD");
+    expect(() => parseReverseForwards("18921:18921,18921:18922")).toThrow("INVALID_REVERSE_FORWARD");
+  });
+
+  test("executeBurstAction forwards validated loopback ssh-reverse-forwards to worker SSH", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "cb-rfwd-"));
+    const sockPath = join("/tmp", `cb-rfwd-${process.pid}-${Date.now()}.sock`);
+    const sshLog = join(scratch, "ssh-argv.log");
+    const fakeSsh = join(scratch, "fake-ssh.sh");
+    writeFileSync(
+      fakeSsh,
+      `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${sshLog}"
+exit 0
+`,
+      "utf8"
+    );
+    chmodSync(fakeSsh, 0o755);
+
+    const server = createServer(conn => {
+      let buf = "";
+      conn.on("data", chunk => {
+        buf += chunk.toString("utf8");
+        const idx = buf.indexOf("\n");
+        if (idx === -1) return;
+        const req = JSON.parse(buf.slice(0, idx));
+        if (req.verb === "vm_pool.status") {
+          conn.end(JSON.stringify({ ok: true, slots: [{ id: "slot-1", env: "env-linux", state: "hot-idle" }], ciQuota: { availableSlots: 4 } }) + "\n");
+        } else if (req.verb === "vm_pool.acquire") {
+          conn.end(
+            JSON.stringify({
+              ok: true,
+              slots: [
+                {
+                  slotId: "slot-1",
+                  leaseId: "lease-1",
+                  vmName: "vm-1",
+                  envName: "env-linux",
+                  host: "100.64.0.10",
+                  sshUser: "ubuntu",
+                },
+              ],
+            }) + "\n"
+          );
+        } else if (req.verb === "vm_pool.release") {
+          conn.end(JSON.stringify({ ok: true, released: true }) + "\n");
+        }
+      });
+    });
+    await new Promise<void>(res => server.listen(sockPath, res));
+
+    try {
+      const ws = join(scratch, "repo");
+      mkdirSync(ws, { recursive: true });
+      writeFileSync(join(ws, "a.test.ts"), "export {};\n", "utf8");
+      await executeBurstAction({
+        baseTmp: scratch,
+        env: {
+          ...process.env,
+          GITHUB_WORKSPACE: ws,
+          GITHUB_RUN_ID: "777001",
+          GITHUB_RUN_ATTEMPT: "1",
+          CURSOR_USE_BROKER_SOCK: sockPath,
+          CURSOR_BURST_SSH_BIN: fakeSsh,
+          "INPUT_SHARD-GLOBS": "*.test.ts",
+          "INPUT_SHARD-CMD": "true",
+          "INPUT_SSH-REVERSE-FORWARDS": "18921:18921",
+        },
+      });
+      const logged = readFileSync(sshLog, "utf8");
+      expect(logged).toContain("-R 127.0.0.1:18921:127.0.0.1:18921");
+      expect(logged).toContain("ExitOnForwardFailure=no");
     } finally {
       server.close();
       rmSync(sockPath, { force: true });

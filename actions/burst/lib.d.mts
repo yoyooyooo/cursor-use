@@ -12,6 +12,7 @@ export function buildOwnerId(env?: NodeJS.ProcessEnv): string;
 export function localCleanupManifestPath(ownerId: string, baseTmp?: string): string;
 export function globToRegExp(pattern: string): RegExp;
 export function muxSocketPath(ownerId: string, slotId: string): string;
+export function parseReverseForwards(raw: string): Array<{ remotePort: number; localPort: number }>;
 
 export interface BurstBatch {
   id: number;
