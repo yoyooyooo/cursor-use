@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+## 0.11.0 - 2026-12-27
+
+- 温池僵尸热槽自动降温、历史归档自动清理、失联隔离降级与仓库软亲和（`src/modules/pool/`）：`reapInline` 自动将无租约且超过 30 分钟未探测续温的 `HOT_IDLE` / `IDLE_WARM` 槽位降级为 `FROZEN`，并自动回收超过 72 小时的历史 `ARCHIVED` / `DEAD` 槽位记录；`pool release --keep-warm 0s --allow-dirty` 在目标 VM SSH 失联时安全将其降级为 `FROZEN`（`reason = "quarantined"`）防止假热回流；`pool acquire --affinity <key>` 支持按仓库标签对携带本地磁盘缓存的热槽（`+45` 分）与休眠槽执行无阻塞软亲和加权。
+- 正式发布 `actions/burst`（`yoyooyooo/cursor-use/actions/burst@v0.11`）零密钥自适应多 VM 工作窃取 CI 分片 Action：支持 `prepare-cmd` 编译完成后延迟租用辅分片机（消除编译期辅机空转占槽）、跨 `actions/checkout` `clean: true` 的工作区外持久化 EWMA 耗时账本、`exclude-git` 源码包瘦身与 Git 元数据环境变量透传、内置 `canonical-build-slot`（`0700` `flock` + `O(1)` 原子目录切换）与 `sccache-webdav-port`（`127.0.0.1` SSH `-R` 二级共享编译缓存），以及失败分片在日志最末尾与 `$GITHUB_STEP_SUMMARY` 的错误堆栈集中重放。
+
 ## 0.10.0 - 2026-12-21
 
 - 全仓零裸墙钟与零裸定时器收口（`effect@4.2.1`）：清除 `src/modules/bridge/delegation.ts`、`test/pool-delegation.test.ts` 与 `verify-cursor-use` 中全部裸 `setTimeout` / `clearTimeout` / `socket.setTimeout` / `Bun.sleepSync`（全面收编为 `Effect.callback` + `Effect.timeoutOrElse`、`Effect.sleep` 及 `FiberMap` 托管的空闲套接字生命周期），通过 `src/kernel/clock.ts` 将 `src/` 内全部 45 处 `Date.now()` 与 18 处无参 `new Date()` 统一收编至 Effect `Clock`，并在 `test/architecture-dag.test.ts` 固化零裸定时器与零裸墙钟静态架构门禁。

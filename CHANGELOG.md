@@ -6,6 +6,11 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.11.0 - 2026-12-27
+
+- Warm-pool zombie cooling, archived-row retention, quarantine demotion, and soft slot affinity (`src/modules/pool/`): `reapInline` automatically cools unleased `HOT_IDLE` / `IDLE_WARM` slots idle beyond 30 minutes without probe renewal to `FROZEN` and prunes `ARCHIVED` / `DEAD` rows older than 72 hours; `pool release --keep-warm 0s --allow-dirty` safely demotes SSH-disconnected VMs to `FROZEN` (`reason = "quarantined"`); `pool acquire --affinity <key>` softly boosts warm (`+45`) and frozen slots matching prior repository disk caches without blocking fallback.
+- Ship `actions/burst` (`yoyooyooo/cursor-use/actions/burst@v0.11`) zero-key adaptive multi-VM CI sharding with two-stage lazy peer acquisition after `prepare-cmd`, out-of-workspace persistent EWMA `timings.json` caching across `actions/checkout` `clean: true` runs, `exclude-git` archive slimming with forwarded `GITHUB_SHA`/`GITHUB_REF_NAME`, built-in `canonical-build-slot` + `sccache-webdav-port` (`ssh-reverse-forwards` loopback `127.0.0.1` multilevel `disk,webdav` cache), SSH-255 `keepWarm: "0s"` quarantine demotion, and bottom-of-log + `$GITHUB_STEP_SUMMARY` failure digest replay.
+
 ## 0.10.0 - 2026-12-21
 
 - Zero raw wall-clock & timer convergence (`effect@4.2.1`): eliminate all remaining raw `setTimeout` / `clearTimeout` / `socket.setTimeout` / `Bun.sleepSync` timers across `src/modules/bridge/delegation.ts`, `test/pool-delegation.test.ts`, and `verify-cursor-use` in favor of `Effect.callback` + `Effect.timeoutOrElse`, `Effect.sleep`, and `FiberMap`-supervised idle-socket lifetimes, centralize all 45 `Date.now()` and 18 zero-arg `new Date()` reads in `src/` onto Effect `Clock` (`src/kernel/clock.ts`), and enforce a permanent zero-raw-timer / zero-raw-wall-clock static gate in `test/architecture-dag.test.ts`.

@@ -762,4 +762,150 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
       rmSync(sandbox, { recursive: true, force: true });
     }
   });
+
+  test("v0.11.0: reapInline cools stale zombie HOT_IDLE/IDLE_WARM slots to FROZEN, prunes >72h ARCHIVED rows, honors soft --affinity, and quarantines dead SSH slots on keepWarm=0s", async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "cu-pool-v011-"));
+    try {
+      const stateDir = join(sandbox, "state");
+      const poolStore = makePoolStore(stateDir);
+      const baseNow = 1_800_000_000_000;
+
+      // 1) Stale HOT_IDLE slot (idle 2 hours ago, vmLeaseExpired 2 hours ago) -> cools to FROZEN!
+      await Effect.runPromise(poolStore.upsertSlot({
+        slotId: "slot-zombie-hot",
+        agentId: "bc-zombie01-aaaa-bbbb-cccc-111111111111",
+        vmName: "pool-zombie-hot",
+        envName: "env-linux",
+        platform: "linux",
+        hibernateSemantics: "ram_and_disk",
+        state: "HOT_IDLE",
+        host: "100.64.9.1",
+        sshUser: "ubuntu",
+        ephemeralRoot: "/dev/shm",
+        reposRoot: "/workspace",
+        syncDriver: "rsync",
+        freezeStage: "HOT_IDLE",
+        vmLeaseExpiresAtMs: baseNow - 2 * 3600_000,
+        idleSinceMs: baseNow - 2 * 3600_000,
+        lastProbedAtMs: baseNow - 2 * 3600_000,
+        updatedAt: new Date(baseNow - 2 * 3600_000).toISOString(),
+      }));
+
+      // 2) Two genuinely warm slots: slot-node (slightly fresher lease) vs slot-rust (carrying acme/rust-engine affinity!)
+      await Effect.runPromise(poolStore.upsertSlot({
+        slotId: "slot-node-a",
+        agentId: "bc-node0001-aaaa-bbbb-cccc-222222222222",
+        vmName: "pool-node-warm",
+        envName: "env-linux",
+        platform: "linux",
+        hibernateSemantics: "ram_and_disk",
+        state: "IDLE_WARM",
+        host: "100.64.9.2",
+        sshUser: "ubuntu",
+        ephemeralRoot: "/dev/shm",
+        reposRoot: "/workspace",
+        syncDriver: "rsync",
+        vmLeaseExpiresAtMs: baseNow + 850_000,
+        idleSinceMs: baseNow - 30_000,
+        lastProbedAtMs: baseNow - 10_000,
+        lastAffinityKey: "acme/node-suite",
+        updatedAt: new Date(baseNow - 10_000).toISOString(),
+      }));
+
+      await Effect.runPromise(poolStore.upsertSlot({
+        slotId: "slot-rust-b",
+        agentId: "bc-rust0001-aaaa-bbbb-cccc-333333333333",
+        vmName: "pool-rust-warm",
+        envName: "env-linux",
+        platform: "linux",
+        hibernateSemantics: "ram_and_disk",
+        state: "IDLE_WARM",
+        host: "100.64.9.3",
+        sshUser: "ubuntu",
+        ephemeralRoot: "/dev/shm",
+        reposRoot: "/workspace",
+        syncDriver: "rsync",
+        vmLeaseExpiresAtMs: baseNow + 600_000,
+        idleSinceMs: baseNow - 180_000,
+        lastProbedAtMs: baseNow - 20_000,
+        lastAffinityKey: "acme/rust-engine",
+        updatedAt: new Date(baseNow - 20_000).toISOString(),
+      }));
+
+      // 3) Ancient ARCHIVED slot (5 days old) -> pruned automatically!
+      await Effect.runPromise(poolStore.upsertSlot({
+        slotId: "slot-old-arch",
+        agentId: "bc-oldarch1-aaaa-bbbb-cccc-444444444444",
+        vmName: "pool-old-arch",
+        envName: "env-linux",
+        platform: "linux",
+        hibernateSemantics: "ram_and_disk",
+        state: "ARCHIVED",
+        sshUser: "ubuntu",
+        ephemeralRoot: "/dev/shm",
+        reposRoot: "/workspace",
+        syncDriver: "rsync",
+        updatedAt: new Date(baseNow - 5 * 86_400_000).toISOString(),
+      }));
+
+      const listed = await Effect.runPromise(poolStore.listSlots({ envName: "env-linux", nowMs: baseNow }));
+      expect(listed.find(s => s.slotId === "slot-old-arch")).toBeUndefined();
+      expect(listed.find(s => s.slotId === "slot-zombie-hot")?.state).toBe("FROZEN");
+      expect(listed.find(s => s.slotId === "slot-node-a")?.state).toBe("IDLE_WARM");
+      expect(listed.find(s => s.slotId === "slot-rust-b")?.state).toBe("IDLE_WARM");
+
+      // Claim 1 slot with affinityKey='acme/rust-engine' -> slot-rust-b wins Slot-0 despite slot-node-a having longer remaining lease!
+      const claimedRust = await Effect.runPromise(
+        poolStore.claimWarmSlots({
+          envName: "env-linux",
+          count: 1,
+          ownerId: "ci-rust-1",
+          priority: "normal",
+          ttlSeconds: 300,
+          keepWarmSeconds: 900,
+          maxActiveVms: 12,
+          affinityKey: "acme/rust-engine",
+          nowMs: baseNow,
+        }),
+      );
+      expect(claimedRust.claimed[0]?.slot.slotId).toBe("slot-rust-b");
+      const rustLeaseId = claimedRust.claimed[0]!.lease.leaseId;
+
+      // Quarantine release (keepWarm='0s', allowDirty=true) when SSH & API fail -> safely demotes slot-rust-b to FROZEN!
+      const deadLayer = Layer.mergeAll(
+        BunServices.layer,
+        Layer.succeed(PoolStore, poolStore),
+        Layer.succeed(ReceiptStore, makeReceiptStore(stateDir)),
+        Layer.succeed(QuotaStore, makeQuotaStore(stateDir)),
+        Layer.succeed(ArtifactDownloader, {
+          download: () => Effect.fail(new Fault({ code: "UNSUPPORTED", message: "unused" })),
+        }),
+        Layer.succeed(CursorApi, {
+          request: () => Effect.fail(new Fault({ code: "NETWORK_ERROR", message: "provider unreachable" })),
+          events: () => Stream.empty,
+        }),
+        Layer.succeed(VmTransport, {
+          tailscalePeers: () => Effect.succeed([]),
+          hasLocalBinary: () => Effect.succeed(true),
+          isInteractiveTty: () => false,
+          sshExec: () => Effect.fail(new Fault({ code: "SSH_FAILED", message: "ssh exit 255" })),
+          sshInteractive: () => Effect.succeed(255),
+          rsyncTransfer: () => Effect.fail(new Fault({ code: "SSH_FAILED", message: "ssh exit 255" })),
+          scpTransfer: () => Effect.fail(new Fault({ code: "SSH_FAILED", message: "ssh exit 255" })),
+        }),
+      );
+      const relQuarantine = await Effect.runPromise(
+        poolRelease({
+          leaseId: rustLeaseId,
+          keepWarm: "0s",
+          allowDirty: true,
+        }).pipe(Effect.provide(deadLayer)),
+      );
+      expect(relQuarantine.releasedCount).toBe(1);
+      const afterQuarantine = await Effect.runPromise(poolStore.listSlots({ envName: "env-linux", nowMs: baseNow }));
+      expect(afterQuarantine.find(s => s.slotId === "slot-rust-b")?.state).toBe("FROZEN");
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
 });

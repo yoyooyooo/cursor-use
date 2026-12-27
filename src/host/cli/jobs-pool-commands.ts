@@ -309,6 +309,9 @@ export const poolCommand = Command.make("pool").pipe(
           Flag.withDescription("Allow Slot-0 registration even on a non-cloud host."),
         ),
         ownerId: optionalString("owner-id").pipe(Flag.withDescription("Caller lease owner identifier.")),
+        affinity: optionalString("affinity").pipe(
+          Flag.withDescription("Optional soft slot-affinity key (e.g. repo slug) to prefer warm disks from prior runs."),
+        ),
         priority: Flag.Literals("priority", POOL_PRIORITIES).pipe(
           Flag.optional,
           Flag.withDescription("Lease priority: high | normal | eco (default: normal)."),
@@ -372,6 +375,7 @@ export const poolCommand = Command.make("pool").pipe(
             includeSelf: args.includeSelf,
             allowHostSlot0: args.allowHostSlot0,
             ownerId: optional(args.ownerId),
+            affinity: optional(args.affinity),
             priority: optional(args.priority),
             maxActiveVms: args.maxActiveVms,
             keepSimulator: args.keepSimulator,

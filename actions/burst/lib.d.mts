@@ -13,6 +13,37 @@ export function localCleanupManifestPath(ownerId: string, baseTmp?: string): str
 export function globToRegExp(pattern: string): RegExp;
 export function muxSocketPath(ownerId: string, slotId: string): string;
 export function parseReverseForwards(raw: string): Array<{ remotePort: number; localPort: number }>;
+export function resolveBurstAffinity(explicitRaw: string, env?: NodeJS.ProcessEnv): string;
+export function parseCanonicalBuildSlot(raw: string): string;
+export function parseSccacheWebdavConfig(
+  portRaw: string,
+  prefixRaw: string,
+  env?: NodeJS.ProcessEnv
+): { port: number; prefix: string } | null;
+export function buildPrepareRemoteScript(opts: {
+  remoteWsDir: string;
+  prepareCmd: string;
+  canonicalSlotSlug: string;
+  sccacheWebdav: { port: number; prefix: string } | null;
+  env: NodeJS.ProcessEnv;
+}): string;
+export function formatFailureDigest(
+  failures: Array<{ batchId: number; vmName: string; code: number; items: string[]; output: string }>,
+  opts?: { maxLinesPerBatch?: number; maxCharsPerBatch?: number }
+): { stderrDigest: string; markdownDigest: string };
+export function resolvePersistentTimingsPath(workDir: string, timingsRel: string, env?: NodeJS.ProcessEnv): string;
+export function loadTimingsLedger(
+  timingsPath: string,
+  persistentPath?: string
+): { items: Record<string, number>; prepSec?: number };
+export function saveTimingsLedger(
+  timingsPath: string,
+  prev: { items: Record<string, number>; prepSec?: number },
+  observedItems: Record<string, number>,
+  observedPrepSec?: number,
+  alpha?: number,
+  persistentPath?: string
+): void;
 
 export interface BurstBatch {
   id: number;

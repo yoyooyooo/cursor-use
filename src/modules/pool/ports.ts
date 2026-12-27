@@ -81,6 +81,7 @@ export type PoolSlotRecord = {
   readonly idleSinceMs?: number | undefined;
   readonly lastProbedAtMs?: number | undefined;
   readonly lastError?: string | undefined;
+  readonly lastAffinityKey?: string | undefined;
   readonly updatedAt: string;
 };
 
@@ -131,6 +132,7 @@ export class PoolStore extends Context.Service<PoolStore, {
     readonly ttlSeconds: number;
     readonly keepWarmSeconds: number;
     readonly maxActiveVms: number;
+    readonly affinityKey?: string | undefined;
     readonly excludeAgentIds?: ReadonlySet<string> | undefined;
     readonly nowMs?: number | undefined;
   }) => Effect.Effect<{
@@ -161,6 +163,7 @@ export class PoolStore extends Context.Service<PoolStore, {
     readonly ttlSeconds: number;
     readonly keepWarmSeconds: number;
     readonly descriptor: PoolSlotDescriptor;
+    readonly affinityKey?: string | undefined;
     readonly nowMs?: number | undefined;
   }) => Effect.Effect<{ readonly slot: PoolSlotRecord; readonly lease: PoolLeaseRecord }, Fault>;
   readonly updateLeaseDescriptor: (leaseId: string, patch: {
