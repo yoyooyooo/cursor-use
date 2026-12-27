@@ -592,7 +592,7 @@ exit 0
         } else if (req.verb === "vm_pool.acquire") {
           // Simulate older broker rejecting 'affinity' on first try -> verifies seamless fallback!
           if ("affinity" in (req.params || {})) {
-            conn.end(JSON.stringify({ ok: false, code: "INVALID_PARAMS", detail: "unknown affinity" }) + "\n");
+            conn.end(JSON.stringify({ ok: false, code: "UNKNOWN_FIELD", detail: "unknown affinity" }) + "\n");
             return;
           }
           conn.end(
