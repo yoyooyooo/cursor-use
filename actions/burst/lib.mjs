@@ -328,7 +328,7 @@ export function createPoolProvider(opts = {}) {
           : Array.isArray(res.data?.slots)
             ? res.data.slots
             : [];
-        return slots.slice(0, Math.max(1, req.count)).map((/** @type {any} */ s) => ({
+        return slots.map((/** @type {any} */ s) => ({
           slotId: String(s.slotId || ""),
           leaseId: String(s.leaseId || ""),
           vmName: String(s.vmName || s.slotId || "vm"),
@@ -407,7 +407,7 @@ export function createPoolProvider(opts = {}) {
      */
     async acquire(req) {
       const minCount = req.allowPartial ? 1 : req.count;
-      const args = [
+      const baseArgs = [
         "pool",
         "acquire",
         "--env",
@@ -428,15 +428,26 @@ export function createPoolProvider(opts = {}) {
         req.ownerId,
         "--request-id",
         req.requestId,
-        ...(req.affinity ? ["--affinity", req.affinity] : []),
         "--format",
         "json",
       ];
-      const res = await runSubprocess(bin, args, {
+      const args = req.affinity ? [...baseArgs, "--affinity", req.affinity] : baseArgs;
+      let res = await runSubprocess(bin, args, {
         env,
         activeProcs: opts.activeProcs,
         timeoutMs: 430_000,
       });
+      if (
+        res.code !== 0 &&
+        req.affinity &&
+        /unknown (?:option|flag)|--affinity/i.test(`${res.stderr}\n${res.stdout}`)
+      ) {
+        res = await runSubprocess(bin, baseArgs, {
+          env,
+          activeProcs: opts.activeProcs,
+          timeoutMs: 430_000,
+        });
+      }
       const doc = parseLastJsonObject(res.stdout);
       if (res.code !== 0 || !doc || doc.ok === false) {
         throw new BurstError(
@@ -449,7 +460,7 @@ export function createPoolProvider(opts = {}) {
         : Array.isArray(doc?.slots)
           ? doc.slots
           : [];
-      return slots.slice(0, Math.max(1, req.count)).map((/** @type {any} */ s) => ({
+      return slots.map((/** @type {any} */ s) => ({
         slotId: String(s.slotId || ""),
         leaseId: String(s.leaseId || ""),
         vmName: String(s.vmName || s.slotId || "vm"),
@@ -472,9 +483,10 @@ export function createPoolProvider(opts = {}) {
     },
     /** @param {{ leaseId: string; keepWarm: string }} req */
     async releaseLease(req) {
+      const extra = req.keepWarm === "0s" || req.keepWarm === "0" ? ["--allow-dirty"] : [];
       await runSubprocess(
         bin,
-        ["pool", "release", "--lease-id", req.leaseId, "--keep-warm", req.keepWarm, "--allow-dirty", "--json"],
+        ["pool", "release", "--lease-id", req.leaseId, "--keep-warm", req.keepWarm, ...extra, "--json"],
         { env, activeProcs: opts.activeProcs, timeoutMs: 45_000 }
       );
       return { ok: true };
@@ -483,7 +495,7 @@ export function createPoolProvider(opts = {}) {
     async releaseOwner(req) {
       await runSubprocess(
         bin,
-        ["pool", "release", "--owner-id", req.ownerId, "--keep-warm", req.keepWarm, "--allow-dirty", "--json"],
+        ["pool", "release", "--owner-id", req.ownerId, "--keep-warm", req.keepWarm, "--json"],
         { env, activeProcs: opts.activeProcs, timeoutMs: 60_000 }
       );
       return { ok: true };
@@ -714,16 +726,19 @@ export function saveTimingsLedger(
   writeFileSync(timingsPath, serialized, "utf8");
 
   if (persistentPath && persistentPath !== timingsPath) {
+    let tmpFile = "";
     try {
       const pDir = dirname(persistentPath);
       if (existsSync(pDir) && lstatSync(pDir).isSymbolicLink()) return;
       mkdirSync(pDir, { recursive: true, mode: 0o700 });
       if (lstatSync(pDir).isSymbolicLink()) return;
       if (existsSync(persistentPath) && lstatSync(persistentPath).isSymbolicLink()) return;
-      const tmpFile = `${persistentPath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
-      writeFileSync(tmpFile, serialized, { encoding: "utf8", mode: 0o600 });
+      tmpFile = `${persistentPath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+      writeFileSync(tmpFile, serialized, { encoding: "utf8", mode: 0o600, flag: "wx" });
       renameSync(tmpFile, persistentPath);
+      tmpFile = "";
     } catch {
+      if (tmpFile) rmSync(tmpFile, { force: true });
       // best-effort host cache mirror
     }
   }
@@ -1023,7 +1038,7 @@ function buildForwardedGitEnvExports(env) {
  * }} opts
  */
 export function buildPrepareRemoteScript(opts) {
-  const header = ["set -euo pipefail", ...buildForwardedGitEnvExports(opts.env)];
+  const header = [...buildForwardedGitEnvExports(opts.env)];
   const wsQuoted = shQuote(opts.remoteWsDir);
 
   /** @type {string[]} */
@@ -1058,14 +1073,14 @@ export function buildPrepareRemoteScript(opts) {
     'test ! -L "$SLOT_ROOT" && test -O "$SLOT_ROOT" && test "$(stat -c \'%a\' "$SLOT_ROOT" 2>/dev/null || stat -f \'%Lp\' "$SLOT_ROOT")" = "700"',
     'export SCCACHE_SERVER_UDS="$SLOT_ROOT/sccache.sock"',
     'exec 9>"$SLOT_ROOT/slot.lock"',
-    'flock -w 60 9 || { echo "[cursor-burst] canonical build slot $SLOT_ROOT remained locked after 60s" >&2; exit 1; }',
+    'flock -w 120 9 || { echo "[cursor-burst] canonical build slot $SLOT_ROOT remained locked after 120s" >&2; exit 1; }',
     'FIXED_WS="$SLOT_ROOT/ws"',
     'rm -rf "$FIXED_WS"',
     "_cb_restore_ws() {",
     "  local rc=$?",
     "  set +e",
-    '  if [ -n "${RUSTC_WRAPPER:-}" ] && [ -f "${RUSTC_WRAPPER:-}" ] && [ ! -L "${RUSTC_WRAPPER:-}" ] && [ -x "${RUSTC_WRAPPER:-}" ]; then',
-    '    "$RUSTC_WRAPPER" --stop-server >/dev/null 2>&1 || true',
+    '  if [ -S "$SCCACHE_SERVER_UDS" ] && [ -f "$HOME/.local/bin/sccache" ] && [ ! -L "$HOME/.local/bin/sccache" ] && [ -x "$HOME/.local/bin/sccache" ]; then',
+    '    "$HOME/.local/bin/sccache" --stop-server >/dev/null 2>&1 || true',
     "  fi",
     '  rm -f "$SCCACHE_SERVER_UDS" >/dev/null 2>&1 || true',
     "  cd /tmp >/dev/null 2>&1 || true",
@@ -1084,7 +1099,10 @@ export function buildPrepareRemoteScript(opts) {
     'export SCCACHE_BASEDIRS="$FIXED_WS"',
     'rm -f "$SCCACHE_SERVER_UDS"',
     ...sccacheWebdavLines,
+    "(",
+    "  exec 9>&-",
     opts.prepareCmd,
+    ")",
   ].join("\n");
 }
 
@@ -1631,6 +1649,7 @@ export async function executeBurstAction(opts = {}) {
           requestId: `${ownerId}-prep-r1`,
           allowPartial: true,
           runnerPid: process.pid,
+          ...(affinity ? { affinity } : {}),
         });
         const replacements = registerUniqueWorkers(replacementSlots);
         wave1Workers.push(...replacements);
