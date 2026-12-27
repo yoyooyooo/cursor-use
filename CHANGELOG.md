@@ -6,6 +6,10 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.11.2 - 2026-12-27
+
+- `src/modules/pool/service.ts`: wake and verify claimed `FROZEN` / warm slots concurrently (`concurrency: 6`), isolate and auto-archive dead `FROZEN` slots without aborting partial (`--min < --max`) acquisitions, prefer most-recently-probed `FROZEN` slots over alphabetical `slotId` ties, and auto-archive unleased slots inactive beyond 24 hours in `reapInline`.
+
 ## 0.11.1 - 2026-12-27
 
 - `actions/burst`: handle `UNKNOWN_FIELD` responses when falling back from `affinity` against older UDS pool brokers during rolling upgrades.

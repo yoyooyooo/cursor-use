@@ -197,6 +197,7 @@ export function assertZeroKeyDescriptor(
 }
 
 export const STALE_WARM_IDLE_COOLING_MS = 30 * 60 * 1000;
+export const STALE_FROZEN_ARCHIVE_MS = 24 * 60 * 60 * 1000;
 export const ARCHIVED_SLOT_RETENTION_MS = 72 * 60 * 60 * 1000;
 export const POOL_AFFINITY_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
 
@@ -413,6 +414,24 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
         }
       }
     }
+
+    const staleArchiveCutoffMs = nowMs - STALE_FROZEN_ARCHIVE_MS;
+    db.query(`
+      UPDATE pool_slots
+      SET state = 'ARCHIVED',
+          updated_at = ?
+      WHERE state IN ('HOT_IDLE', 'IDLE_WARM', 'FROZEN')
+        AND NOT EXISTS (
+          SELECT 1 FROM pool_leases l
+          WHERE l.slot_id = pool_slots.slot_id AND l.released_at_ms IS NULL
+        )
+        AND (
+          (idle_since_ms IS NOT NULL AND idle_since_ms <= ?)
+          OR (vm_lease_expires_at_ms IS NOT NULL AND vm_lease_expires_at_ms <= ?)
+        )
+        AND (vm_lease_expires_at_ms IS NULL OR vm_lease_expires_at_ms <= ?)
+        AND (last_probed_at_ms IS NULL OR last_probed_at_ms <= ?)
+    `).run(nowIso, staleArchiveCutoffMs, staleArchiveCutoffMs, staleArchiveCutoffMs, staleArchiveCutoffMs);
 
     const staleWarmCutoffMs = nowMs - STALE_WARM_IDLE_COOLING_MS;
     db.query(`
@@ -648,7 +667,12 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
           .filter((s) => !(input.excludeAgentIds?.has(s.agentId)))
           .map((s) => ({ slot: s, score: scoreWarmSlotCandidate(s, nowMs, input.affinityKey) }))
           .filter((x) => Number.isFinite(x.score))
-          .sort((a, b) => b.score - a.score || a.slot.slotId.localeCompare(b.slot.slotId));
+          .sort(
+            (a, b) =>
+              b.score - a.score
+              || (b.slot.lastProbedAtMs ?? b.slot.idleSinceMs ?? 0) - (a.slot.lastProbedAtMs ?? a.slot.idleSinceMs ?? 0)
+              || a.slot.slotId.localeCompare(b.slot.slotId),
+          );
 
         for (const cand of candidates) {
           if (remainingUnfilled.length === 0 || activeCloudLeases >= input.maxActiveVms) break;
@@ -1778,6 +1802,8 @@ export const poolAcquire: (
     });
 
     const runRemoteAllocation = Effect.gen(function* () {
+      let lastWarmHealFailure: Fault | undefined;
+      let attemptedColdCount = 0;
       if (remoteNeededMax > 0) {
         const claimNowMs = yield* Clock.currentTimeMillis;
         const warmClaim = yield* poolStore.claimWarmSlots({
@@ -1805,20 +1831,57 @@ export const poolAcquire: (
           preemptedLeaseIds: warmClaim.preemptedLeaseIds,
         }));
 
-        for (const item of warmClaim.claimed) {
-          const healedDesc = yield* verifyAndHealWarmSlot(item.slot, item.lease, {
-            ttlSeconds: validated.ttlSeconds,
-            keepSimulator: options.keepSimulator,
-            onRemoteLockWritten: !item.replayed
-              ? ({ host, sshUser }) =>
-                  SynchronizedRef.update(rollbackStateRef, (cur) => ({
+        const healOutcomes = yield* Effect.forEach(
+          warmClaim.claimed,
+          (item) =>
+            Effect.result(
+              verifyAndHealWarmSlot(item.slot, item.lease, {
+                ttlSeconds: validated.ttlSeconds,
+                keepSimulator: options.keepSimulator,
+                onRemoteLockWritten: !item.replayed
+                  ? ({ host, sshUser }) =>
+                      SynchronizedRef.update(rollbackStateRef, (cur) => ({
+                        ...cur,
+                        newlyCreatedLeases: cur.newlyCreatedLeases.map((entry) =>
+                          entry.leaseId === item.lease.leaseId ? { ...entry, host, sshUser } : entry,
+                        ),
+                      }))
+                  : undefined,
+              }),
+            ).pipe(Effect.map((outcome) => ({ item, outcome }))),
+          { concurrency: 6 },
+        );
+
+        const replacementColdIds: string[] = [];
+        for (const { item, outcome } of healOutcomes) {
+          if (outcome._tag === "Failure") {
+            lastWarmHealFailure = outcome.failure;
+            yield* Effect.uninterruptible(
+              Effect.gen(function* () {
+                yield* Effect.ignore(
+                  poolStore.finalizeLeaseRelease({
+                    leaseId: item.lease.leaseId,
+                    nextSlotState: "ARCHIVED",
+                    reason: "wake-failed",
+                  }),
+                );
+                const curRollback = yield* SynchronizedRef.get(rollbackStateRef);
+                const entry = curRollback.newlyCreatedLeases.find((e) => e.leaseId === item.lease.leaseId);
+                if (entry) {
+                  if (entry.host) {
+                    yield* cleanupRemoteLeaseLocks([entry]);
+                  }
+                  yield* SynchronizedRef.update(rollbackStateRef, (cur) => ({
                     ...cur,
-                    newlyCreatedLeases: cur.newlyCreatedLeases.map((entry) =>
-                      entry.leaseId === item.lease.leaseId ? { ...entry, host, sshUser } : entry,
-                    ),
-                  }))
-              : undefined,
-          });
+                    newlyCreatedLeases: cur.newlyCreatedLeases.filter((e) => e.leaseId !== item.lease.leaseId),
+                  }));
+                }
+              }),
+            );
+            replacementColdIds.push(`${item.lease.requestId}_cb`);
+            continue;
+          }
+          const healedDesc = outcome.success;
           descriptors.push(healedDesc);
           warmedCount += 1;
           events.push({
@@ -1837,7 +1900,14 @@ export const poolAcquire: (
         }
 
         // 3. Cold-boot remaining unfilled remote request IDs up to `max` while respecting quota bars & ledger reservations
-        for (const coldReqId of warmClaim.unfilledRequestIds) {
+        const coldQueue = [
+          ...warmClaim.unfilledRequestIds,
+          ...(descriptors.length + warmClaim.unfilledRequestIds.length < validated.min
+            ? replacementColdIds.slice(0, validated.min - (descriptors.length + warmClaim.unfilledRequestIds.length))
+            : []),
+        ];
+        attemptedColdCount = coldQueue.length;
+        for (const coldReqId of coldQueue) {
           if (descriptors.length >= validated.max) break;
 
           if (quotaOpt._tag === "Some" && (validated.tier === "cheap" || validated.tier === "tiny")) {
@@ -2022,6 +2092,9 @@ export const poolAcquire: (
       }
 
       if (descriptors.length < validated.min) {
+        if (lastWarmHealFailure && descriptors.length === 0 && attemptedColdCount === 0) {
+          return yield* Effect.fail(lastWarmHealFailure);
+        }
         return yield* Effect.fail(new Fault({
           code: "POOL_CAPACITY_EXHAUSTED",
           message: `Acquired ${descriptors.length}/${validated.min} minimum required pool slot(s) within maxActiveVms=${validated.maxActiveVms}.`,
