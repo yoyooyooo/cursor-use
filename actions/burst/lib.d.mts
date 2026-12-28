@@ -3,6 +3,7 @@ export class BurstError extends Error {
   constructor(code: string, message?: string);
 }
 
+export function detectArchiveCompression(archiveFile: string): "zstd" | "gzip";
 export function getInput(name: string, fallback?: string, env?: NodeJS.ProcessEnv): string;
 export function saveState(key: string, value: string, env?: NodeJS.ProcessEnv): void;
 export function getState(key: string, env?: NodeJS.ProcessEnv): string;
