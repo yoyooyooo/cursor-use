@@ -245,6 +245,7 @@ describe("cursor-use/actions/burst", () => {
         writeFileSync(join(ws, "crates/widget-cards/Cargo.toml"), '[package]\nname = "widget-cards"\nversion = "0.1.0"\n', "utf8");
       };
       populateMockWorkspace();
+      const contentionOnceMarker = join(scratch, "transient-parallel-contention-once");
 
       // Fake `cargo` binary emitting Cargo JSON compiler-artifact lines for 1 runtime bin + 3 test bins
       const fakeBinDir = join(scratch, "fake-bin");
@@ -278,6 +279,8 @@ describe("cursor-use/actions/burst", () => {
           'test -n "$cli_bin" && test -f "$cli_bin"',
           'test ! -e cargo_burst.py',
           'test ! -e dynamic-shards.json',
+          // Inject a one-time parallel-contention flake on mid_suite during Cold Run 1 to prove uncontended isolated retry recovers cleanly!
+          `if [ "$LABEL" = "mid_suite" ] && [ ! -f "${contentionOnceMarker}" ]; then touch "${contentionOnceMarker}"; echo "transient parallel contention" >&2; exit 101; fi`,
           'if [ "${1:-}" = "--exact" ]; then shift; sel="$*"; else sel="$TESTS_LIST"; fi',
           'for name in $sel; do',
           '  printf "%s" "${MOCK_VM_HOST:-local}" > "$LOG_DIR/${LABEL}__${name}.log"',
@@ -344,6 +347,7 @@ describe("cursor-use/actions/burst", () => {
       });
       expect(run1.leasedVms).toBe(1);
       expect(run1.itemsCount).toBe(0);
+      expect(existsSync(contentionOnceMarker)).toBe(true);
       expect(readFileSync(join(execLogDir, "widget_cards__card_0.log"), "utf8")).toBe("100.64.8.1");
       expect(readFileSync(join(execLogDir, "mid_suite__mid_only.log"), "utf8")).toBe("100.64.8.1");
 

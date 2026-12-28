@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 import uuid
@@ -29,6 +30,7 @@ LEDGER_NAME = "cargo-burst-ledger.json"
 SLUG_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 CANONICAL_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 MAX_EXACT_ARGS_PER_CHUNK = 800
+HEAVY_BINARY_BYTES = 64 * 1024 * 1024
 
 
 def _classify_cargo_kind(raw_kinds: list[str]) -> str:
@@ -748,13 +750,19 @@ def cmd_prepare(args: argparse.Namespace, extra_cargo_args: list[str]) -> int:
     local_started = time.monotonic()
     local_serial_sum = 0.0
     observed_local_sec: dict[str, float] = {}
-    failures: list[tuple[str, int, str]] = []
+    failed_invocations: list[tuple[tuple[float, str, str, Path, list[str] | None, Path], int, str]] = []
     timeout_sec = max(10, int(args.timeout_sec))
+    heavy_limit = max(1, local_workers - 1) if local_workers >= 3 else local_workers
+    heavy_sem = threading.Semaphore(heavy_limit)
 
     def _exec_local(
         inv: tuple[float, str, str, Path, list[str] | None, Path],
+        throttle_heavy: bool = True,
     ) -> tuple[str, str, int, float, str]:
         _, t_key, label, exe_path, exact_part, manifest_dir = inv
+        is_heavy_bin = throttle_heavy and int(active_meta[t_key]["raw_bytes"]) >= HEAVY_BINARY_BYTES
+        if is_heavy_bin:
+            heavy_sem.acquire()
         t0 = time.monotonic()
         try:
             if exact_part is not None:
@@ -781,20 +789,50 @@ def cmd_prepare(args: argparse.Namespace, extra_cargo_args: list[str]) -> int:
         except subprocess.TimeoutExpired:
             rc = 124
             combined = f"Timed out after {timeout_sec}s"
+        finally:
+            if is_heavy_bin:
+                heavy_sem.release()
         dt = time.monotonic() - t0
         return t_key, label, rc, dt, combined
 
     if local_invocations:
         with ThreadPoolExecutor(max_workers=local_workers) as pool:
-            futures = [pool.submit(_exec_local, inv) for inv in local_invocations]
-            for fut in as_completed(futures):
+            fut_to_inv = {pool.submit(_exec_local, inv, True): inv for inv in local_invocations}
+            for fut in as_completed(list(fut_to_inv.keys())):
+                inv = fut_to_inv[fut]
                 t_key, label, rc, dt, out = fut.result()
                 local_serial_sum += dt
-                observed_local_sec[t_key] = observed_local_sec.get(t_key, 0.0) + dt
+                if rc == 0:
+                    observed_local_sec[t_key] = observed_local_sec.get(t_key, 0.0) + dt
                 status = "ok" if rc == 0 else f"FAILED(exit={rc})"
                 print(f"[cargo-burst:local] {label} {status} ({dt:.2f}s)", flush=True)
                 if rc != 0:
-                    failures.append((label, rc, out))
+                    failed_invocations.append((inv, rc, out))
+
+    failures: list[tuple[str, int, str]] = []
+    failed_target_keys: set[str] = set()
+    if failed_invocations:
+        can_retry_isolated = local_workers > 1 and len(local_invocations) > 1
+        for inv, first_rc, first_out in failed_invocations:
+            if not can_retry_isolated:
+                failures.append((inv[2], first_rc, first_out))
+                failed_target_keys.add(inv[1])
+                continue
+            t_key, label, retry_rc, retry_dt, retry_out = _exec_local(inv, False)
+            local_serial_sum += retry_dt
+            if retry_rc == 0:
+                observed_local_sec[t_key] = observed_local_sec.get(t_key, 0.0) + retry_dt
+                print(
+                    f"[cargo-burst:retry] {label} passed on isolated retry ({retry_dt:.2f}s) after parallel contention (exit={first_rc})",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[cargo-burst:retry] {label} confirmed FAILED(exit={retry_rc}) on isolated retry ({retry_dt:.2f}s)",
+                    flush=True,
+                )
+                failures.append((label, retry_rc, retry_out or first_out))
+                failed_target_keys.add(t_key)
 
     if args.doctests and not failures:
         doc_t0 = time.monotonic()
@@ -828,15 +866,12 @@ def cmd_prepare(args: argparse.Namespace, extra_cargo_args: list[str]) -> int:
         flush=True,
     )
 
-    if failures:
-        for label, rc, out in failures:
-            print(f"\n=== [cargo-burst:local] FAILURE: {label} (exit {rc}) ===\n{out}", file=sys.stderr, flush=True)
-        return failures[0][1] or 1
-
-    # Persist updated EWMA cargoTargets ledger to both Slot-0 cache and dynamic-shards manifest
+    # Persist updated EWMA cargoTargets ledger for all passing binaries before exiting (even if another target failed)
     alpha = 0.4
     updated_targets: dict[str, dict[str, Any]] = dict(prior_targets)
     for key, m in active_meta.items():
+        if key in failed_target_keys:
+            continue
         prev = updated_targets.get(key) or {}
         obs = observed_local_sec.get(key)
         old_ewma = prev.get("ewmaSlotCostSec")
@@ -869,6 +904,11 @@ def cmd_prepare(args: argparse.Namespace, extra_cargo_args: list[str]) -> int:
             )
         except OSError as exc:
             print(f"[cargo-burst] warning: failed saving slot ledger: {exc}", file=sys.stderr)
+
+    if failures:
+        for label, rc, out in failures:
+            print(f"\n=== [cargo-burst:local] FAILURE: {label} (exit {rc}) ===\n{out}", file=sys.stderr, flush=True)
+        return failures[0][1] or 1
 
     if dynamic_shards_file:
         _atomic_write_json(
