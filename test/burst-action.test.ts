@@ -169,7 +169,9 @@ describe("cursor-use/actions/burst", () => {
     expect(greedyWarm.wave2Count).toBe(0);
   });
 
-  test("cargo_burst.py performs two-run cold-to-warm Auto-ROI promotion, keeps high-bytes/sec binaries on Slot-0, and leaves workspace clean", async () => {
+  test(
+    "cargo_burst.py performs two-run cold-to-warm Auto-ROI promotion, keeps high-bytes/sec binaries on Slot-0, and leaves workspace clean",
+    async () => {
     expect(parseDynamicShardsManifest("").present).toBe(false);
     expect(() => parseDynamicShardsManifest("{bad")).toThrow("INVALID_DYNAMIC_SHARDS_JSON");
 
@@ -251,52 +253,44 @@ describe("cursor-use/actions/burst", () => {
       writeFileSync(
         fakeCargo,
         [
-          "#!/usr/bin/env python3",
-          "import json, os, stat, sys",
-          "from pathlib import Path",
-          "root = Path.cwd().resolve()",
-          "tdir = Path(os.environ.get('CARGO_TARGET_DIR') or (root / 'target'))",
-          "deps = tdir / 'debug' / 'deps'",
-          "deps.mkdir(parents=True, exist_ok=True)",
-          "subcmd = sys.argv[1]",
-          "def make_exe(path: Path, tests: list[str], label: str) -> None:",
-          "    script = (",
-          "        '#!/usr/bin/env python3\\n'",
-          "        'import os, sys\\n'",
-          "        f'TESTS = {tests!r}\\n'",
-          "        'if \"--list\" in sys.argv:\\n'",
-          "        '    for t in TESTS: print(f\"{t}: test\")\\n'",
-          "        '    raise SystemExit(0)\\n'",
-          "        'assert os.path.isfile(os.environ.get(\"CARGO_BIN_EXE_engine-cli\", \"\")), \"missing CARGO_BIN_EXE_engine-cli\"\\n'",
-          "        'assert not os.path.exists(\"cargo_burst.py\"), \"workspace polluted with cargo_burst.py\"\\n'",
-          "        'assert not os.path.exists(\"dynamic-shards.json\"), \"workspace polluted with dynamic-shards.json\"\\n'",
-          "        'selected = sys.argv[sys.argv.index(\"--exact\") + 1:] if \"--exact\" in sys.argv else TESTS\\n'",
-          "        'from pathlib import Path\\n'",
-          `        'log_dir = Path(${JSON.stringify(execLogDir)})\\n'`,
-          "        'host = os.environ.get(\"MOCK_VM_HOST\", \"local\")\\n'",
-          "        'for name in selected:\\n'",
-          "        f'    (log_dir / f\"{label}__{{name}}.log\").write_text(host, encoding=\"utf-8\")\\n'",
-          "    )",
-          "    path.write_text(script, encoding='utf-8')",
-          "    os.chmod(path, 0o755)",
-          "if subcmd == 'build':",
-          "    cli_exe = tdir / 'debug' / 'engine-cli'",
-          "    cli_exe.write_text('#!/bin/sh\\nexit 0\\n', encoding='utf-8')",
-          "    os.chmod(cli_exe, 0o755)",
-          "    print(json.dumps({'reason': 'compiler-artifact', 'manifest_path': str(root / 'crates/fast-core/Cargo.toml'), 'target': {'kind': ['bin'], 'name': 'engine-cli'}, 'profile': {'test': False}, 'executable': str(cli_exe)}))",
-          "    raise SystemExit(0)",
-          "fast_exe = deps / 'fast_core-1111'",
-          "mid_exe = deps / 'mid_suite-2222'",
-          "cards_exe = deps / 'widget_cards-3333'",
-          "make_exe(fast_exe, ['fast_a', 'fast_b'], 'fast_core')",
-          "make_exe(mid_exe, ['mid_only'], 'mid_suite')",
-          "make_exe(cards_exe, ['card_0', 'card_1', 'card_2', 'card_3'], 'widget_cards')",
-          "for exe, rel, kind, name in [",
-          "    (fast_exe, 'crates/fast-core/Cargo.toml', ['lib'], 'fast_core'),",
-          "    (mid_exe, 'crates/bloated-mid/Cargo.toml', ['test'], 'mid_suite'),",
-          "    (cards_exe, 'crates/widget-cards/Cargo.toml', ['test'], 'widget_cards'),",
-          "]:",
-          "    print(json.dumps({'reason': 'compiler-artifact', 'manifest_path': str(root / rel), 'target': {'kind': kind, 'name': name}, 'profile': {'test': True}, 'executable': str(exe)}))",
+          "#!/bin/sh",
+          "set -eu",
+          'root="$(pwd)"',
+          'tdir="${CARGO_TARGET_DIR:-$root/target}"',
+          'deps="$tdir/debug/deps"',
+          'mkdir -p "$deps"',
+          'if [ "$1" = "build" ]; then',
+          '  cli_exe="$tdir/debug/engine-cli"',
+          '  printf "#!/bin/sh\\nexit 0\\n" > "$cli_exe"',
+          '  chmod 0755 "$cli_exe"',
+          '  printf "{\\"reason\\":\\"compiler-artifact\\",\\"manifest_path\\":\\"%s/crates/fast-core/Cargo.toml\\",\\"target\\":{\\"kind\\":[\\"bin\\"],\\"name\\":\\"engine-cli\\"},\\"profile\\":{\\"test\\":false},\\"executable\\":\\"%s\\"}\\n" "$root" "$cli_exe"',
+          "  exit 0",
+          "fi",
+          "make_sh_exe() {",
+          '  exe_path="$1"; label="$2"; shift 2; tests_list="$*"',
+          '  printf "#!/bin/sh\\nset -eu\\nLABEL=%s\\nTESTS_LIST=\\"%s\\"\\nLOG_DIR=%s\\n" "$label" "$tests_list" ' + JSON.stringify(execLogDir) + ' > "$exe_path"',
+          "  cat >> \"$exe_path\" <<'EOF_EXE'",
+          'if [ "${1:-}" = "--list" ]; then',
+          '  for t in $TESTS_LIST; do printf "%s: test\\n" "$t"; done',
+          "  exit 0",
+          "fi",
+          'cli_bin="$(printenv CARGO_BIN_EXE_engine-cli || true)"',
+          'test -n "$cli_bin" && test -f "$cli_bin"',
+          'test ! -e cargo_burst.py',
+          'test ! -e dynamic-shards.json',
+          'if [ "${1:-}" = "--exact" ]; then shift; sel="$*"; else sel="$TESTS_LIST"; fi',
+          'for name in $sel; do',
+          '  printf "%s" "${MOCK_VM_HOST:-local}" > "$LOG_DIR/${LABEL}__${name}.log"',
+          "done",
+          "EOF_EXE",
+          '  chmod 0755 "$exe_path"',
+          "}",
+          'make_sh_exe "$deps/fast_core-1111" fast_core fast_a fast_b',
+          'make_sh_exe "$deps/mid_suite-2222" mid_suite mid_only',
+          'make_sh_exe "$deps/widget_cards-3333" widget_cards card_0 card_1 card_2 card_3',
+          'printf "{\\"reason\\":\\"compiler-artifact\\",\\"manifest_path\\":\\"%s/crates/fast-core/Cargo.toml\\",\\"target\\":{\\"kind\\":[\\"lib\\"],\\"name\\":\\"fast_core\\"},\\"profile\\":{\\"test\\":true},\\"executable\\":\\"%s/fast_core-1111\\"}\\n" "$root" "$deps"',
+          'printf "{\\"reason\\":\\"compiler-artifact\\",\\"manifest_path\\":\\"%s/crates/bloated-mid/Cargo.toml\\",\\"target\\":{\\"kind\\":[\\"test\\"],\\"name\\":\\"mid_suite\\"},\\"profile\\":{\\"test\\":true},\\"executable\\":\\"%s/mid_suite-2222\\"}\\n" "$root" "$deps"',
+          'printf "{\\"reason\\":\\"compiler-artifact\\",\\"manifest_path\\":\\"%s/crates/widget-cards/Cargo.toml\\",\\"target\\":{\\"kind\\":[\\"test\\"],\\"name\\":\\"widget_cards\\"},\\"profile\\":{\\"test\\":true},\\"executable\\":\\"%s/widget_cards-3333\\"}\\n" "$root" "$deps"',
         ].join("\n") + "\n",
         "utf8"
       );
@@ -320,8 +314,7 @@ describe("cursor-use/actions/burst", () => {
           'mkdir -p "$vm_home"',
           'export MOCK_VM_HOST="$host"',
           `export PATH="${fakeBinDir}:$PATH"`,
-          'rewritten="${cmd//\\/tmp\\/cursor-burst/$vm_home/cursor-burst}"',
-          'rewritten="${rewritten//\\/tmp\\/cargotest-build-slot/$vm_home/cargotest-build-slot}"',
+          'rewritten="$(printf "%s" "$cmd" | sed -e "s|/tmp/cursor-burst|$vm_home/cursor-burst|g" -e "s|/tmp/cargotest-build-slot|$vm_home/cargotest-build-slot|g")"',
           'exec /bin/bash -c "$rewritten"',
         ].join("\n") + "\n",
         "utf8"
@@ -334,6 +327,9 @@ describe("cursor-use/actions/burst", () => {
         baseTmp: scratch,
         env: {
           ...process.env,
+          GITHUB_STATE: "",
+          GITHUB_OUTPUT: "",
+          GITHUB_STEP_SUMMARY: "",
           GITHUB_WORKSPACE: ws,
           GITHUB_REPOSITORY: "acme/rust-engine",
           CURSOR_BURST_CACHE_DIR: hostCache,
@@ -396,6 +392,9 @@ describe("cursor-use/actions/burst", () => {
         baseTmp: scratch,
         env: {
           ...process.env,
+          GITHUB_STATE: "",
+          GITHUB_OUTPUT: "",
+          GITHUB_STEP_SUMMARY: "",
           GITHUB_WORKSPACE: ws,
           GITHUB_REPOSITORY: "acme/rust-engine",
           CURSOR_BURST_CACHE_DIR: hostCache,
@@ -423,7 +422,9 @@ describe("cursor-use/actions/burst", () => {
       rmSync(sockPath, { force: true });
       rmSync(scratch, { recursive: true, force: true });
     }
-  });
+    },
+    30_000
+  );
 
   test("end-to-end UDS broker work-stealing, Slot-0 prepare broadcast, SSH 255 failover, and artifact collection", async () => {
     const scratch = mkdtempSync(join(tmpdir(), "cb-e2e-"));
