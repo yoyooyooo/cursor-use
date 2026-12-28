@@ -173,6 +173,8 @@ export class PoolStore extends Context.Service<PoolStore, {
     readonly ephemeralRoot?: string | undefined;
     readonly syncDriver?: "rsync" | "scp" | "artifacts" | undefined;
     readonly descriptor: PoolSlotDescriptor;
+    readonly expiresAtMs?: number | undefined;
+    readonly vmLeaseExpiresAtMs?: number | undefined;
     readonly nowMs?: number | undefined;
   }) => Effect.Effect<void, Fault>;
   readonly selectLeasesForRelease: (input: {
@@ -197,6 +199,7 @@ export class PoolStore extends Context.Service<PoolStore, {
     readonly leaseId: string;
     readonly nextSlotState: PoolSlotState;
     readonly reason: string;
+    readonly vmLeaseExpiresAtMs?: number | undefined;
     readonly nowMs?: number | undefined;
   }) => Effect.Effect<boolean, Fault>;
   readonly rollbackFailedAcquireLeases: (items: ReadonlyArray<{

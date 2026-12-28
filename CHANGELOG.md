@@ -6,6 +6,10 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.11.3 - 2026-12-27
+
+- `src/modules/pool/service.ts` & `src/modules/vm/service.ts`: eliminate the 15m–31m post-`vmLeaseExpiresAtMs` Firecracker freeze cliff on `HOT_IDLE` / `IDLE_WARM` slots by detecting expired or missing `/tmp/cursor-use-lease.expires` holds (`POOL_HOLD_SAFETY_MARGIN_MS = 15s` + remote `HOLD_EXTENDED` / `HOLD_EXPIRED` / `HOLD_ABSENT` verification), re-locking unheld reachable VMs via `vmUp` (`verifyAgent: true`, `waitForUnleasedWindDown: true`) instead of handing out unlocked SSH probes, persisting confirmed `keep-warm` hold timestamps (`vmLeaseExpiresAtMs`) on `pool release`, scoring actively held warm slots above expired-hold cliff slots, and reaping expired leases before live peer discovery in `pool status` / `pool ls`.
+
 ## 0.11.2 - 2026-12-27
 
 - `src/modules/pool/service.ts`: wake and verify claimed `FROZEN` / warm slots concurrently (`concurrency: 6`), isolate and auto-archive dead `FROZEN` slots without aborting partial (`--min < --max`) acquisitions, prefer most-recently-probed `FROZEN` slots over alphabetical `slotId` ties, and auto-archive unleased slots inactive beyond 24 hours in `reapInline`.

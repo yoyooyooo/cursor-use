@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+## 0.11.3 - 2026-12-27
+
+- `src/modules/pool/service.ts` 与 `src/modules/vm/service.ts`：彻底封死 `HOT_IDLE` / `IDLE_WARM` 槽位在超过 `vmLeaseExpiresAtMs` 后的 15m–31m 平台冻结临界窗口（结合 `POOL_HOLD_SAFETY_MARGIN_MS = 15s` 账本安全余量与远端 `/tmp/cursor-use-lease.expires` 的 `HOLD_EXTENDED` / `HOLD_EXPIRED` / `HOLD_ABSENT` 实盘核验），拒绝仅凭裸 SSH 探活直接下发无锁临界 VM，自动走 `vmUp`（含 `verifyAgent: true` 零 Token 续期快路径与 `waitForUnleasedWindDown: true` 收尾平滑等待）重新建立保活租约并重置运行纪元；同时在 `pool release` 确认 `HOLD_CONFIRMED` / `HOLD_MISSING` 时精确写回 `vmLeaseExpiresAtMs`，在候选打分中让有效持锁热槽严格优先于过租约临界槽，并在 `pool status` / `pool ls` 活体探测前先行回收已过期租约。
+
 ## 0.11.2 - 2026-12-27
 
 - `src/modules/pool/service.ts`：并发唤醒与校验已认领的 `FROZEN`/温热槽位（`concurrency: 6`），对无法唤醒的失效休眠槽位执行单槽故障隔离与自动归档（不拖垮 `--min < --max` 弹性获取批次），休眠同分槽位按最近探测活跃时间倒序择优，并在 `reapInline` 中自动归档失活超过 24 小时的过期槽位。

@@ -196,6 +196,7 @@ export function assertZeroKeyDescriptor(
   return validated;
 }
 
+export const POOL_HOLD_SAFETY_MARGIN_MS = 15_000;
 export const STALE_WARM_IDLE_COOLING_MS = 30 * 60 * 1000;
 export const STALE_FROZEN_ARCHIVE_MS = 24 * 60 * 60 * 1000;
 export const ARCHIVED_SLOT_RETENTION_MS = 72 * 60 * 60 * 1000;
@@ -216,11 +217,17 @@ export function scoreWarmSlotCandidate(slot: PoolSlotRecord, nowMs: number, affi
   const hasAffinity = Boolean(affinityKey && slot.lastAffinityKey === affinityKey);
   if (slot.state === "FROZEN") return hasAffinity ? -5 : -10;
   if (slot.state !== "HOT_IDLE" && slot.state !== "IDLE_WARM") return Number.NEGATIVE_INFINITY;
+  const hasActiveTrackedHold =
+    slot.vmLeaseExpiresAtMs !== undefined && slot.vmLeaseExpiresAtMs > nowMs + POOL_HOLD_SAFETY_MARGIN_MS;
+  const hasExpiredTrackedHold = slot.vmLeaseExpiresAtMs !== undefined && !hasActiveTrackedHold;
   let score = 0;
-  if (slot.state === "IDLE_WARM" && (slot.vmLeaseExpiresAtMs ?? 0) > nowMs) {
+  if (slot.state === "IDLE_WARM" && hasActiveTrackedHold) {
     score += 120;
   } else if (slot.freezeStage === "HOT_IDLE") {
     score += 100;
+  }
+  if (hasExpiredTrackedHold) {
+    score -= 90;
   }
   if (slot.hibernateSemantics === "ram_and_disk" && slot.host) score += 60;
   if (slot.syncDriver === "rsync") score += 40;
@@ -872,7 +879,15 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
           message: `Pool lease "${leaseId}" is no longer active; refusing to publish stale READY descriptor.`,
         });
       }
-      db.query("UPDATE pool_leases SET descriptor_json = ? WHERE lease_id = ?").run(JSON.stringify(checked), leaseId);
+      if (patch.expiresAtMs !== undefined) {
+        db.query("UPDATE pool_leases SET descriptor_json = ?, expires_at_ms = ? WHERE lease_id = ?").run(
+          JSON.stringify(checked),
+          patch.expiresAtMs,
+          leaseId,
+        );
+      } else {
+        db.query("UPDATE pool_leases SET descriptor_json = ? WHERE lease_id = ?").run(JSON.stringify(checked), leaseId);
+      }
       db.query(`
         UPDATE pool_slots
         SET host = ?,
@@ -880,6 +895,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
             ssh_user = ?,
             ephemeral_root = COALESCE(?, ephemeral_root),
             sync_driver = COALESCE(?, sync_driver),
+            vm_lease_expires_at_ms = COALESCE(?, vm_lease_expires_at_ms),
             last_probed_at_ms = ?,
             updated_at = ?
         WHERE slot_id = ? AND state = 'LEASED'
@@ -889,6 +905,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
         patch.sshUser,
         patch.ephemeralRoot ?? null,
         patch.syncDriver ?? null,
+        patch.vmLeaseExpiresAtMs ?? null,
         nowMs,
         formatIsoTimestamp(nowMs),
         lease.slot_id,
@@ -971,9 +988,15 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
         "SELECT COUNT(*) AS c FROM pool_leases WHERE slot_id = ? AND released_at_ms IS NULL",
       ).get(lease.slot_id)?.c ?? 0;
       if (otherActive === 0) {
-        db.query(
-          "UPDATE pool_slots SET state = ?, idle_since_ms = ?, updated_at = ? WHERE slot_id = ?",
-        ).run(input.nextSlotState, nowMs, nowIso, lease.slot_id);
+        if (input.vmLeaseExpiresAtMs !== undefined) {
+          db.query(
+            "UPDATE pool_slots SET state = ?, idle_since_ms = ?, vm_lease_expires_at_ms = ?, updated_at = ? WHERE slot_id = ?",
+          ).run(input.nextSlotState, nowMs, input.vmLeaseExpiresAtMs, nowIso, lease.slot_id);
+        } else {
+          db.query(
+            "UPDATE pool_slots SET state = ?, idle_since_ms = ?, updated_at = ? WHERE slot_id = ?",
+          ).run(input.nextSlotState, nowMs, nowIso, lease.slot_id);
+        }
       }
       return true;
     }).immediate()),
@@ -1207,6 +1230,7 @@ function isClusterTaggedVm(item: Pick<DiscoveredVm, "vmName" | "labels" | "targe
 function syncDiscoveredVmsToPool(envFilter?: string) {
   return Effect.gen(function* () {
     const poolStore = yield* PoolStore;
+    yield* Effect.ignore(poolStore.reapExpiredLeases());
     const receiptOpt = yield* Effect.serviceOption(ReceiptStore);
     const pinnedIds = new Set<string>(
       receiptOpt._tag === "Some"
@@ -1216,7 +1240,7 @@ function syncDiscoveredVmsToPool(envFilter?: string) {
     const listed = yield* Effect.result(listVms(envFilter ? { environmentName: envFilter } : {}));
     if (listed._tag === "Failure") return [] as ReadonlyArray<DiscoveredVm>;
     const nowMs = yield* Clock.currentTimeMillis;
-    const nowIso = new Date(nowMs).toISOString();
+    const nowIso = formatIsoTimestamp(nowMs);
     for (const item of listed.success.items) {
       if (!item.agentId) continue;
       if (pinnedIds.has(item.agentId)) continue;
@@ -1226,6 +1250,12 @@ function syncDiscoveredVmsToPool(envFilter?: string) {
       if (isWindowsEnvName(envName)) continue;
       const meta = inferPlatformFromEnvOrUser(envName, item.sshUser);
       const unleasedState: PoolSlotState = item.online && item.sshReachable ? "HOT_IDLE" : "FROZEN";
+      const discoveredVmLeaseExpiresAtMs =
+        item.remainingSeconds > 0
+          ? nowMs + item.remainingSeconds * 1000
+          : item.online && !item.leased
+            ? (item.idleSinceEpoch ? item.idleSinceEpoch * 1000 : nowMs)
+            : undefined;
       yield* poolStore.discoverSlot({
         externallyLeased: item.leased,
         slot: {
@@ -1243,7 +1273,7 @@ function syncDiscoveredVmsToPool(envFilter?: string) {
           reposRoot: meta.reposRoot,
           syncDriver: item.syncDriver ?? "rsync",
           freezeStage: item.freezeStage,
-          ...(item.remainingSeconds > 0 ? { vmLeaseExpiresAtMs: nowMs + item.remainingSeconds * 1000 } : {}),
+          ...(discoveredVmLeaseExpiresAtMs !== undefined ? { vmLeaseExpiresAtMs: discoveredVmLeaseExpiresAtMs } : {}),
           ...(item.idleSinceEpoch ? { idleSinceMs: item.idleSinceEpoch * 1000 } : {}),
           ...(item.sshReachable ? { lastProbedAtMs: nowMs } : {}),
           updatedAt: nowIso,
@@ -1318,14 +1348,23 @@ export function buildPoolSlotHealScript(options: {
     `printf '{"leaseId":%s,"owner":%s,"expiresAtEpoch":%s}\\n' ${shellQuote(JSON.stringify(options.leaseId))} ${shellQuote(JSON.stringify(options.ownerId))} "${expSec}" > "$HOME/.cursor-use/lock.tmp.$$"`,
     'mv -f "$HOME/.cursor-use/lock.tmp.$$" "$HOME/.cursor-use/lock"',
     REMOTE_LOCK_GUARD_RELEASE_LINE,
+    'HOLD_STATUS="HOLD_ABSENT"',
     "if [ -f /tmp/cursor-use-lease.expires ] && [ ! -L /tmp/cursor-use-lease.expires ]; then",
-    '  TMP_HOLD=$(mktemp /tmp/cursor-use-lease.expires.tmp.XXXXXX)',
-    '  chmod 0600 "$TMP_HOLD"',
-    `  printf '%s\\n' "${expSec}" > "$TMP_HOLD"`,
-    '  mv -f "$TMP_HOLD" /tmp/cursor-use-lease.expires',
+    "  OLD_EXP=$(tr -dc '0-9' < /tmp/cursor-use-lease.expires 2>/dev/null || true)",
+    '  if [ -n "$OLD_EXP" ] && [ "$OLD_EXP" -gt "$((NOW_EPOCH + 5))" ]; then',
+    `    NEW_EXP="${expSec}"`,
+    '    if [ "$OLD_EXP" -gt "$NEW_EXP" ]; then NEW_EXP="$OLD_EXP"; fi',
+    '    TMP_HOLD=$(mktemp /tmp/cursor-use-lease.expires.tmp.XXXXXX)',
+    '    chmod 0600 "$TMP_HOLD"',
+    '    printf \'%s\\n\' "$NEW_EXP" > "$TMP_HOLD"',
+    '    mv -f "$TMP_HOLD" /tmp/cursor-use-lease.expires',
+    '    HOLD_STATUS="HOLD_EXTENDED"',
+    "  else",
+    '    HOLD_STATUS="HOLD_EXPIRED"',
+    "  fi",
     "fi",
   ];
-  return ["set -e", ...fencedLock.slice(0, 2), ...platformCheck, ...fencedLock.slice(2), "printf 'POOL_SLOT_READY\\n'"].join("\n");
+  return ["set -e", ...fencedLock.slice(0, 2), ...platformCheck, ...fencedLock.slice(2), 'printf \'POOL_SLOT_READY %s\\n\' "$HOLD_STATUS"'].join("\n");
 }
 
 export function buildFencedLeaseLockClearScript(leaseId: string): string {
@@ -1387,8 +1426,13 @@ function verifyAndHealWarmSlot(
         message: `Pool lease "${lease.leaseId}" on slot "${slot.slotId}" expired before SSH verification began.`,
       }));
     }
+    const hasTrackedHold = slot.vmLeaseExpiresAtMs !== undefined;
+    const holdExpiredInLedger = hasTrackedHold && slot.vmLeaseExpiresAtMs! <= checkNowMs + POOL_HOLD_SAFETY_MARGIN_MS;
+    let effectiveExpiresAtMs = lease.expiresAtMs;
+    let wokeOrExtendedViaVmUp = false;
+    let probeExtendedHold = false;
 
-    const tryProbeHost = (candidateHost: string) =>
+    const tryProbeHost = (candidateHost: string, targetExpiresAtMs = effectiveExpiresAtMs) =>
       Effect.gen(function* () {
         const probeRes = yield* Effect.result(transport.sshExec({
           host: candidateHost,
@@ -1398,7 +1442,7 @@ function verifyAndHealWarmSlot(
             ephemeralRoot: publishedEphemRoot,
             leaseId: lease.leaseId,
             ownerId: lease.ownerId,
-            expiresAtMs: lease.expiresAtMs,
+            expiresAtMs: targetExpiresAtMs,
             keepSimulator: options.keepSimulator,
           }),
           connectTimeoutSeconds: 5,
@@ -1412,16 +1456,28 @@ function verifyAndHealWarmSlot(
         return probeRes;
       });
 
+    const isAcceptablePreWakeProbe = (stdout: string): boolean => {
+      if (!stdout.includes("POOL_SLOT_READY")) return false;
+      if (stdout.includes("HOLD_EXTENDED")) {
+        probeExtendedHold = true;
+        return true;
+      }
+      if (hasTrackedHold && (stdout.includes("HOLD_ABSENT") || stdout.includes("HOLD_EXPIRED"))) {
+        return false;
+      }
+      return true;
+    };
+
     let ready = false;
-    if (host && slot.state !== "FROZEN") {
+    if (host && slot.state !== "FROZEN" && !holdExpiredInLedger) {
       const first = yield* tryProbeHost(host);
-      if (first._tag === "Success" && first.success.exitCode === 0 && first.success.stdout.includes("POOL_SLOT_READY")) {
+      if (first._tag === "Success" && first.success.exitCode === 0 && isAcceptablePreWakeProbe(first.success.stdout)) {
         ready = true;
       }
     }
 
     // Re-resolve rotated Tailscale IP on wake before falling back to vmUp follow-up
-    if (!ready) {
+    if (!ready && !holdExpiredInLedger) {
       const peers = yield* Effect.result(transport.tailscalePeers());
       if (peers._tag === "Success") {
         const match = peers.success.find((p) =>
@@ -1432,7 +1488,7 @@ function verifyAndHealWarmSlot(
         );
         if (match && (match.ip !== host || slot.state === "FROZEN")) {
           const retry = yield* tryProbeHost(match.ip);
-          if (retry._tag === "Success" && retry.success.exitCode === 0 && retry.success.stdout.includes("POOL_SLOT_READY")) {
+          if (retry._tag === "Success" && retry.success.exitCode === 0 && isAcceptablePreWakeProbe(retry.success.stdout)) {
             host = match.ip;
             dnsName = match.dnsName ?? dnsName;
             ready = true;
@@ -1441,11 +1497,14 @@ function verifyAndHealWarmSlot(
       }
     }
 
-    // Disk-only frozen macOS or frozen Linux VM -> wake same agentId via vmUp without minting a new bc-* agent
+    // Frozen VM or unheld post-vmLeaseExpiresAtMs 15m-31m cliff VM -> re-lock/wake same agentId via vmUp
     if (!ready) {
       const woken = yield* vmUp({
         agentId: slot.agentId,
         ttlSeconds: options.ttlSeconds,
+        verifyAgent: true,
+        skipDuplicateNameCheck: true,
+        waitForUnleasedWindDown: true,
       });
       if (!woken.host) {
         return yield* Effect.fail(new Fault({
@@ -1453,14 +1512,18 @@ function verifyAndHealWarmSlot(
           message: `Woke slot "${slot.slotId}" (${slot.agentId}) but no reachable Tailscale host was established.`,
         }));
       }
+      wokeOrExtendedViaVmUp = true;
+      effectiveExpiresAtMs = Math.max(effectiveExpiresAtMs, woken.expiresAtEpoch * 1000);
       host = woken.host;
       sshUser = woken.sshUser === "lume" ? "lume" : slot.sshUser;
       syncDriver = woken.syncDriver ?? syncDriver;
-      const checkAfterWake = yield* tryProbeHost(host);
+      const checkAfterWake = yield* tryProbeHost(host, effectiveExpiresAtMs);
       if (
         checkAfterWake._tag === "Failure"
         || checkAfterWake.success.exitCode !== 0
         || !checkAfterWake.success.stdout.includes("POOL_SLOT_READY")
+        || checkAfterWake.success.stdout.includes("HOLD_ABSENT")
+        || checkAfterWake.success.stdout.includes("HOLD_EXPIRED")
       ) {
         return yield* Effect.fail(new Fault({
           code: "POOL_WAKE_FAILED",
@@ -1474,7 +1537,7 @@ function verifyAndHealWarmSlot(
     }
 
     const finalizeNowMs = yield* Clock.currentTimeMillis;
-    const expiresIso = new Date(lease.expiresAtMs).toISOString();
+    const expiresIso = formatIsoTimestamp(effectiveExpiresAtMs);
     const descriptor = assertZeroKeyDescriptor({
       schema: "cursor-use.pool.descriptor.v1",
       slotId: slot.slotId,
@@ -1496,6 +1559,10 @@ function verifyAndHealWarmSlot(
       selfCompute: false,
       preempted: lease.preempted,
     });
+    const nextVmLeaseExpiresAtMs =
+      wokeOrExtendedViaVmUp || probeExtendedHold || hasTrackedHold
+        ? Math.max(slot.vmLeaseExpiresAtMs ?? 0, effectiveExpiresAtMs)
+        : undefined;
     yield* poolStore.updateLeaseDescriptor(lease.leaseId, {
       host: host!,
       dnsName,
@@ -1503,6 +1570,8 @@ function verifyAndHealWarmSlot(
       ephemeralRoot: publishedEphemRoot,
       syncDriver,
       descriptor,
+      ...(effectiveExpiresAtMs !== lease.expiresAtMs ? { expiresAtMs: effectiveExpiresAtMs } : {}),
+      ...(nextVmLeaseExpiresAtMs !== undefined ? { vmLeaseExpiresAtMs: nextVmLeaseExpiresAtMs } : {}),
       nowMs: finalizeNowMs,
     });
     return descriptor;
@@ -2563,6 +2632,7 @@ export const poolRelease: (options: {
           leaseId: lease.leaseId,
           nextSlotState: "FROZEN",
           reason: downRes._tag === "Failure" ? "quarantined" : "released",
+          ...(slot.vmLeaseExpiresAtMs !== undefined ? { vmLeaseExpiresAtMs: nowMs } : {}),
         });
         items.push({
           slotId: slot.slotId,
@@ -2576,8 +2646,8 @@ export const poolRelease: (options: {
       }
       // effectiveKeepWarm > 0: keep active lease unclaimable until fenced remote cleanup succeeds
       let holdConfirmed = false;
+      const expEpoch = nowSec + effectiveKeepWarm;
       if (slot.host) {
-        const expEpoch = nowSec + effectiveKeepWarm;
         const sshRes = yield* Effect.result(transport.sshExec({
           host: slot.host,
           user: slot.sshUser,
@@ -2602,16 +2672,16 @@ export const poolRelease: (options: {
         }
         holdConfirmed = sshRes.success.stdout.includes("HOLD_CONFIRMED");
       }
-      const nextState: PoolSlotState = slot.platform === "macos"
-        ? (holdConfirmed ? "IDLE_WARM" : "HOT_IDLE")
-        : "IDLE_WARM";
+      const nextState: PoolSlotState = holdConfirmed ? "IDLE_WARM" : "HOT_IDLE";
       const actionLabel = slot.platform === "macos"
         ? (holdConfirmed ? "idle-warm-hold" : "hot-idle-unconfirmed-hold")
-        : "hot-idle-warm";
+        : (holdConfirmed ? "hot-idle-warm" : "hot-idle-unconfirmed-hold");
+      const releaseVmLeaseExpiresAtMs = slot.host ? (holdConfirmed ? expEpoch * 1000 : nowMs) : undefined;
       yield* poolStore.finalizeLeaseRelease({
         leaseId: lease.leaseId,
         nextSlotState: nextState,
         reason: "keep-warm",
+        ...(releaseVmLeaseExpiresAtMs !== undefined ? { vmLeaseExpiresAtMs: releaseVmLeaseExpiresAtMs } : {}),
       });
       items.push({
         slotId: slot.slotId,
