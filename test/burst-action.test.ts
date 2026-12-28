@@ -772,4 +772,103 @@ exit 0
       rmSync(scratch, { recursive: true, force: true });
     }
   });
+
+  test("poison-worker fast-fail circuit breaker quarantines a broken peer VM and completes all shards on healthy peers", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "cb-poison-"));
+    const sockPath = join("/tmp", `cb-ps-${process.pid}-${Date.now()}.sock`);
+    const releaseCalls: Array<Record<string, unknown>> = [];
+    const server = createServer(conn => {
+      let buf = "";
+      conn.on("data", chunk => {
+        buf += chunk.toString("utf8");
+        const idx = buf.indexOf("\n");
+        if (idx === -1) return;
+        const req = JSON.parse(buf.slice(0, idx));
+        if (req.verb === "vm_pool.status") {
+          conn.end(
+            JSON.stringify({
+              ok: true,
+              slots: [
+                { id: "s1", env: "env-linux", state: "hot-idle" },
+                { id: "s2", env: "env-linux", state: "hot-idle" },
+              ],
+              ciQuota: { availableSlots: 4 },
+            }) + "\n"
+          );
+        } else if (req.verb === "vm_pool.acquire") {
+          conn.end(
+            JSON.stringify({
+              ok: true,
+              slots: [
+                { slotId: "s1", leaseId: "l-healthy", vmName: "pool-healthy-1", envName: "env-linux", host: "100.64.5.1", sshUser: "ubuntu" },
+                { slotId: "s2", leaseId: "l-poison", vmName: "pool-poison-2", envName: "env-linux", host: "100.64.5.2", sshUser: "ubuntu" },
+              ],
+            }) + "\n"
+          );
+        } else if (req.verb === "vm_pool.release") {
+          releaseCalls.push(req.params || {});
+          conn.end(JSON.stringify({ ok: true, released: true }) + "\n");
+        }
+      });
+    });
+    await new Promise<void>(res => server.listen(sockPath, res));
+
+    try {
+      const ws = join(scratch, "repo");
+      mkdirSync(join(ws, "jobs"), { recursive: true });
+      for (let i = 1; i <= 6; i++) {
+        writeFileSync(join(ws, "jobs", `j${i}.sh`), `#!/usr/bin/env bash\nsleep 0.05\necho "ok-${i}"\n`, "utf8");
+      }
+      const vmRootBase = join(scratch, "vms");
+      const fakeSsh = join(scratch, "fake-ssh.sh");
+      writeFileSync(
+        fakeSsh,
+        [
+          "#!/usr/bin/env bash",
+          "set -euo pipefail",
+          'if [[ "$*" == *" -O exit "* ]]; then exit 0; fi',
+          "target=''",
+          "cmd=''",
+          "while [[ $# -gt 0 ]]; do",
+          '  case "$1" in -F|-o|-R) shift 2 ;; *@*) target="$1"; shift; cmd="$*"; break ;; *) shift ;; esac',
+          "done",
+          'host="${target#*@}"',
+          // Simulate missing toolchain on 100.64.5.2 failing every shard command instantly with exit 1!
+          'if [[ "$host" == "100.64.5.2" && "$cmd" == *"BURST_SHARD_FILE"* ]]; then echo "missing prebaked toolchain" >&2; exit 1; fi',
+          `vm_home="${vmRootBase}/\${host}"`,
+          'mkdir -p "$vm_home"',
+          'rewritten="${cmd//\\/tmp\\/cursor-burst/$vm_home/cursor-burst}"',
+          'exec /bin/bash -c "$rewritten"',
+        ].join("\n") + "\n",
+        "utf8"
+      );
+      chmodSync(fakeSsh, 0o755);
+      const ghSummary = join(scratch, "summary.md");
+      writeFileSync(ghSummary, "", "utf8");
+
+      const res = await executeBurstAction({
+        baseTmp: scratch,
+        env: {
+          ...process.env,
+          GITHUB_WORKSPACE: ws,
+          GITHUB_REPOSITORY: "acme/rust-engine",
+          GITHUB_STEP_SUMMARY: ghSummary,
+          CURSOR_BURST_CACHE_DIR: "off",
+          CURSOR_USE_BROKER_SOCK: sockPath,
+          CURSOR_BURST_SSH_BIN: fakeSsh,
+          "INPUT_SHARD-GLOBS": "jobs/*.sh",
+          "INPUT_SHARD-CMD": 'for f in $BURST_SHARD_ITEMS; do bash "$f"; done',
+          "INPUT_BATCH-MAX-ITEMS": "1",
+          "INPUT_SHARDING": "2",
+        },
+      });
+      expect(res.itemsCount).toBe(6);
+      expect(releaseCalls.some(p => p.leaseId === "l-poison" && p.keepWarm === "0s")).toBe(true);
+      expect(readFileSync(ghSummary, "utf8")).toContain("Quarantined (Fast-Fail exit 1)");
+    } finally {
+      server.close();
+      rmSync(sockPath, { force: true });
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
 });

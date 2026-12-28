@@ -6,6 +6,10 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.11.5 - 2026-12-27
+
+- `src/modules/pool/service.ts` & `actions/burst`: prevent passive Tailscale peer discovery from drafting bespoke user-named interactive VMs (`vm up --name <custom>` without `pool-*` prefix) into `pool_slots` and automatically evict any legacy unleased non-`pool-*` entries during `reapInline`; add a poison-worker fast-fail circuit breaker in `actions/burst` so a misconfigured or broken peer VM that fails its initial shard in `<2s` with zero prior passes is immediately quarantined (`keepWarm: "0s"`) and its shard re-queued onto healthy peers rather than draining the shared work-stealing queue.
+
 ## 0.11.4 - 2026-12-27
 
 - `actions/burst`: expose a persistent `0700` out-of-workspace `CURSOR_BURST_SLOT_CACHE` directory (`/tmp/<slug>-build-slot-<uid>/cache`) during `canonical-build-slot` `prepare-cmd` runs so incremental build caches (`CARGO_TARGET_DIR`, `.fingerprint`, `build.rs` outputs) survive across CI runs without bloating the broadcast workspace archive; auto-negotiate multi-threaded `zstd -1 -T0` compression (with magic-byte `zstd`/`gzip` detection and transparent `gzip` fallback) when pulling and distributing `prepare-cmd` workspaces; pre-warm Stage-2 peer SSH `ControlMaster` mux connections in parallel with the Slot-0 archive pull; and stream Wave-1 worker launch with zero peer barrier on multi-batch queues so Slot-0 begins executing shard #1 immediately while each peer joins work-stealing upon finishing extraction.
