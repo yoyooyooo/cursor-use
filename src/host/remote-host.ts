@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { inferCallerPoolContext } from "../platform/caller-context.ts";
 import { parseSshHostUrl, tryLoadUserConfigSync, type ParsedSshHost } from "../platform/config.ts";
 import { parseDurationSeconds } from "../kernel/duration.ts";
 import { assertInput, Fault } from "../kernel/errors.ts";
@@ -534,7 +535,7 @@ function pullRemoteRelayPathToLocal(
 
 function findVmSyncPositionalIndices(args: ReadonlyArray<string>): [number, number] | undefined {
   const valueFlags = new Set([
-    "--name", "--id", "--agent-id", "--request-id", "--ssh-user", "--tailscale-tag",
+    "--name", "--id", "--agent-id", "--request-id", "--lease-id", "--ssh-user", "--tailscale-tag",
     "--host", "--timeout", "--connect-timeout", "--retries",
   ]);
   const pos: number[] = [];
@@ -693,6 +694,24 @@ export function forwardToRemoteHost(
   };
 
   try {
+    if (key2 === "pool acquire") {
+      const hasAffinity = extractFlagValue(forwardedArgs, ["--affinity"]).value !== undefined;
+      const hasPurpose = extractFlagValue(forwardedArgs, ["--purpose"]).value !== undefined;
+      const hasOwnerId = extractFlagValue(forwardedArgs, ["--owner-id"]).value !== undefined;
+      if (!hasAffinity || !hasPurpose || !hasOwnerId) {
+        const inferred = inferCallerPoolContext({ cwd: options.cwd, env });
+        if (!hasAffinity && inferred.affinity) {
+          forwardedArgs.push("--affinity", inferred.affinity);
+        }
+        if (!hasPurpose && inferred.purpose) {
+          forwardedArgs.push("--purpose", inferred.purpose);
+        }
+        if (!hasOwnerId && inferred.ownerId) {
+          forwardedArgs.push("--owner-id", inferred.ownerId);
+        }
+      }
+    }
+
     // --- Local input file rewrites ---
     const promptFile = extractFlagValue(forwardedArgs, ["--prompt-file"]);
     if (promptFile.value !== undefined && promptFile.value !== "-") {

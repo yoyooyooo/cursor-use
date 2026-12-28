@@ -1548,7 +1548,7 @@ function isVerifiedTailscalePeerHost(
   return peers.some((p) => p.online && p.ip === host && (!tailscaleTag || p.tags.includes(tailscaleTag)));
 }
 
-function resolveTargetVm(selector: {
+export function resolveTargetVm(selector: {
   readonly name?: string | undefined;
   readonly host?: string | undefined;
   readonly offOk?: boolean | undefined;
@@ -3099,6 +3099,7 @@ export type VmExecOptions = {
   readonly command?: string | undefined;
   readonly argv?: ReadonlyArray<string> | undefined;
   readonly cwd?: string | undefined;
+  readonly ensureCwdExists?: boolean | undefined;
   readonly sshUser?: string | undefined;
   readonly tailscaleTag?: string | undefined;
   readonly timeoutSeconds?: number | undefined;
@@ -3109,6 +3110,7 @@ export type VmExecOptions = {
   readonly stdinFile?: string | undefined;
   readonly detach?: boolean | undefined;
   readonly logFile?: string | undefined;
+  readonly preResolvedTarget?: ResolvedVmTarget | undefined;
 };
 
 function buildDetachedLaunchCommand(shellExpr: string, logTarget: string): string {
@@ -3434,7 +3436,9 @@ export const vmExec = Effect.fn("vm.exec")(function* (options: VmExecOptions) {
       const validatedLog = isDetach ? (options.logFile !== undefined ? validateRemoteSyncPath(options.logFile) : "/dev/null") : undefined;
       const baseExpr = hasCmd ? options.command! : options.argv!.map(shellQuote).join(" ");
       const envHydrate = '_cu_env="${CURSOR_USE_ENV_FILE:-$HOME/.config/cursor-use/env.sh}"; if [ -f "$_cu_env" ] && [ -r "$_cu_env" ]; then set -a; . "$_cu_env" >/dev/null 2>&1 || true; set +a; fi; ';
-      const innerExpr = options.cwd ? `cd -- ${shellQuote(options.cwd)} && ${baseExpr}` : baseExpr;
+      const innerExpr = options.cwd
+        ? `${options.ensureCwdExists ? `mkdir -p -- ${shellQuote(options.cwd)} && ` : ""}cd -- ${shellQuote(options.cwd)} && ${baseExpr}`
+        : baseExpr;
       return {
         shellExpr: `${envHydrate}${innerExpr}`,
         detach: isDetach,
@@ -3450,16 +3454,18 @@ export const vmExec = Effect.fn("vm.exec")(function* (options: VmExecOptions) {
       if (match) yield* assertSshSupportedForTarget(match, "exec");
     }
 
-    const ready = yield* ensureSshTargetReady({
-      name: options.name,
-      agentId: options.agentId,
-      requestId: options.requestId,
-      sshUser,
-      sshUsers,
-      explicitSshUser,
-      tailscaleTag,
-      connectTimeoutSeconds,
-    });
+    const ready = options.preResolvedTarget?.host && options.preResolvedTarget.sshReachable
+      ? { target: options.preResolvedTarget, woken: false, rolloverGrace: false }
+      : yield* ensureSshTargetReady({
+          name: options.name,
+          agentId: options.agentId,
+          requestId: options.requestId,
+          sshUser,
+          sshUsers,
+          explicitSshUser,
+          tailscaleTag,
+          connectTimeoutSeconds,
+        });
     const { target, woken } = ready;
     yield* assertSshSupportedForTarget(target, "exec");
     if (!target.sshReachable || !target.host) {
@@ -3566,6 +3572,7 @@ export type VmSyncOptions = {
   readonly deleteExtraneous?: boolean | undefined;
   readonly artifactOptions?: DownloadOptions | undefined;
   readonly maxRetries?: number | undefined;
+  readonly preResolvedTarget?: ResolvedVmTarget | undefined;
 };
 
 const TRANSIENT_RSYNC_EXIT_CODES = new Set([12, 23, 24, 30, 35, 255]);
@@ -3619,7 +3626,7 @@ export const vmSync = Effect.fn("vm.sync")(function* (options: VmSyncOptions) {
       const match = receipts.find((r) => r.agentId === options.agentId && r.state === "submitted");
       if (match) yield* assertSshSupportedForTarget(match, "push");
     }
-    const initialTarget = yield* resolveTargetVm({
+    const initialTarget = options.preResolvedTarget ?? (yield* resolveTargetVm({
       name: options.name,
       offOk: options.direction === "pull",
       agentId: options.agentId,
@@ -3629,7 +3636,7 @@ export const vmSync = Effect.fn("vm.sync")(function* (options: VmSyncOptions) {
       explicitSshUser,
       tailscaleTag,
       connectTimeoutSeconds,
-    });
+    }));
     if (options.direction === "push") {
       yield* assertSshSupportedForTarget(initialTarget, "push");
     }
@@ -3795,6 +3802,7 @@ export type VmSshOptions = {
   readonly sshUser?: string | undefined;
   readonly tailscaleTag?: string | undefined;
   readonly printOnly?: boolean | undefined;
+  readonly preResolvedTarget?: ResolvedVmTarget | undefined;
 };
 
 export function vmSsh(options: VmSshOptions) {
@@ -3812,18 +3820,20 @@ export function vmSsh(options: VmSshOptions) {
       if (match) yield* assertSshSupportedForTarget(match, "ssh");
     }
     const { target } = willRunInteractive
-      ? yield* ensureSshTargetReady({
-          name: options.name,
-          agentId: options.agentId,
-          requestId: options.requestId,
-          sshUser,
-          sshUsers,
-          explicitSshUser,
-          tailscaleTag,
-          connectTimeoutSeconds,
-        })
+      ? (options.preResolvedTarget?.host && options.preResolvedTarget.sshReachable
+          ? { target: options.preResolvedTarget }
+          : yield* ensureSshTargetReady({
+              name: options.name,
+              agentId: options.agentId,
+              requestId: options.requestId,
+              sshUser,
+              sshUsers,
+              explicitSshUser,
+              tailscaleTag,
+              connectTimeoutSeconds,
+            }))
       : {
-          target: yield* resolveTargetVm({
+          target: options.preResolvedTarget ?? (yield* resolveTargetVm({
             name: options.name,
             agentId: options.agentId,
             requestId: options.requestId,
@@ -3832,7 +3842,7 @@ export function vmSsh(options: VmSshOptions) {
             explicitSshUser,
             tailscaleTag,
             connectTimeoutSeconds,
-          }),
+          })),
         };
     yield* assertSshSupportedForTarget(target, "ssh");
     if (!target.sshReachable || !target.host) {

@@ -1372,6 +1372,8 @@ export type PoolServeDeps<R = never> = {
     readonly ttlSeconds?: number | undefined;
     readonly tier?: string | undefined;
     readonly priority?: "high" | "normal" | "eco" | undefined;
+    readonly affinity?: string | undefined;
+    readonly purpose?: string | undefined;
     readonly keepSimulator?: boolean | undefined;
     readonly requestId?: string | undefined;
   }) => Effect.Effect<unknown, Fault, R>;
@@ -1413,6 +1415,7 @@ export type PoolServeDeps<R = never> = {
     readonly ownerId: string;
     readonly leaseId?: string | undefined;
     readonly ttlSeconds?: number | undefined;
+    readonly purpose?: string | undefined;
     readonly recommendRolloverAfterSeconds?: number | undefined;
     readonly enforceDelegatedOwner: true;
   }) => Effect.Effect<unknown, Fault, R>) | undefined;
@@ -1536,6 +1539,7 @@ export function handlePoolRpcRequest<R = never>(
         leaseId: typeof params.leaseId === "string" ? params.leaseId : undefined,
         ownerId: delegation.ownerId,
         ttlSeconds: typeof params.ttlSeconds === "number" ? params.ttlSeconds : undefined,
+        purpose: typeof params.purpose === "string" ? params.purpose : undefined,
         recommendRolloverAfterSeconds: typeof params.recommendRolloverAfterSeconds === "number"
           ? params.recommendRolloverAfterSeconds
           : undefined,
@@ -1735,6 +1739,8 @@ export function handlePoolRpcRequest<R = never>(
                 ttlSeconds: typeof params.ttlSeconds === "number" ? params.ttlSeconds : undefined,
                 tier: typeof params.tier === "string" ? params.tier : undefined,
                 priority: params.priority === "high" || params.priority === "normal" || params.priority === "eco" ? params.priority : undefined,
+                affinity: typeof params.affinity === "string" ? params.affinity : undefined,
+                purpose: typeof params.purpose === "string" ? params.purpose : undefined,
                 keepSimulator: params.keepSimulator === true,
                 requestId: typeof params.requestId === "string" ? params.requestId : undefined,
               }),

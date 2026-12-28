@@ -350,8 +350,20 @@ export function createPoolProvider(opts = {}) {
         const params = {
           ...baseParams,
           ...(req.affinity ? { affinity: req.affinity } : {}),
+          ...(req.purpose ? { purpose: req.purpose } : {}),
         };
         let res = await udsBrokerRpc(candidateSock, "vm_pool.acquire", params, req.requestId, 430_000);
+        if (
+          !res.ok &&
+          req.purpose &&
+          (res.code === "UNKNOWN_FIELD" || res.code === "UNKNOWN_PARAM" || res.code === "INVALID_PARAMS")
+        ) {
+          const affOnly = {
+            ...baseParams,
+            ...(req.affinity ? { affinity: req.affinity } : {}),
+          };
+          res = await udsBrokerRpc(candidateSock, "vm_pool.acquire", affOnly, `${req.requestId}-np`, 430_000);
+        }
         if (
           !res.ok &&
           req.affinity &&
@@ -470,12 +482,24 @@ export function createPoolProvider(opts = {}) {
         "--format",
         "json",
       ];
-      const args = req.affinity ? [...baseArgs, "--affinity", req.affinity] : baseArgs;
+      const affArgs = req.affinity ? [...baseArgs, "--affinity", req.affinity] : baseArgs;
+      const args = req.purpose ? [...affArgs, "--purpose", req.purpose] : affArgs;
       let res = await runSubprocess(bin, args, {
         env,
         activeProcs: opts.activeProcs,
         timeoutMs: 430_000,
       });
+      if (
+        res.code !== 0 &&
+        req.purpose &&
+        /unknown (?:option|flag)|--purpose/i.test(`${res.stderr}\n${res.stdout}`)
+      ) {
+        res = await runSubprocess(bin, affArgs, {
+          env,
+          activeProcs: opts.activeProcs,
+          timeoutMs: 430_000,
+        });
+      }
       if (
         res.code !== 0 &&
         req.affinity &&
@@ -1607,6 +1631,17 @@ export async function executeBurstAction(opts = {}) {
   const failFast = getInput("fail-fast", "false", env).toLowerCase() === "true";
   const explicitBrokerSock = getInput("broker-socket", "", env);
   const affinity = resolveBurstAffinity(getInput("affinity", "", env), env);
+  const burstLabelBase = [
+    affinity,
+    String(env.GITHUB_WORKFLOW || "burst").trim(),
+    String(env.GITHUB_JOB || "").trim(),
+  ]
+    .filter(Boolean)
+    .join(" / ")
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .trim()
+    .slice(0, 128);
+  const buildPhasePurpose = phase => (burstLabelBase ? `${burstLabelBase} (${phase})`.slice(0, 160) : `burst (${phase})`);
   const excludeGit = getInput("exclude-git", "false", env).toLowerCase() === "true";
   const canonicalSlotSlug = parseCanonicalBuildSlot(getInput("canonical-build-slot", "false", env));
   const sccacheWebdav = parseSccacheWebdavConfig(
@@ -1842,6 +1877,7 @@ export async function executeBurstAction(opts = {}) {
         allowPartial: true,
         runnerPid: process.pid,
         ...(affinity ? { affinity } : {}),
+        purpose: buildPhasePurpose(prepareCmd ? "prepare" : "wave-1"),
       }),
       packLocalPromise,
     ]);
@@ -1947,6 +1983,7 @@ export async function executeBurstAction(opts = {}) {
           allowPartial: true,
           runnerPid: process.pid,
           ...(affinity ? { affinity } : {}),
+          purpose: buildPhasePurpose("prepare-retry"),
         });
         const replacements = registerUniqueWorkers(replacementSlots);
         wave1Workers.push(...replacements);
@@ -2125,6 +2162,8 @@ export async function executeBurstAction(opts = {}) {
                 requestId: `${ownerId}-w1`,
                 allowPartial: true,
                 runnerPid: process.pid,
+                ...(affinity ? { affinity } : {}),
+                purpose: buildPhasePurpose("wave-1"),
               })
               .catch(err => {
                 process.stderr.write(`[cursor-burst] warning: lazy Wave-1 peer acquire degraded to Slot-0: ${String(err)}\n`);
@@ -2332,6 +2371,8 @@ export async function executeBurstAction(opts = {}) {
             requestId: `${ownerId}-w2`,
             allowPartial: true,
             runnerPid: process.pid,
+            ...(affinity ? { affinity } : {}),
+            purpose: buildPhasePurpose("wave-2"),
           });
           const wave2Workers = wave2Slots.map(registerWorker);
           if (aborted || stopDispatch || failures.length > 0 || queue.length === 0) {
@@ -2374,6 +2415,8 @@ export async function executeBurstAction(opts = {}) {
         requestId: `${ownerId}-rescue`,
         allowPartial: true,
         runnerPid: process.pid,
+        ...(affinity ? { affinity } : {}),
+        purpose: buildPhasePurpose("rescue"),
       });
       if (rescueSlots[0]) {
         const rw = registerWorker(rescueSlots[0]);
