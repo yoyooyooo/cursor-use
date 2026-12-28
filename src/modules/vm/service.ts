@@ -2076,6 +2076,7 @@ export type VmUpLaunchOptions = {
   readonly forceRelock?: boolean | undefined;
   readonly relockReason?: "phantom-lease-idle" | "dead-ssh-active-run" | undefined;
   readonly verifyAgent?: boolean | undefined;
+  readonly waitForUnleasedWindDown?: boolean | undefined;
   readonly delegatePool?: number | undefined;
   readonly delegateEnvs?: string | ReadonlyArray<string> | undefined;
   readonly delegateEndpoint?: string | undefined;
@@ -2629,6 +2630,25 @@ export const vmUp = Effect.fn("vm.up")(
             const polled = yield* Effect.option(operations.getRun(agent.id, currentRun.success.id));
             if (polled._tag === "None" || !operations.activeRunStatuses.has(polled.value.status)) break;
             yield* Effect.sleep(1_000);
+          }
+        } else if (options.waitForUnleasedWindDown && !target.leased) {
+          const windDownDeadline = (yield* Clock.currentTimeMillis) + 15_000;
+          let settled = false;
+          while ((yield* Clock.currentTimeMillis) < windDownDeadline) {
+            yield* Effect.sleep(1_500);
+            const polled = yield* Effect.option(operations.getRun(agent.id, currentRun.success.id));
+            if (polled._tag === "None" || !operations.activeRunStatuses.has(polled.value.status)) {
+              settled = true;
+              break;
+            }
+          }
+          if (!settled) {
+            return yield* Effect.fail(new Fault({
+              code: "CONFLICT",
+              providerCode: "agent_busy",
+              message: "Agent has an active run without a live SSH lease file; cannot hot-extend without SSH or queue a follow-up while busy.",
+              details: { agentId: target.agentId, runId: currentRun.success.id, status: currentRun.success.status },
+            }));
           }
         } else {
           return yield* Effect.fail(new Fault({

@@ -17,12 +17,15 @@ import {
   buildFencedWarmReleaseScript,
   buildPoolSlotHealScript,
   makePoolStore,
+  POOL_HOLD_SAFETY_MARGIN_MS,
   PoolStore,
   poolAcquire,
   poolRelease,
   poolRenew,
   poolStatus,
+  scoreWarmSlotCandidate,
   type PoolSlotDescriptor,
+  type PoolSlotRecord,
 } from "../src/modules/pool/service.ts";
 import { makeQuotaStore, QuotaStore } from "../src/platform/quota.ts";
 import { makeReceiptStore, ReceiptStore } from "../src/platform/receipts.ts";
@@ -1066,6 +1069,322 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
       const postSlots = await Effect.runPromise(poolStore.listSlots({ envName: "env-linux" }));
       expect(postSlots.find(s => s.slotId === "slot-f3-dead")?.state).toBe("ARCHIVED");
     } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("v0.11.3: poolAcquire seals the 15m-31m post-vmLeaseExpiresAtMs freeze cliff via vmUp re-lock, verifies remote HOLD_EXTENDED, ranks held slots above expired-hold cliff slots, and persists release hold expiry", async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "cu-pool-v0113-"));
+    const prevApiKey = process.env.CURSOR_API_KEY;
+    process.env.CURSOR_API_KEY = "crsr_test_v0113_dummy";
+    try {
+      const stateDir = join(sandbox, "state");
+      const poolStore = makePoolStore(stateDir);
+      const receiptStore = makeReceiptStore(stateDir);
+      const quotaStore = makeQuotaStore(stateDir);
+      const now = Date.now();
+
+      // 1. Scoring: actively held warm slot beats expired-hold [15m, 31m] cliff slot even when cliff slot has soft affinity
+      const baseSlot: PoolSlotRecord = {
+        slotId: "slot-a",
+        agentId: "bc-a1111111-1111-1111-1111-111111111111",
+        envName: "env-linux",
+        platform: "linux",
+        hibernateSemantics: "ram_and_disk",
+        state: "IDLE_WARM",
+        host: "100.64.90.11",
+        sshUser: "ubuntu",
+        ephemeralRoot: "/dev/shm/cursor-slot",
+        reposRoot: "/workspace",
+        syncDriver: "rsync",
+        freezeStage: "HOT_IDLE",
+        lastProbedAtMs: now - 30_000,
+        updatedAt: new Date(now).toISOString(),
+      };
+      const heldNoAffinity: PoolSlotRecord = {
+        ...baseSlot,
+        slotId: "slot-held",
+        vmLeaseExpiresAtMs: now + 600_000,
+      };
+      const expiredCliffWithAffinity: PoolSlotRecord = {
+        ...baseSlot,
+        slotId: "slot-cliff",
+        vmLeaseExpiresAtMs: now - 720_000,
+        lastAffinityKey: "acme/core-app",
+      };
+      const nearExpiryCliff: PoolSlotRecord = {
+        ...baseSlot,
+        slotId: "slot-near-exp",
+        vmLeaseExpiresAtMs: now + POOL_HOLD_SAFETY_MARGIN_MS - 1_000,
+      };
+      const frozenWithAffinity: PoolSlotRecord = {
+        ...expiredCliffWithAffinity,
+        slotId: "slot-frozen",
+        state: "FROZEN",
+      };
+      expect(scoreWarmSlotCandidate(heldNoAffinity, now, "acme/core-app")).toBeGreaterThan(
+        scoreWarmSlotCandidate(expiredCliffWithAffinity, now, "acme/core-app"),
+      );
+      expect(scoreWarmSlotCandidate(heldNoAffinity, now)).toBeGreaterThan(
+        scoreWarmSlotCandidate(nearExpiryCliff, now),
+      );
+      expect(scoreWarmSlotCandidate(expiredCliffWithAffinity, now, "acme/core-app")).toBeGreaterThan(
+        scoreWarmSlotCandidate(frozenWithAffinity, now, "acme/core-app"),
+      );
+
+      // 2. Seed two online SSH-reachable warm slots:
+      //    - slot-cliff-1: ledger vmLeaseExpiresAtMs expired 12m ago (27m idle, SSH still alive, winding down hold run)
+      //    - slot-missing-hold-2: ledger vmLeaseExpiresAtMs is future (+10m), but remote /tmp/cursor-use-lease.expires vanished (HOLD_ABSENT)
+      const cliffAgentId = "bc-c1111111-1111-1111-1111-111111111111";
+      const missingHoldAgentId = "bc-c2222222-2222-2222-2222-222222222222";
+      await Effect.runPromise(poolStore.upsertSlot({
+        slotId: "slot-cliff-1",
+        agentId: cliffAgentId,
+        vmName: "pool-cliff-1",
+        envName: "env-linux",
+        platform: "linux",
+        hibernateSemantics: "ram_and_disk",
+        state: "HOT_IDLE",
+        host: "100.64.91.11",
+        dnsName: "cliff1.ts.net",
+        sshUser: "ubuntu",
+        ephemeralRoot: "/dev/shm/cursor-slot",
+        reposRoot: "/workspace",
+        syncDriver: "rsync",
+        freezeStage: "HOT_IDLE",
+        idleSinceMs: now - 27 * 60_000,
+        vmLeaseExpiresAtMs: now - 12 * 60_000,
+        lastProbedAtMs: now - 27 * 60_000,
+        updatedAt: new Date(now - 12 * 60_000).toISOString(),
+      }));
+      await Effect.runPromise(poolStore.upsertSlot({
+        slotId: "slot-missing-hold-2",
+        agentId: missingHoldAgentId,
+        vmName: "pool-missing-2",
+        envName: "env-linux",
+        platform: "linux",
+        hibernateSemantics: "ram_and_disk",
+        state: "IDLE_WARM",
+        host: "100.64.91.12",
+        dnsName: "cliff2.ts.net",
+        sshUser: "ubuntu",
+        ephemeralRoot: "/dev/shm/cursor-slot",
+        reposRoot: "/workspace",
+        syncDriver: "rsync",
+        freezeStage: "HOT_IDLE",
+        idleSinceMs: now - 5 * 60_000,
+        vmLeaseExpiresAtMs: now + 10 * 60_000,
+        lastProbedAtMs: now - 60_000,
+        updatedAt: new Date(now - 60_000).toISOString(),
+      }));
+
+      const remoteHoldExpiresEpoch = new Map<string, number>();
+      const followUpWakePrompts = new Map<string, string>();
+      const latestNonceByAgent = new Map<string, string>();
+      const latestRunByAgent = new Map<string, string>([
+        [cliffAgentId, "run-old-winding-down"],
+        [missingHoldAgentId, "run-old-finished"],
+      ]);
+      let windingDownPollsRemaining = 1;
+      let linuxReleaseHoldPresent = true;
+
+      const hostByAgent = new Map<string, string>([
+        [cliffAgentId, "100.64.91.11"],
+        [missingHoldAgentId, "100.64.91.12"],
+      ]);
+      const agentByHost = new Map<string, string>([
+        ["100.64.91.11", cliffAgentId],
+        ["100.64.91.12", missingHoldAgentId],
+      ]);
+
+      const cliffLayer = Layer.mergeAll(
+        BunServices.layer,
+        Layer.succeed(PoolStore, poolStore),
+        Layer.succeed(ReceiptStore, receiptStore),
+        Layer.succeed(QuotaStore, quotaStore),
+        Layer.succeed(ArtifactDownloader, {
+          download: () => Effect.fail(new Fault({ code: "UNSUPPORTED", message: "unused" })),
+        }),
+        Layer.succeed(CursorApi, {
+          request: (method, path, body) =>
+            Effect.sync(() => {
+              if (method === "GET" && path === "/v1/me") return { userId: "42", apiKeyName: "test" };
+              if (method === "GET" && path.startsWith("/v1/agents/") && !path.slice("/v1/agents/".length).includes("/")) {
+                const id = decodeURIComponent(path.slice("/v1/agents/".length));
+                return {
+                  id,
+                  status: "IDLE",
+                  latestRunId: latestRunByAgent.get(id) ?? "run-prev",
+                  env: { type: "cloud", name: "env-linux" },
+                  repos: [],
+                };
+              }
+              if (method === "GET" && path.includes("/runs/") && !path.endsWith("/stream")) {
+                const [, rest = ""] = path.split("/v1/agents/");
+                const [agPart = "", runPart = ""] = rest.split("/runs/");
+                const id = decodeURIComponent(agPart);
+                const runId = decodeURIComponent(runPart);
+                if (runId === "run-old-winding-down" && windingDownPollsRemaining > 0) {
+                  windingDownPollsRemaining -= 1;
+                  return { id: runId, agentId: id, status: "RUNNING", result: null };
+                }
+                const isWokenRun = runId.startsWith("run-woken-");
+                return {
+                  id: runId,
+                  agentId: id,
+                  status: isWokenRun ? "RUNNING" : "FINISHED",
+                  result: isWokenRun ? null : "VM lease released.",
+                };
+              }
+              if (method === "POST" && path.endsWith("/runs") && path.startsWith("/v1/agents/")) {
+                const id = decodeURIComponent(path.slice("/v1/agents/".length, -"/runs".length));
+                const promptText = (body as { prompt?: { text?: string } })?.prompt?.text ?? "";
+                followUpWakePrompts.set(id, promptText);
+                const nonceMatch = promptText.match(/'"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"'/i);
+                if (nonceMatch?.[1]) latestNonceByAgent.set(id, nonceMatch[1]);
+                const ttlMatch = promptText.match(/EXP=\$\(\(NOW \+ (\d+)\)\)/);
+                const ttlSec = ttlMatch?.[1] ? Number(ttlMatch[1]) : 300;
+                const host = hostByAgent.get(id)!;
+                remoteHoldExpiresEpoch.set(host, Math.floor(Date.now() / 1000) + ttlSec);
+                const newRunId = `run-woken-${id.slice(3, 7)}`;
+                latestRunByAgent.set(id, newRunId);
+                return { run: { id: newRunId, agentId: id, status: "RUNNING" } };
+              }
+              throw new Fault({ code: "UNEXPECTED_API", message: `${method} ${path}` });
+            }),
+          events: (path) => {
+            const [, rest = ""] = path.split("/v1/agents/");
+            const [agPart = "", runPart = ""] = rest.split("/runs/");
+            const agentId = decodeURIComponent(agPart);
+            const runId = decodeURIComponent(runPart.replace(/\/stream$/, ""));
+            const host = hostByAgent.get(agentId) ?? "100.64.91.11";
+            const nonce = latestNonceByAgent.get(agentId) ?? "00000000-0000-0000-0000-000000000000";
+            const nowSec = Math.floor(Date.now() / 1000);
+            const expSec = remoteHoldExpiresEpoch.get(host) ?? (nowSec + 300);
+            const readyJson = JSON.stringify({
+              version: 1,
+              nonce,
+              agentId,
+              runId,
+              host,
+              hostname: "cursor",
+              user: "ubuntu",
+              startedAtEpoch: nowSec,
+              expiresAtEpoch: expSec,
+              ttlSeconds: expSec - nowSec,
+            });
+            return Stream.fromIterable([
+              { event: "tool_call", id: "ev-1", data: { output: `CURSOR_USE_VM_READY ${readyJson}` } },
+            ]);
+          },
+        }),
+        Layer.succeed(VmTransport, {
+          tailscalePeers: () =>
+            Effect.succeed([
+              { ip: "100.64.91.11", hostName: "pool-cliff-1", dnsName: "cliff1.ts.net", online: true, tags: ["tag:cursor-cloud"] },
+              { ip: "100.64.91.12", hostName: "pool-missing-2", dnsName: "cliff2.ts.net", online: true, tags: ["tag:cursor-cloud"] },
+            ]),
+          hasLocalBinary: () => Effect.succeed(true),
+          isInteractiveTty: () => false,
+          sshExec: (req) =>
+            Effect.sync(() => {
+              const nowSec = Math.floor(Date.now() / 1000);
+              const agId = agentByHost.get(req.host) ?? cliffAgentId;
+              const holdExp = remoteHoldExpiresEpoch.get(req.host);
+              if (req.remoteCommand.includes("POOL_SLOT_READY")) {
+                if (holdExp !== undefined && holdExp > nowSec + 5) {
+                  return { exitCode: 0, stdout: "POOL_SLOT_READY HOLD_EXTENDED\n", stderr: "" };
+                }
+                const status = holdExp === undefined ? "HOLD_ABSENT" : "HOLD_EXPIRED";
+                return { exitCode: 0, stdout: `POOL_SLOT_READY ${status}\n`, stderr: "" };
+              }
+              if (req.remoteCommand.includes("HOLD_CONFIRMED")) {
+                return {
+                  exitCode: 0,
+                  stdout: linuxReleaseHoldPresent ? "HOLD_CONFIRMED\n" : "HOLD_MISSING\n",
+                  stderr: "",
+                };
+              }
+              if (req.remoteCommand.includes("---CURSOR_USE_PERSIST_JSON---")) {
+                const meta = JSON.stringify({
+                  version: 1,
+                  nonce: latestNonceByAgent.get(agId) ?? "init-nonce",
+                  agentId: agId,
+                  host: req.host,
+                  hostname: "cursor",
+                  user: "ubuntu",
+                  startedAtEpoch: nowSec - 1600,
+                  ...(holdExp !== undefined ? { expiresAtEpoch: holdExp } : {}),
+                });
+                return {
+                  exitCode: 0,
+                  stdout: `NOW=${nowSec}\nHOST=cursor\nRSYNC=1\nEXP=${holdExp ?? ""}\n---JSON---\n${holdExp !== undefined ? meta : "{}"}\n---CURSOR_USE_PERSIST_JSON---\n${meta}`,
+                  stderr: "",
+                };
+              }
+              const expAddMatch = req.remoteCommand.match(/EXP=\$\(\(NOW \+ (\d+)\)\)/);
+              if (expAddMatch?.[1]) {
+                const nextExp = nowSec + Number(expAddMatch[1]);
+                remoteHoldExpiresEpoch.set(req.host, nextExp);
+                return {
+                  exitCode: 0,
+                  stdout: `NOW=${nowSec}\nEXP=${nextExp}\nHOST=cursor\nRSYNC=1\n`,
+                  stderr: "",
+                };
+              }
+              return { exitCode: 0, stdout: "", stderr: "" };
+            }),
+          sshInteractive: () => Effect.succeed(0),
+          rsyncTransfer: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+          scpTransfer: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+        }),
+      );
+
+      const acq = await Effect.runPromise(
+        poolAcquire({
+          env: "env-linux",
+          min: 2,
+          max: 2,
+          ttlSeconds: 300,
+          keepWarm: "15m",
+          ownerId: "ci-cliff-proof",
+        }).pipe(Effect.provide(cliffLayer)),
+      );
+      if (acq.dryRun) throw new Error("expected live acquire");
+      expect(acq.acquiredCount).toBe(2);
+      expect(followUpWakePrompts.has(cliffAgentId)).toBe(true);
+      expect(followUpWakePrompts.has(missingHoldAgentId)).toBe(true);
+
+      const slotsDuringLease = await Effect.runPromise(poolStore.listSlots({ envName: "env-linux" }));
+      for (const s of slotsDuringLease) {
+        expect(s.state).toBe("LEASED");
+        expect((s.vmLeaseExpiresAtMs ?? 0) > Date.now() + 200_000).toBe(true);
+      }
+
+      linuxReleaseHoldPresent = true;
+      const rel1 = await Effect.runPromise(
+        poolRelease({ slotId: "slot-cliff-1", keepWarm: "15m" }).pipe(Effect.provide(cliffLayer)),
+      );
+      expect(rel1.items[0]?.action).toBe("hot-idle-warm");
+      const afterRel1 = (await Effect.runPromise(poolStore.listSlots({ envName: "env-linux" }))).find(
+        s => s.slotId === "slot-cliff-1",
+      )!;
+      expect(afterRel1.state).toBe("IDLE_WARM");
+      expect((afterRel1.vmLeaseExpiresAtMs ?? 0) > Date.now() + 850_000).toBe(true);
+
+      linuxReleaseHoldPresent = false;
+      const rel2 = await Effect.runPromise(
+        poolRelease({ slotId: "slot-missing-hold-2", keepWarm: "15m" }).pipe(Effect.provide(cliffLayer)),
+      );
+      expect(rel2.items[0]?.action).toBe("hot-idle-unconfirmed-hold");
+      const afterRel2 = (await Effect.runPromise(poolStore.listSlots({ envName: "env-linux" }))).find(
+        s => s.slotId === "slot-missing-hold-2",
+      )!;
+      expect(afterRel2.state).toBe("HOT_IDLE");
+      expect((afterRel2.vmLeaseExpiresAtMs ?? Infinity) <= Date.now() + 1_000).toBe(true);
+    } finally {
+      if (prevApiKey === undefined) delete process.env.CURSOR_API_KEY;
+      else process.env.CURSOR_API_KEY = prevApiKey;
       rmSync(sandbox, { recursive: true, force: true });
     }
   });
