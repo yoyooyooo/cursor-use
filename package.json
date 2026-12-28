@@ -1,6 +1,6 @@
 {
   "name": "cursor-use",
-  "version": "0.11.5",
+  "version": "0.12.0",
   "description": "A Bun CLI and agent skill for Cursor Cloud Agents.",
   "type": "module",
   "license": "MIT",

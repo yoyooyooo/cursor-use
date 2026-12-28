@@ -6,6 +6,10 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.12.0 - 2026-12-27
+
+- `actions/burst`: add greedy warm-pool concurrency utilization (`warm-utilization: greedy | sla`, default `greedy`) so `sharding: auto` eagerly utilizes already-running `HOT_IDLE` VMs up to real parallel batch demand without artificially lowering `target-duration-sec`, while keeping `target-duration-sec` strictly governing cold-boot expansion (`wave2Count`); ship a universal runtime- & binary-size-aware Auto-ROI Cargo test builder and dynamic sharder (`actions/burst/cargo_burst.py`, staged outside the workspace as `$CURSOR_BURST_CARGO_HELPER` alongside `$CURSOR_BURST_DYNAMIC_SHARDS_FILE` and `$CURSOR_BURST_PRIOR_TIMINGS_FILE`) that persists per-target `(ewmaSlotCostSec, rawBytes, strippedBytes, testCount)` across CI runs and VM rotations, simulates Slot-0 LPT multi-core makespan against `strip --strip-unneeded` + `zstd` archive transfer cost, keeps high-bytes/sec mid-duration binaries local on Slot-0, and dynamically partitions net-positive heavy binaries into `1..N` `--exact` modulo `rust-test:*` shards across peer VMs with zero project-specific crate whitelists.
+
 ## 0.11.5 - 2026-12-27
 
 - `src/modules/pool/service.ts` & `actions/burst`: prevent passive Tailscale peer discovery from drafting bespoke user-named interactive VMs (`vm up --name <custom>` without `pool-*` prefix) into `pool_slots` and automatically evict any legacy unleased non-`pool-*` entries during `reapInline`; add a poison-worker fast-fail circuit breaker in `actions/burst` so a misconfigured or broken peer VM that fails its initial shard in `<2s` with zero prior passes is immediately quarantined (`keepWarm: "0s"`) and its shard re-queued onto healthy peers rather than draining the shared work-stealing queue.

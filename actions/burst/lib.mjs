@@ -22,6 +22,8 @@ import { createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 
+const CARGO_BURST_PY_B64 = readFileSync(new URL("./cargo_burst.py", import.meta.url)).toString("base64");
+
 export class BurstError extends Error {
   /**
    * @param {string} code
@@ -598,7 +600,7 @@ function walkRelativeFiles(rootDir) {
 }
 
 /**
- * @param {{ workDir: string; discoverCmd?: string; shardGlobs?: string; env?: NodeJS.ProcessEnv }} opts
+ * @param {{ workDir: string; discoverCmd?: string; shardGlobs?: string; allowDeferredToPrepare?: boolean; env?: NodeJS.ProcessEnv }} opts
  * @returns {Promise<string[]>}
  */
 export async function discoverShardItems(opts) {
@@ -621,7 +623,7 @@ export async function discoverShardItems(opts) {
         items.push(s);
       }
     }
-    if (items.length === 0) {
+    if (items.length === 0 && !opts.allowDeferredToPrepare) {
       throw new BurstError("NO_SHARD_ITEMS", "discover-cmd returned 0 items");
     }
     return items;
@@ -632,6 +634,9 @@ export async function discoverShardItems(opts) {
     .map(s => s.trim())
     .filter(Boolean);
   if (rawPatterns.length === 0) {
+    if (opts.allowDeferredToPrepare) {
+      return [];
+    }
     throw new BurstError("MISSING_DISCOVERY", "Either discover-cmd or shard-globs must be provided");
   }
   const positives = rawPatterns.filter(p => !p.startsWith("!")).map(globToRegExp);
@@ -640,7 +645,7 @@ export async function discoverShardItems(opts) {
   const matched = allFiles.filter(
     f => positives.some(rx => rx.test(f)) && !negatives.some(rx => rx.test(f))
   );
-  if (matched.length === 0) {
+  if (matched.length === 0 && !opts.allowDeferredToPrepare) {
     throw new BurstError("NO_SHARD_ITEMS", `No files matched shard-globs: ${rawPatterns.join(", ")}`);
   }
   return matched;
@@ -674,8 +679,80 @@ export function resolvePersistentTimingsPath(workDir, timingsRel, env = process.
 }
 
 /**
+ * @typedef {{ ewmaSlotCostSec: number; rawBytes?: number; strippedBytes?: number; testCount?: number }} CargoTargetTiming
+ */
+
+/**
+ * @param {unknown} rawTargets
+ * @returns {Record<string, CargoTargetTiming>}
+ */
+function sanitizeCargoTargetsMap(rawTargets) {
+  /** @type {Record<string, CargoTargetTiming>} */
+  const out = {};
+  if (!rawTargets || typeof rawTargets !== "object") return out;
+  for (const [k, v] of Object.entries(rawTargets)) {
+    if (!k || !v || typeof v !== "object") continue;
+    const ewma = /** @type {any} */ (v).ewmaSlotCostSec;
+    if (typeof ewma !== "number" || !Number.isFinite(ewma) || ewma <= 0) continue;
+    /** @type {CargoTargetTiming} */
+    const entry = { ewmaSlotCostSec: Number(ewma.toFixed(3)) };
+    const rawB = /** @type {any} */ (v).rawBytes;
+    if (typeof rawB === "number" && Number.isFinite(rawB) && rawB >= 0) entry.rawBytes = Math.trunc(rawB);
+    const stripB = /** @type {any} */ (v).strippedBytes;
+    if (typeof stripB === "number" && Number.isFinite(stripB) && stripB >= 0) entry.strippedBytes = Math.trunc(stripB);
+    const tCount = /** @type {any} */ (v).testCount;
+    if (typeof tCount === "number" && Number.isFinite(tCount) && tCount >= 0) entry.testCount = Math.trunc(tCount);
+    out[k] = entry;
+  }
+  return out;
+}
+
+/**
+ * Parse dynamic post-`prepare-cmd` shard manifest (`$CURSOR_BURST_DYNAMIC_SHARDS_FILE`).
+ * @param {string} rawJson
+ * @returns {{ present: boolean; items: Array<{ item: string; estSec?: number }>; cargoTargets: Record<string, CargoTargetTiming> }}
+ */
+export function parseDynamicShardsManifest(rawJson) {
+  const trimmed = (rawJson || "").trim();
+  if (!trimmed) return { present: false, items: [], cargoTargets: {} };
+  let doc;
+  try {
+    doc = JSON.parse(trimmed);
+  } catch (err) {
+    throw new BurstError("INVALID_DYNAMIC_SHARDS_JSON", String(err));
+  }
+  if (!doc || typeof doc !== "object") {
+    throw new BurstError("INVALID_DYNAMIC_SHARDS_JSON", "Expected JSON object in dynamic shards manifest");
+  }
+  const rawList = Array.isArray(doc.items) ? doc.items : [];
+  /** @type {Array<{ item: string; estSec?: number }>} */
+  const items = [];
+  const seen = new Set();
+  for (const entry of rawList) {
+    if (typeof entry === "string") {
+      const s = entry.trim();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        items.push({ item: s });
+      }
+    } else if (entry && typeof entry === "object" && typeof entry.item === "string") {
+      const s = entry.item.trim();
+      if (!s || seen.has(s)) continue;
+      seen.add(s);
+      const est =
+        typeof entry.estSec === "number" && Number.isFinite(entry.estSec) && entry.estSec > 0
+          ? entry.estSec
+          : undefined;
+      items.push(est !== undefined ? { item: s, estSec: est } : { item: s });
+    }
+  }
+  const cargoTargets = sanitizeCargoTargetsMap(doc.cargoTargets);
+  return { present: true, items, cargoTargets };
+}
+
+/**
  * @param {string} filePath
- * @returns {{ items: Record<string, number>; prepSec?: number; updatedAtMs: number } | null}
+ * @returns {{ items: Record<string, number>; prepSec?: number; cargoTargets?: Record<string, CargoTargetTiming>; updatedAtMs: number } | null}
  */
 function readSingleTimingsFile(filePath) {
   try {
@@ -695,9 +772,15 @@ function readSingleTimingsFile(filePath) {
         typeof doc.prepSec === "number" && Number.isFinite(doc.prepSec) && doc.prepSec >= 0
           ? doc.prepSec
           : undefined;
+      const cargoTargets = sanitizeCargoTargetsMap(doc.cargoTargets);
       const parsedTs = typeof doc.updatedAt === "string" ? Date.parse(doc.updatedAt) : NaN;
       const updatedAtMs = Number.isFinite(parsedTs) ? parsedTs : lst.mtimeMs;
-      return { items: clean, ...(prepSec !== undefined ? { prepSec } : {}), updatedAtMs };
+      return {
+        items: clean,
+        ...(prepSec !== undefined ? { prepSec } : {}),
+        ...(Object.keys(cargoTargets).length > 0 ? { cargoTargets } : {}),
+        updatedAtMs,
+      };
     }
   } catch {
     // ignore corrupt cache
@@ -708,32 +791,46 @@ function readSingleTimingsFile(filePath) {
 /**
  * @param {string} timingsPath
  * @param {string} [persistentPath]
- * @returns {{ items: Record<string, number>; prepSec?: number }}
+ * @returns {{ items: Record<string, number>; prepSec?: number; cargoTargets?: Record<string, CargoTargetTiming> }}
  */
 export function loadTimingsLedger(timingsPath, persistentPath = "") {
   const wsDoc = readSingleTimingsFile(timingsPath);
   const hostDoc = persistentPath && persistentPath !== timingsPath ? readSingleTimingsFile(persistentPath) : null;
   if (!wsDoc && !hostDoc) return { items: {} };
   if (wsDoc && !hostDoc) {
-    return { items: wsDoc.items, ...(wsDoc.prepSec !== undefined ? { prepSec: wsDoc.prepSec } : {}) };
+    return {
+      items: wsDoc.items,
+      ...(wsDoc.prepSec !== undefined ? { prepSec: wsDoc.prepSec } : {}),
+      ...(wsDoc.cargoTargets ? { cargoTargets: wsDoc.cargoTargets } : {}),
+    };
   }
   if (!wsDoc && hostDoc) {
-    return { items: hostDoc.items, ...(hostDoc.prepSec !== undefined ? { prepSec: hostDoc.prepSec } : {}) };
+    return {
+      items: hostDoc.items,
+      ...(hostDoc.prepSec !== undefined ? { prepSec: hostDoc.prepSec } : {}),
+      ...(hostDoc.cargoTargets ? { cargoTargets: hostDoc.cargoTargets } : {}),
+    };
   }
   const [older, newer] =
     (wsDoc?.updatedAtMs ?? 0) <= (hostDoc?.updatedAtMs ?? 0) ? [wsDoc, hostDoc] : [hostDoc, wsDoc];
   const items = { ...(older?.items || {}), ...(newer?.items || {}) };
   const prepSec = newer?.prepSec !== undefined ? newer.prepSec : older?.prepSec;
-  return { items, ...(prepSec !== undefined ? { prepSec } : {}) };
+  const cargoTargets = { ...(older?.cargoTargets || {}), ...(newer?.cargoTargets || {}) };
+  return {
+    items,
+    ...(prepSec !== undefined ? { prepSec } : {}),
+    ...(Object.keys(cargoTargets).length > 0 ? { cargoTargets } : {}),
+  };
 }
 
 /**
  * @param {string} timingsPath
- * @param {{ items: Record<string, number>; prepSec?: number }} prev
+ * @param {{ items: Record<string, number>; prepSec?: number; cargoTargets?: Record<string, CargoTargetTiming> }} prev
  * @param {Record<string, number>} observedItems
  * @param {number | undefined} observedPrepSec
  * @param {number} [alpha]
  * @param {string} [persistentPath]
+ * @param {Record<string, CargoTargetTiming>} [observedCargoTargets]
  */
 export function saveTimingsLedger(
   timingsPath,
@@ -741,7 +838,8 @@ export function saveTimingsLedger(
   observedItems,
   observedPrepSec,
   alpha = 0.35,
-  persistentPath = ""
+  persistentPath = "",
+  observedCargoTargets = {}
 ) {
   const merged = { ...prev.items };
   for (const [item, obs] of Object.entries(observedItems)) {
@@ -757,8 +855,19 @@ export function saveTimingsLedger(
         ? Number((alpha * observedPrepSec + (1 - alpha) * prepSec).toFixed(2))
         : Number(observedPrepSec.toFixed(2));
   }
+  const mergedCargo = {
+    ...(prev.cargoTargets || {}),
+    ...sanitizeCargoTargetsMap(observedCargoTargets),
+  };
+  const payload = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    prepSec,
+    items: merged,
+    ...(Object.keys(mergedCargo).length > 0 ? { cargoTargets: mergedCargo } : {}),
+  };
   const serialized =
-    JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), prepSec, items: merged }, null, 2) + "\n";
+    JSON.stringify(payload, null, 2) + "\n";
   mkdirSync(dirname(timingsPath), { recursive: true });
   writeFileSync(timingsPath, serialized, "utf8");
 
@@ -782,9 +891,24 @@ export function saveTimingsLedger(
 }
 
 /**
+ * Parse `warm-utilization` input ('greedy' default or 'sla').
+ * @param {string} raw
+ * @returns {"greedy" | "sla"}
+ */
+export function parseWarmUtilization(raw) {
+  const val = (raw || "").trim().toLowerCase();
+  if (!val || val === "greedy") return "greedy";
+  if (val === "sla") return "sla";
+  throw new BurstError(
+    "INVALID_WARM_UTILIZATION",
+    `Invalid warm-utilization '${raw}' (expected 'greedy' or 'sla')`
+  );
+}
+
+/**
  * @param {{
  *   items: string[];
- *   timings: { items: Record<string, number>; prepSec?: number };
+ *   timings: { items: Record<string, number>; prepSec?: number; cargoTargets?: Record<string, CargoTargetTiming> };
  *   batchTargetSec: number;
  *   batchMaxItems: number;
  *   sharding: string;
@@ -794,10 +918,22 @@ export function saveTimingsLedger(
  *   hotIdleCount: number;
  *   availableQuota: number;
  *   coldBurstPolicy: string;
+ *   warmUtilization?: string;
  *   hasPrepareCmd: boolean;
  * }} cfg
  */
 export function planAdaptiveBurst(cfg) {
+  const warmMode = parseWarmUtilization(cfg.warmUtilization || "greedy");
+  if (cfg.items.length === 0) {
+    return {
+      batches: [],
+      totalWorkSec: 0,
+      maxItemSec: 0,
+      desiredTotalVms: 1,
+      wave1Count: 1,
+      wave2Count: 0,
+    };
+  }
   const knownVals = Object.values(cfg.timings.items)
     .filter(v => Number.isFinite(v) && v > 0)
     .sort((a, b) => a - b);
@@ -917,7 +1053,18 @@ export function planAdaptiveBurst(cfg) {
     };
   }
 
-  const k1 = Math.max(minReq, Math.min(kSla, cfg.hotIdleCount, cap));
+  // Under 'greedy' (default), eagerly utilize already-running HOT_IDLE VMs up to real parallel batch
+  // demand (accounting for peer sync skew and discrete packing around outlier items) without forcing
+  // users to lower target-duration-sec; target-duration-sec strictly governs cold-boot expansion (kSla).
+  const warmPeerBudget = Math.max(targetBatch, maxItemSec - cWarm - targetBatch * 0.5);
+  const kWarmEff =
+    totalWorkSec > maxItemSec
+      ? Math.max(kEff, Math.min(cap, 1 + Math.ceil((totalWorkSec - maxItemSec) / Math.max(1, warmPeerBudget))))
+      : kEff;
+  const k1 =
+    warmMode === "sla"
+      ? Math.max(minReq, Math.min(kSla, cfg.hotIdleCount, cap))
+      : Math.max(minReq, Math.min(kWarmEff, cfg.hotIdleCount, cap));
   if (cfg.coldBurstPolicy === "warm-only" || kSla <= k1) {
     return {
       batches,
@@ -1064,18 +1211,79 @@ function buildForwardedGitEnvExports(env) {
 }
 
 /**
+ * Stage the built-in `cargo_burst.py` helper outside `ws/` (`<remoteDir>/cargo_burst.py`) when Python 3 is present.
+ * @param {string} remoteDir
+ */
+function buildStageCargoHelperCmd(remoteDir) {
+  const helperQuoted = shQuote(`${remoteDir}/cargo_burst.py`);
+  return `if command -v python3 >/dev/null 2>&1; then python3 -c 'import base64,os,sys; p=sys.argv[1]; open(p,"wb").write(base64.b64decode(sys.argv[2])); os.chmod(p,0o755)' ${helperQuoted} '${CARGO_BURST_PY_B64}'; fi`;
+}
+
+/**
+ * Encode compact Rust-relevant prior timings (`prepSec`, `rust-test:*` items, `cargoTargets`) for Slot-0 `cargo_burst.py`.
+ * @param {{ items: Record<string, number>; prepSec?: number; cargoTargets?: Record<string, CargoTargetTiming> }} timings
+ */
+function encodePriorTimingsForPrepare(timings) {
+  /** @type {Record<string, number>} */
+  const rustItems = {};
+  let nonRustMaxSec = 0;
+  for (const [k, v] of Object.entries(timings.items || {})) {
+    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) continue;
+    if (k.startsWith("rust-test:")) {
+      rustItems[k] = v;
+    } else if (v > nonRustMaxSec) {
+      nonRustMaxSec = v;
+    }
+  }
+  const cargoTargets = timings.cargoTargets || {};
+  if (
+    Object.keys(rustItems).length === 0 &&
+    Object.keys(cargoTargets).length === 0 &&
+    nonRustMaxSec <= 0 &&
+    timings.prepSec === undefined
+  ) {
+    return "";
+  }
+  const payload = JSON.stringify({
+    version: 1,
+    ...(timings.prepSec !== undefined ? { prepSec: timings.prepSec } : {}),
+    ...(nonRustMaxSec > 0 ? { nonRustMaxSec: Number(nonRustMaxSec.toFixed(2)) } : {}),
+    items: rustItems,
+    cargoTargets,
+  });
+  return Buffer.from(payload, "utf8").toString("base64");
+}
+
+/**
  * Wrap `prepare-cmd` with optional 0700 flock canonical build slot (`/tmp/<slug>-build-slot-<uid>/ws`)
  * and loopback sccache WebDAV multilevel auto-configuration.
  * @param {{
  *   remoteWsDir: string;
+ *   remoteDir?: string;
  *   prepareCmd: string;
  *   canonicalSlotSlug: string;
  *   sccacheWebdav: { port: number; prefix: string } | null;
+ *   priorTimingsB64?: string;
  *   env: NodeJS.ProcessEnv;
  * }} opts
  */
 export function buildPrepareRemoteScript(opts) {
-  const header = [...buildForwardedGitEnvExports(opts.env)];
+  const parentRemoteDir = opts.remoteDir || posix.dirname(opts.remoteWsDir);
+  const helperPath = `${parentRemoteDir}/cargo_burst.py`;
+  const dynamicShardsPath = `${parentRemoteDir}/dynamic-shards.json`;
+  const priorTimingsPath = `${parentRemoteDir}/prior-timings.json`;
+  const header = [
+    ...buildForwardedGitEnvExports(opts.env),
+    `export CURSOR_BURST_CARGO_HELPER=${shQuote(helperPath)}`,
+    `export CURSOR_BURST_DYNAMIC_SHARDS_FILE=${shQuote(dynamicShardsPath)}`,
+    `export CURSOR_BURST_PRIOR_TIMINGS_FILE=${shQuote(priorTimingsPath)}`,
+    ...(opts.canonicalSlotSlug ? [`export CURSOR_BURST_CANONICAL_SLUG=${shQuote(opts.canonicalSlotSlug)}`] : []),
+    ...(opts.priorTimingsB64
+      ? [
+          `if command -v python3 >/dev/null 2>&1; then python3 -c 'import base64,os,sys; p=sys.argv[1]; fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600); os.write(fd,base64.b64decode(sys.argv[2])); os.close(fd)' ${shQuote(priorTimingsPath)} '${opts.priorTimingsB64}'; fi`,
+        ]
+      : []),
+  ];
   const wsQuoted = shQuote(opts.remoteWsDir);
 
   /** @type {string[]} */
@@ -1390,6 +1598,7 @@ export async function executeBurstAction(opts = {}) {
   const minVms = Math.max(1, Number.parseInt(getInput("min-vms", "1", env), 10) || 1);
   const targetDurationSec = Number.parseFloat(getInput("target-duration-sec", "90", env)) || 90;
   const coldBurstPolicy = getInput("cold-burst-policy", "two-wave", env);
+  const warmUtilization = parseWarmUtilization(getInput("warm-utilization", "greedy", env));
   const priority = getInput("priority", "normal", env);
   const keepWarm = getInput("keep-warm", "15m", env);
   const syncExcludesRaw = getInput("sync-excludes", ".turbo\nnode_modules/.cache", env);
@@ -1485,13 +1694,21 @@ export async function executeBurstAction(opts = {}) {
   const leasedWorkers = [];
 
   try {
-    const items = await discoverShardItems({ workDir, discoverCmd, shardGlobs, env });
+    const items = await discoverShardItems({
+      workDir,
+      discoverCmd,
+      shardGlobs,
+      allowDeferredToPrepare: Boolean(prepareCmd),
+      env,
+    });
     const timingsPath = resolve(workDir, timingsRel);
     const persistentTimingsPath = resolvePersistentTimingsPath(workDir, timingsRel, env);
     const timings = loadTimingsLedger(timingsPath, persistentTimingsPath);
+    /** @type {Record<string, CargoTargetTiming>} */
+    const observedCargoTargets = {};
     const poolStat = await provider.status(envName);
 
-    const plan = planAdaptiveBurst({
+    let plan = planAdaptiveBurst({
       items,
       timings,
       batchTargetSec,
@@ -1503,6 +1720,7 @@ export async function executeBurstAction(opts = {}) {
       hotIdleCount: poolStat.hotIdleCount,
       availableQuota: poolStat.availableQuota,
       coldBurstPolicy,
+      warmUtilization,
       hasPrepareCmd: Boolean(prepareCmd),
     });
 
@@ -1685,7 +1903,7 @@ export async function executeBurstAction(opts = {}) {
       const prepDirCmd = alreadyPrewarmed
         ? `mkdir -p ${shQuote(w.remoteDir)}/ws`
         : `rm -rf ${shQuote(w.remoteDir)} && mkdir -p ${shQuote(w.remoteDir)}/ws`;
-      const script = `${prepDirCmd} && ${extractCmd}`;
+      const script = `${prepDirCmd} && ${buildStageCargoHelperCmd(w.remoteDir)} && ${extractCmd}`;
       const res = await sshExec(w, script, null, 180_000, archiveFile);
       if (res.code !== 0) {
         throw new BurstError("WORKER_SYNC_FAILED", `${w.vmName}: ${res.stderr.trim() || res.stdout.trim()}`);
@@ -1745,11 +1963,14 @@ export async function executeBurstAction(opts = {}) {
         throw lastSyncErr || new BurstError("NO_SLOT0", "All Wave-1 VMs failed initial SSH sync");
       }
       slot0 = syncedSlot0;
+      const priorTimingsB64 = encodePriorTimingsForPrepare(timings);
       const prepScript = buildPrepareRemoteScript({
         remoteWsDir: `${slot0.remoteDir}/ws`,
+        remoteDir: slot0.remoteDir,
         prepareCmd,
         canonicalSlotSlug,
         sccacheWebdav,
+        priorTimingsB64,
         env,
       });
       process.stdout.write(`::group::[Prepare · ${slot0.vmName}] ${prepareCmd}\n`);
@@ -1761,12 +1982,76 @@ export async function executeBurstAction(opts = {}) {
         throw new BurstError("PREPARE_CMD_FAILED", `prepare-cmd exited with code ${prepRes.code}`);
       }
       observedPrepSec = (Date.now() - prepStart) / 1000;
+
+      // Inspect optional post-prepare dynamic shards manifest emitted outside `ws/` (`$CURSOR_BURST_DYNAMIC_SHARDS_FILE`)
+      let hasDynamicManifest = false;
+      const dynRes = await sshExec(
+        slot0,
+        `if [ -f ${shQuote(`${slot0.remoteDir}/dynamic-shards.json`)} ]; then cat ${shQuote(`${slot0.remoteDir}/dynamic-shards.json`)}; fi`,
+        null,
+        30_000
+      );
+      if (dynRes.code === 0 && dynRes.stdout.trim()) {
+        const dyn = parseDynamicShardsManifest(dynRes.stdout);
+        if (dyn.present) {
+          hasDynamicManifest = true;
+          Object.assign(observedCargoTargets, dyn.cargoTargets);
+          const existingSet = new Set(items);
+          /** @type {Record<string, number>} */
+          const seededDynamicPriors = {};
+          let addedDynamic = 0;
+          for (const entry of dyn.items) {
+            if (!existingSet.has(entry.item)) {
+              existingSet.add(entry.item);
+              items.push(entry.item);
+              addedDynamic += 1;
+            }
+            if (
+              entry.estSec !== undefined &&
+              Number.isFinite(entry.estSec) &&
+              entry.estSec > 0 &&
+              timings.items[entry.item] === undefined
+            ) {
+              seededDynamicPriors[entry.item] = entry.estSec;
+            }
+          }
+          if (addedDynamic > 0 || items.length === 0) {
+            plan = planAdaptiveBurst({
+              items,
+              timings: {
+                ...timings,
+                items: { ...seededDynamicPriors, ...timings.items },
+                ...(observedPrepSec !== undefined ? { prepSec: observedPrepSec } : {}),
+              },
+              batchTargetSec,
+              batchMaxItems,
+              sharding,
+              minVms,
+              maxVms,
+              targetDurationSec,
+              hotIdleCount: poolStat.hotIdleCount,
+              availableQuota: poolStat.availableQuota,
+              coldBurstPolicy,
+              warmUtilization,
+              hasPrepareCmd: true,
+            });
+            process.stdout.write(
+              `[cursor-burst] dynamic-shards=+${addedDynamic} totalItems=${items.length} batches=${plan.batches.length} ` +
+                `estWork=${plan.totalWorkSec.toFixed(1)}s hotIdle=${poolStat.hotIdleCount} wave1=${plan.wave1Count} wave2=${plan.wave2Count}\n`
+            );
+          }
+        }
+      }
+      if (items.length === 0 && !hasDynamicManifest) {
+        throw new BurstError("NO_SHARD_ITEMS", "No static or dynamic shard items discovered");
+      }
     }
 
     // Stage-2 Lazy Peer Acquire + Binary-safe archive pull from Slot-0 after prepareCmd completes
-    const lazyPeerCount = prepareCmd ? Math.max(0, plan.wave1Count - 1) : 0;
+    const lazyPeerCount = prepareCmd && plan.batches.length > 0 ? Math.max(0, plan.wave1Count - 1) : 0;
     const needPreparedPull =
       Boolean(prepareCmd) &&
+      plan.batches.length > 0 &&
       (lazyPeerCount > 0 || wave1Workers.some(w => w !== slot0 && !w.quarantined) || plan.wave2Count > 0);
     /** @type {Set<typeof leasedWorkers[number]>} */
     const prewarmedPeers = new Set();
@@ -1903,6 +2188,8 @@ export async function executeBurstAction(opts = {}) {
         const quotedItems = batch.items.map(shQuote).join(" ");
         const remoteCmd = [
           ...buildForwardedGitEnvExports(env),
+          `export CURSOR_BURST_CARGO_HELPER=${shQuote(`${w.remoteDir}/cargo_burst.py`)}`,
+          ...(canonicalSlotSlug ? [`export CURSOR_BURST_CANONICAL_SLUG=${shQuote(canonicalSlotSlug)}`] : []),
           `mkdir -p ${shQuote(batchTmp)}`,
           `cat > ${shQuote(shardFile)}`,
           `cleanup_b() { rm -rf ${shQuote(batchTmp)} >/dev/null 2>&1 || true; }`,
@@ -2180,8 +2467,19 @@ export async function executeBurstAction(opts = {}) {
     );
 
     // Update EWMA timings ledger when run completed without failures
-    if (failures.length === 0 && Object.keys(observedItemSec).length > 0) {
-      saveTimingsLedger(timingsPath, timings, observedItemSec, observedPrepSec, 0.35, persistentTimingsPath);
+    if (
+      failures.length === 0 &&
+      (Object.keys(observedItemSec).length > 0 || Object.keys(observedCargoTargets).length > 0)
+    ) {
+      saveTimingsLedger(
+        timingsPath,
+        timings,
+        observedItemSec,
+        observedPrepSec,
+        0.35,
+        persistentTimingsPath,
+        observedCargoTargets
+      );
     }
 
     const wallClockSec = Math.max(0.1, (Date.now() - startedMs) / 1000);

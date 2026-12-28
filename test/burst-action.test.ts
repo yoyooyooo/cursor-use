@@ -13,8 +13,10 @@ import {
   getInput,
   loadTimingsLedger,
   parseCanonicalBuildSlot,
+  parseDynamicShardsManifest,
   parseReverseForwards,
   parseSccacheWebdavConfig,
+  parseWarmUtilization,
   planAdaptiveBurst,
   resolveBurstAffinity,
   resolvePersistentTimingsPath,
@@ -116,6 +118,311 @@ describe("cursor-use/actions/burst", () => {
     });
     expect(heavy.wave1Count).toBe(3);
     expect(heavy.wave2Count).toBe(7);
+
+    // 4) Warm-pool greedy utilization vs SLA cap:
+    // 149s work across 36 items (one 28s outlier + 35 items totaling 121s), prepSec=28, targetDurationSec=90, 6 warm VMs.
+    // Under 'sla', effectiveBudget = 90 - 28 - 4 = 58s -> kSla = ceil(149/58) = 3 VMs.
+    // Under default 'greedy', all 6 idle warm VMs are utilized with 0 cold boots.
+    expect(parseWarmUtilization("")).toBe("greedy");
+    expect(parseWarmUtilization("greedy")).toBe("greedy");
+    expect(parseWarmUtilization("SLA")).toBe("sla");
+    expect(() => parseWarmUtilization("invalid")).toThrow("INVALID_WARM_UTILIZATION");
+
+    const mixedItems = ["outlier.test.ts", ...Array.from({ length: 35 }, (_, i) => `m${i}.test.ts`)];
+    const mixedTimings: Record<string, number> = {
+      "outlier.test.ts": 28,
+      ...Object.fromEntries(Array.from({ length: 35 }, (_, i) => [`m${i}.test.ts`, 3.46])),
+    };
+    const slaCapped = planAdaptiveBurst({
+      items: mixedItems,
+      timings: { items: mixedTimings, prepSec: 28 },
+      batchTargetSec: 6,
+      batchMaxItems: 6,
+      sharding: "auto",
+      minVms: 2,
+      maxVms: 6,
+      targetDurationSec: 90,
+      hotIdleCount: 6,
+      availableQuota: 12,
+      coldBurstPolicy: "two-wave",
+      warmUtilization: "sla",
+      hasPrepareCmd: true,
+    });
+    expect(slaCapped.wave1Count).toBe(3);
+    expect(slaCapped.wave2Count).toBe(0);
+
+    const greedyWarm = planAdaptiveBurst({
+      items: mixedItems,
+      timings: { items: mixedTimings, prepSec: 28 },
+      batchTargetSec: 6,
+      batchMaxItems: 6,
+      sharding: "auto",
+      minVms: 2,
+      maxVms: 6,
+      targetDurationSec: 90,
+      hotIdleCount: 6,
+      availableQuota: 12,
+      coldBurstPolicy: "two-wave",
+      hasPrepareCmd: true,
+    });
+    expect(greedyWarm.wave1Count).toBe(6);
+    expect(greedyWarm.wave2Count).toBe(0);
+  });
+
+  test("cargo_burst.py performs two-run cold-to-warm Auto-ROI promotion, keeps high-bytes/sec binaries on Slot-0, and leaves workspace clean", async () => {
+    expect(parseDynamicShardsManifest("").present).toBe(false);
+    expect(() => parseDynamicShardsManifest("{bad")).toThrow("INVALID_DYNAMIC_SHARDS_JSON");
+
+    const scratch = mkdtempSync(join(tmpdir(), "cb-cargo-roi-"));
+    const sockPath = join("/tmp", `cb-croi-${process.pid}-${Date.now()}.sock`);
+    let currentRun = 1;
+
+    const server = createServer(conn => {
+      let buf = "";
+      conn.on("data", chunk => {
+        buf += chunk.toString("utf8");
+        const idx = buf.indexOf("\n");
+        if (idx === -1) return;
+        const req = JSON.parse(buf.slice(0, idx));
+        if (req.verb === "vm_pool.status") {
+          conn.end(
+            JSON.stringify({
+              ok: true,
+              slots: [
+                { id: "s1", env: "env-linux", state: "hot-idle" },
+                { id: "s2", env: "env-linux", state: "hot-idle" },
+                { id: "s3", env: "env-linux", state: "hot-idle" },
+              ],
+              ciQuota: { availableSlots: 6 },
+            }) + "\n"
+          );
+        } else if (req.verb === "vm_pool.acquire") {
+          const reqIdStr = String(req.params?.requestId || "");
+          // Rotate Slot-0 host between Run 1 (100.64.8.1) and Run 2 (100.64.8.2) to prove runner-host
+          // prior-timings.json carries cargoTargets seamlessly across VM rotation!
+          if (reqIdStr.endsWith("-prep")) {
+            const slotHost = currentRun === 1 ? "100.64.8.1" : "100.64.8.2";
+            conn.end(
+              JSON.stringify({
+                ok: true,
+                slots: [{ slotId: `s-prep-${currentRun}`, leaseId: `l-prep-${currentRun}`, vmName: `pool-prep-${currentRun}`, envName: "env-linux", host: slotHost, sshUser: "ubuntu" }],
+              }) + "\n"
+            );
+          } else {
+            conn.end(
+              JSON.stringify({
+                ok: true,
+                slots: [
+                  { slotId: "s-peer-a", leaseId: "l-peer-a", vmName: "pool-peer-a", envName: "env-linux", host: "100.64.8.3", sshUser: "ubuntu" },
+                  { slotId: "s-peer-b", leaseId: "l-peer-b", vmName: "pool-peer-b", envName: "env-linux", host: "100.64.8.4", sshUser: "ubuntu" },
+                ],
+              }) + "\n"
+            );
+          }
+        } else if (req.verb === "vm_pool.release") {
+          conn.end(JSON.stringify({ ok: true, released: true }) + "\n");
+        }
+      });
+    });
+    await new Promise<void>(res => server.listen(sockPath, res));
+
+    try {
+      const ws = join(scratch, "repo");
+      const hostCache = join(scratch, "host-timings-cache");
+      const execLogDir = join(scratch, "exec-logs");
+      mkdirSync(execLogDir, { recursive: true });
+
+      const populateMockWorkspace = () => {
+        rmSync(ws, { recursive: true, force: true });
+        mkdirSync(join(ws, "crates/fast-core"), { recursive: true });
+        mkdirSync(join(ws, "crates/bloated-mid"), { recursive: true });
+        mkdirSync(join(ws, "crates/widget-cards"), { recursive: true });
+        writeFileSync(join(ws, "Cargo.toml"), '[workspace]\nmembers = ["crates/*"]\n', "utf8");
+        writeFileSync(join(ws, "crates/fast-core/Cargo.toml"), '[package]\nname = "fast-core"\nversion = "0.1.0"\n', "utf8");
+        writeFileSync(join(ws, "crates/bloated-mid/Cargo.toml"), '[package]\nname = "bloated-mid"\nversion = "0.1.0"\n', "utf8");
+        writeFileSync(join(ws, "crates/widget-cards/Cargo.toml"), '[package]\nname = "widget-cards"\nversion = "0.1.0"\n', "utf8");
+      };
+      populateMockWorkspace();
+
+      // Fake `cargo` binary emitting Cargo JSON compiler-artifact lines for 1 runtime bin + 3 test bins
+      const fakeBinDir = join(scratch, "fake-bin");
+      mkdirSync(fakeBinDir, { recursive: true });
+      const fakeCargo = join(fakeBinDir, "cargo");
+      writeFileSync(
+        fakeCargo,
+        [
+          "#!/usr/bin/env python3",
+          "import json, os, stat, sys",
+          "from pathlib import Path",
+          "root = Path.cwd().resolve()",
+          "tdir = Path(os.environ.get('CARGO_TARGET_DIR') or (root / 'target'))",
+          "deps = tdir / 'debug' / 'deps'",
+          "deps.mkdir(parents=True, exist_ok=True)",
+          "subcmd = sys.argv[1]",
+          "def make_exe(path: Path, tests: list[str], label: str) -> None:",
+          "    script = (",
+          "        '#!/usr/bin/env python3\\n'",
+          "        'import os, sys\\n'",
+          "        f'TESTS = {tests!r}\\n'",
+          "        'if \"--list\" in sys.argv:\\n'",
+          "        '    for t in TESTS: print(f\"{t}: test\")\\n'",
+          "        '    raise SystemExit(0)\\n'",
+          "        'assert os.path.isfile(os.environ.get(\"CARGO_BIN_EXE_engine-cli\", \"\")), \"missing CARGO_BIN_EXE_engine-cli\"\\n'",
+          "        'assert not os.path.exists(\"cargo_burst.py\"), \"workspace polluted with cargo_burst.py\"\\n'",
+          "        'assert not os.path.exists(\"dynamic-shards.json\"), \"workspace polluted with dynamic-shards.json\"\\n'",
+          "        'selected = sys.argv[sys.argv.index(\"--exact\") + 1:] if \"--exact\" in sys.argv else TESTS\\n'",
+          "        'from pathlib import Path\\n'",
+          `        'log_dir = Path(${JSON.stringify(execLogDir)})\\n'`,
+          "        'host = os.environ.get(\"MOCK_VM_HOST\", \"local\")\\n'",
+          "        'for name in selected:\\n'",
+          "        f'    (log_dir / f\"{label}__{{name}}.log\").write_text(host, encoding=\"utf-8\")\\n'",
+          "    )",
+          "    path.write_text(script, encoding='utf-8')",
+          "    os.chmod(path, 0o755)",
+          "if subcmd == 'build':",
+          "    cli_exe = tdir / 'debug' / 'engine-cli'",
+          "    cli_exe.write_text('#!/bin/sh\\nexit 0\\n', encoding='utf-8')",
+          "    os.chmod(cli_exe, 0o755)",
+          "    print(json.dumps({'reason': 'compiler-artifact', 'manifest_path': str(root / 'crates/fast-core/Cargo.toml'), 'target': {'kind': ['bin'], 'name': 'engine-cli'}, 'profile': {'test': False}, 'executable': str(cli_exe)}))",
+          "    raise SystemExit(0)",
+          "fast_exe = deps / 'fast_core-1111'",
+          "mid_exe = deps / 'mid_suite-2222'",
+          "cards_exe = deps / 'widget_cards-3333'",
+          "make_exe(fast_exe, ['fast_a', 'fast_b'], 'fast_core')",
+          "make_exe(mid_exe, ['mid_only'], 'mid_suite')",
+          "make_exe(cards_exe, ['card_0', 'card_1', 'card_2', 'card_3'], 'widget_cards')",
+          "for exe, rel, kind, name in [",
+          "    (fast_exe, 'crates/fast-core/Cargo.toml', ['lib'], 'fast_core'),",
+          "    (mid_exe, 'crates/bloated-mid/Cargo.toml', ['test'], 'mid_suite'),",
+          "    (cards_exe, 'crates/widget-cards/Cargo.toml', ['test'], 'widget_cards'),",
+          "]:",
+          "    print(json.dumps({'reason': 'compiler-artifact', 'manifest_path': str(root / rel), 'target': {'kind': kind, 'name': name}, 'profile': {'test': True}, 'executable': str(exe)}))",
+        ].join("\n") + "\n",
+        "utf8"
+      );
+      chmodSync(fakeCargo, 0o755);
+
+      const vmRootBase = join(scratch, "vms");
+      const fakeSsh = join(scratch, "fake-ssh.sh");
+      writeFileSync(
+        fakeSsh,
+        [
+          "#!/usr/bin/env bash",
+          "set -euo pipefail",
+          'if [[ "$*" == *" -O exit "* ]]; then exit 0; fi',
+          "target=''",
+          "cmd=''",
+          "while [[ $# -gt 0 ]]; do",
+          '  case "$1" in -F|-o|-R) shift 2 ;; *@*) target="$1"; shift; cmd="$*"; break ;; *) shift ;; esac',
+          "done",
+          'host="${target#*@}"',
+          `vm_home="${vmRootBase}/\${host}"`,
+          'mkdir -p "$vm_home"',
+          'export MOCK_VM_HOST="$host"',
+          `export PATH="${fakeBinDir}:$PATH"`,
+          'rewritten="${cmd//\\/tmp\\/cursor-burst/$vm_home/cursor-burst}"',
+          'rewritten="${rewritten//\\/tmp\\/cargotest-build-slot/$vm_home/cargotest-build-slot}"',
+          'exec /bin/bash -c "$rewritten"',
+        ].join("\n") + "\n",
+        "utf8"
+      );
+      chmodSync(fakeSsh, 0o755);
+
+      // RUN 1 (Cold Ledger, zero discover-cmd / shard-globs):
+      // Runs all 3 binaries locally on Slot-0 (1 VM leased, 0 cross-VM shards) and saves cargoTargets to hostCache!
+      const run1 = await executeBurstAction({
+        baseTmp: scratch,
+        env: {
+          ...process.env,
+          GITHUB_WORKSPACE: ws,
+          GITHUB_REPOSITORY: "acme/rust-engine",
+          CURSOR_BURST_CACHE_DIR: hostCache,
+          CURSOR_USE_BROKER_SOCK: sockPath,
+          CURSOR_BURST_SSH_BIN: fakeSsh,
+          "INPUT_CANONICAL-BUILD-SLOT": "cargotest",
+          "INPUT_PREPARE-CMD":
+            'export CARGO_TARGET_DIR="$CURSOR_BURST_SLOT_CACHE/cargo-target" && python3 "$CURSOR_BURST_CARGO_HELPER" prepare --locked --stage-bins engine-cli --local-workers 4',
+          "INPUT_SHARD-CMD": 'python3 "$CURSOR_BURST_CARGO_HELPER" run-file "$BURST_SHARD_FILE"',
+          "INPUT_BATCH-MAX-ITEMS": "1",
+        },
+      });
+      expect(run1.leasedVms).toBe(1);
+      expect(run1.itemsCount).toBe(0);
+      expect(readFileSync(join(execLogDir, "widget_cards__card_0.log"), "utf8")).toBe("100.64.8.1");
+      expect(readFileSync(join(execLogDir, "mid_suite__mid_only.log"), "utf8")).toBe("100.64.8.1");
+
+      // Update the persisted host timings cache to realistic physical profiles:
+      // - fast_core: 0.4s, 64 KiB -> stays local
+      // - mid_suite: 12.0s, 220 MiB stripped (~70 MiB zstd => ~7.6s transfer cost > ~3s makespan delta) -> stays local!
+      // - widget_cards: 27.0s, 14 MiB stripped (~4.5 MiB zstd => ~1.05s transfer cost << ~15s makespan delta) -> PROMOTED to 3 shards!
+      const pPath = resolvePersistentTimingsPath(ws, ".cache/cursor-burst/timings.json", {
+        GITHUB_REPOSITORY: "acme/rust-engine",
+        CURSOR_BURST_CACHE_DIR: hostCache,
+      });
+      const persistedAfterRun1 = loadTimingsLedger(join(ws, ".cache/cursor-burst/timings.json"), pPath);
+      expect(persistedAfterRun1.cargoTargets?.["crates/widget-cards/test:widget_cards"]).toBeDefined();
+
+      saveTimingsLedger(
+        join(ws, ".cache/cursor-burst/timings.json"),
+        persistedAfterRun1,
+        {},
+        18.0,
+        0.35,
+        pPath,
+        {
+          "crates/fast-core/lib:fast_core": { ewmaSlotCostSec: 0.4, rawBytes: 65536, testCount: 2 },
+          "crates/bloated-mid/test:mid_suite": {
+            ewmaSlotCostSec: 12.0,
+            rawBytes: 380 * 1024 * 1024,
+            strippedBytes: 220 * 1024 * 1024,
+            testCount: 1,
+          },
+          "crates/widget-cards/test:widget_cards": {
+            ewmaSlotCostSec: 27.0,
+            rawBytes: 24 * 1024 * 1024,
+            strippedBytes: 14 * 1024 * 1024,
+            testCount: 4,
+          },
+        }
+      );
+
+      // Wipe workspace + exec logs and rotate Slot-0 to a fresh VM (100.64.8.2) for Run 2
+      populateMockWorkspace();
+      rmSync(execLogDir, { recursive: true, force: true });
+      mkdirSync(execLogDir, { recursive: true });
+      currentRun = 2;
+
+      const run2 = await executeBurstAction({
+        baseTmp: scratch,
+        env: {
+          ...process.env,
+          GITHUB_WORKSPACE: ws,
+          GITHUB_REPOSITORY: "acme/rust-engine",
+          CURSOR_BURST_CACHE_DIR: hostCache,
+          CURSOR_USE_BROKER_SOCK: sockPath,
+          CURSOR_BURST_SSH_BIN: fakeSsh,
+          "INPUT_CANONICAL-BUILD-SLOT": "cargotest",
+          "INPUT_PREPARE-CMD":
+            'export CARGO_TARGET_DIR="$CURSOR_BURST_SLOT_CACHE/cargo-target" && python3 "$CURSOR_BURST_CARGO_HELPER" prepare --locked --stage-bins engine-cli --local-workers 4',
+          "INPUT_SHARD-CMD": 'python3 "$CURSOR_BURST_CARGO_HELPER" run-file "$BURST_SHARD_FILE"',
+          "INPUT_BATCH-MAX-ITEMS": "1",
+          "INPUT_MAX-VMS": "3",
+        },
+      });
+
+      // widget_cards (27s / 8s target => 3 modulo shards) promoted dynamically; mid_suite (220 MiB, 12s) kept on Slot-0!
+      expect(run2.itemsCount).toBe(3);
+      expect(run2.leasedVms).toBe(3);
+      expect(readFileSync(join(execLogDir, "mid_suite__mid_only.log"), "utf8")).toBe("100.64.8.2");
+      expect(readFileSync(join(execLogDir, "fast_core__fast_a.log"), "utf8")).toBe("100.64.8.2");
+      for (const c of ["card_0", "card_1", "card_2", "card_3"]) {
+        expect(existsSync(join(execLogDir, `widget_cards__${c}.log`))).toBe(true);
+      }
+    } finally {
+      server.close();
+      rmSync(sockPath, { force: true });
+      rmSync(scratch, { recursive: true, force: true });
+    }
   });
 
   test("end-to-end UDS broker work-stealing, Slot-0 prepare broadcast, SSH 255 failover, and artifact collection", async () => {
