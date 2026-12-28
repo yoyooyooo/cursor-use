@@ -17,33 +17,32 @@ cursor-use skill --path --json
 ## Core Safety Rules
 
 1. **Idempotent receipts & ambiguous launches**: Every paid launch/follow-up/steer saves a receipt before submitting. Never blindly retry a timeout; run `cursor-use agents reconcile --request-id <id>`.
-2. **Busy agents are never queued**: Prefer `cursor-use agents follow-up --agent-id <bc-...> --prompt '...' --wait`. On `409 agent_busy`, use `wait-then-new-request-id` (wait until terminal, then pass a fresh `--request-id`).
+2. **Busy agents are never queued**: Prefer `cursor-use agents follow-up --agent-id <bc-...> --prompt '...' --wait`. On `409 agent_busy`, use `wait-then-new-request-id` (wait until terminal, then pass a new `--request-id`).
 3. **Completion verification**: `FINISHED` is not acceptance. Inspect `agents result --agent-id <bc-...>` and check `emptyResult` before archiving.
 4. **Environment repository truth**: Prompt clone URLs do not replace a saved environment's configured `agent.repos` snapshot; verify with `cursor-use envs show --name <env>` first.
 5. **Foreground VM hold**: On Cloud VMs, keep lease-holder runs foregrounded (`WAITING_FOR_BACKGROUND_WORK`); backgrounding freezes the VM. Lease metadata lives in `~/.cursor-use-vm.json`.
 6. **Quota protection**: Respect `cursor-use quota` circuit breakers; on `QUOTA_EXHAUSTED`, switch tiers or wait for cooldown instead of tight-retrying.
-7. **Zero-Key Stateless Data-Plane**: Exported pool descriptors never contain `CURSOR_API_KEY` or secret tokens. Data-plane commands run directly over SSH without API keys.
-8. **Dirty worktree guard**: `vm down`, `vm cluster down`, and `pool release --archive` refuse teardown on dirty/unpushed repos unless `--allow-dirty`, `--save-bundle`, or `--save-patch` is passed.
+7. **Zero-Key Stateless Data-Plane**: Descriptors never carry `CURSOR_API_KEY` or secrets; SSH data-plane runs keyless.
+8. **Dirty worktree vs. OS taint decoupling**: `vm down` and `vm cluster down` block on dirty/unpushed git repos unless `--allow-dirty`, `--save-bundle`, or `--save-patch` is passed. Pooled sandboxes decouple OS taint: `cursor-use pool release <lease-id> --archive` retires tainted VMs in one flag (touch `/tmp/.cursor-use-tainted` before `sudo`/`/etc` mutations so even a normal `pool release` auto-archives).
+
+## Default 3-Step Compute Loop (1 Entry, 1 Handle, 1-Bit Taint)
+
+```bash
+# 1. Borrow (defaults to 1 VM; auto-infers Git --affinity, --purpose, --owner-id, and isolated workDir)
+cursor-use pool acquire --env <env>
+# 2. Execute / Sync (locally fenced by active --lease-id; defaults remote cwd to lease workDir)
+cursor-use vm exec --lease-id <lease-id> --cmd '...'
+# 3. Return: 0-flag default resets orphan processes/tmp & keeps RUNNING warm; add --archive ONLY if OS/secrets tainted
+cursor-use pool release <lease-id>
+```
 
 ## Remote Control-Plane Forwarding (`--host`)
 
-Forward control-plane commands from any client to a hub holding `CURSOR_API_KEY`:
-
-1. `--local` forces local execution (prevents recursion on remote calls).
-2. `--host ssh://[user@]host[:port]` selects the remote hub for that invocation.
-3. `CURSOR_USE_HOST` env var sets a session default.
-4. `~/.cursor-use/config.json` `"host"` sets a persistent default.
-
-Local input files (`--prompt-file`, `--config-file`, `--stdin-file`, `job submit --push`) stream over SSH or stage in `/var/tmp/cursor-use-relay/<uuid>`. Local outputs (`--out`, `--dest`, `--pull-artifacts`, `--save-bundle`, `--save-patch`) materialize locally and delete the remote staging dir in `finally`.
+Forward control-plane commands to a hub holding `CURSOR_API_KEY` (precedence: `--local` > `--host ssh://[user@]host[:port]` > `CURSOR_USE_HOST` > `~/.cursor-use/config.json` `"host"`). Local inputs (`--prompt-file`, `--config-file`, `--stdin-file`, `job submit --push`) stream or stage via `/var/tmp/cursor-use-relay/<uuid>`; local outputs (`--out`, `--dest`, `--pull-artifacts`, `--save-bundle`, `--save-patch`) materialize locally and clean staging in `finally`.
 
 ## Normalized Flags & Human Durations
 
-All duration flags (`--ttl`, `--rollover-after`, `--wait-timeout`, `--keep-warm`, `--drain-after`, `--timeout`) accept human durations (`30m`, `15m`, `2h`, `23h30m`, `45s`, `3d`) or integer seconds (`1800`).
-
-- `--out <path>`: normalized output alias (`run`, `job pull`, `artifacts download`, `artifacts bundle pull`, `vm down`).
-- `--cmd <str>`: normalized command alias (`vm exec`, `vm cluster exec`, `job submit`).
-- `--compact`: single-line JSON output (default; also `CURSOR_USE_COMPACT=1`).
-- `pool acquire --verbose`: opt in to full `events[]` JSON (omitted by default; `eventCount` retained).
+Duration flags (`--ttl`, `--rollover-after`, `--wait-timeout`, `--keep-warm`, `--drain-after`, `--timeout`) accept `30m`, `15m`, `23h30m`, `45s`, `3d`, or integer seconds. Aliases: `--out <path>` (`run`, `job pull`, `artifacts download`, `artifacts bundle pull`, `vm down`), `--cmd <str>` (`vm exec`, `vm cluster exec`, `job submit`), `--compact` (`CURSOR_USE_COMPACT=1`), and `pool acquire --verbose` (includes `events[]`).
 
 ## Command Decision Matrix
 
@@ -52,7 +51,8 @@ All duration flags (`--ttl`, `--rollover-after`, `--wait-timeout`, `--keep-warm`
 | One-shot launch, wait, pull artifacts, archive | `cursor-use run --env <env> --prompt-file <file> --out ./out --archive-on-finish` |
 | Paid launch / follow-up / steer | `cursor-use agents launch ...` / `agents follow-up --wait` / `agents steer` |
 | Inspect result / usage / reconcile | `agents result --agent-id <bc-...>` / `agents usage` / `agents reconcile --request-id <id>` |
-| Warm VM lifecycle (0-token SSH) | `cursor-use vm up --env <env> --name <vm> --ttl 30m`, `vm exec --name <vm> --cmd '...' [--detach]`, `vm down --name <vm> --out ./out` |
+| Default warm compute (1..K VMs) | `cursor-use pool acquire --env <env>`, `cursor-use vm exec --lease-id <id> --cmd '...' [--detach]`, `cursor-use pool release <id> [--archive]` |
+| Named pet VM lifecycle | `cursor-use vm up --env <env> --name <vm> --ttl 30m`, `vm exec --name <vm> --cmd '...'`, `vm down --name <vm> [--keep-warm 15m] [--out ./out]` |
 | Autonomous multi-day keep-alive | `cursor-use vm pin --name <vm> --ttl 1h --rollover-after 23h30m`, `vm reconcile`, `vm unpin --name <vm>` |
 | Multi-VM clusters & inter-VM mesh | `cursor-use vm cluster up --prefix <p> --count 4 --env <env>`, `vm cluster exec --prefix <p> --cmd '...'`, `vm cluster down --prefix <p>` |
 | Warm VM pool & delegated sessions | `cursor-use pool acquire --env <env> --min 1 --max 4 --keep-warm 15m [--delegate-pool 4]`, `pool release`, `pool status`, `pool serve` |

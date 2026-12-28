@@ -17,6 +17,7 @@ import {
 } from "../../modules/pool/ports.ts";
 import * as poolOps from "../../modules/pool/service.ts";
 import { MAX_ARTIFACT_DOWNLOAD_BYTES } from "../../platform/artifact-downloader.ts";
+import { inferCallerPoolContext } from "../../platform/caller-context.ts";
 import * as jobOps from "../../workflows/job.ts";
 import { respond, writeJson } from "../output.ts";
 import {
@@ -312,6 +313,9 @@ export const poolCommand = Command.make("pool").pipe(
         affinity: optionalString("affinity").pipe(
           Flag.withDescription("Optional soft slot-affinity key (e.g. repo slug) to prefer warm disks from prior runs."),
         ),
+        purpose: optionalString("purpose").pipe(
+          Flag.withDescription("Optional short workload attribution shown in pool status (auto-inferred from Git repo@branch when omitted)."),
+        ),
         priority: Flag.Literals("priority", POOL_PRIORITIES).pipe(
           Flag.optional,
           Flag.withDescription("Lease priority: high | normal | eco (default: normal)."),
@@ -365,6 +369,7 @@ export const poolCommand = Command.make("pool").pipe(
       },
       (args) =>
         Effect.gen(function* () {
+          const inferred = inferCallerPoolContext();
           const res = yield* poolOps.poolAcquire({
             env: args.env,
             min: args.min,
@@ -374,8 +379,9 @@ export const poolCommand = Command.make("pool").pipe(
             tier: optional(args.tier),
             includeSelf: args.includeSelf,
             allowHostSlot0: args.allowHostSlot0,
-            ownerId: optional(args.ownerId),
-            affinity: optional(args.affinity),
+            ownerId: optional(args.ownerId) ?? inferred.ownerId,
+            affinity: optional(args.affinity) ?? inferred.affinity,
+            purpose: optional(args.purpose) ?? inferred.purpose,
             priority: optional(args.priority),
             maxActiveVms: args.maxActiveVms,
             keepSimulator: args.keepSimulator,
@@ -487,6 +493,9 @@ export const poolCommand = Command.make("pool").pipe(
           Flag.optional,
           Flag.withDescription("Renewed lease TTL (60-86400s; default 1800s), clamped to the 24h run ceiling."),
         ),
+        purpose: optionalString("purpose").pipe(
+          Flag.withDescription("Optional updated workload purpose/phase label recorded on the active lease."),
+        ),
         recommendRolloverAfter: durationFlag("recommend-rollover-after", { minSeconds: 60, maxSeconds: 86_400 }).pipe(
           Flag.optional,
           Flag.withDescription("Run-age threshold for rolloverRecommended (default 22h / 79200s)."),
@@ -500,6 +509,7 @@ export const poolCommand = Command.make("pool").pipe(
             ownerId: optional(args.ownerId),
             leaseId: optional(args.leaseId),
             ttlSeconds: optional(args.ttl),
+            purpose: optional(args.purpose),
             recommendRolloverAfterSeconds: optional(args.recommendRolloverAfter),
           }),
         ),

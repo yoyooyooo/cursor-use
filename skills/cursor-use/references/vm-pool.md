@@ -4,12 +4,18 @@ Use this reference for lease-locked warm Cloud VMs, multi-platform warm pools, T
 
 ## Warm VM Lifecycle
 
+- **Canonical 3-step pooled workflow (recommended for 1..K VMs)**:
+  1. `cursor-use pool acquire --env <env>` (zero-flag auto-inference of Git `--affinity <owner/repo>`, `--purpose <repo@branch>`, `--owner-id <host:user:pid>`, and isolated `workDir: $HOME/work/<slug>`; skips warm slots within `ttl + 10m` of the 24h run epoch ceiling).
+  2. `cursor-use vm exec --lease-id <lease-id> --cmd '<command>'` (as well as `cursor-use vm push --lease-id <lease-id> <local> <remote>`, `cursor-use vm pull --lease-id <lease-id> <remote> <local>`, and `cursor-use vm ssh --lease-id <lease-id> --print`): enforces local active-lease fencing so expired leases cannot touch a re-allocated VM, and defaults `vm exec` remote `cwd` to `workDir`.
+  3. **1-bit teardown self-judgment**:
+     - Pure user-space work (code, builds, tests, background test servers, or pausing while awaiting review): run `cursor-use pool release <lease-id>`. Warm release automatically reaps orphan task processes under `$HOME/work/` and `/tmp/cursor-burst`, preserves named `$HOME/work/<project>` directories for instant `--affinity` continuation, checks disk/`/dev/shm` free-space gates, and keeps Cursor `RUNNING` (`IDLE_WARM`, `<100ms` cross-project pickup).
+     - System/root or credential taint (`sudo`, `/etc`, kernel/driver changes, broken global toolchains, or uncleaned secrets): touch `/tmp/.cursor-use-tainted` before running privileged mutations (auto-archives on any subsequent warm release), and run `cursor-use pool release <lease-id> --archive` to permanently retire the VM in one flag without `--allow-dirty`.
 - `cursor-use vm up --env <env> --name <vm-name> --ttl 30m` launches, wakes, or 0-token hot-extends a warm Cloud VM.
 - `cursor-use vm list` discovers online Tailscale-tagged peers and remaining TTLs.
 - `cursor-use vm exec --name <vm-name> --cmd '<command>'` executes via `bash -lc` at 0 LLM tokens with sliding-lease renewal. If SSH is already up and `vm reconcile` has removed the lease file for rollover, a concurrent `409 agent_busy` does not fail the exec and does not send a second wake follow-up.
 - `cursor-use vm exec --name <vm-name> --cmd '<command>' --detach --log-file /tmp/run.log` starts a detached background session and closes SSH FDs immediately.
 - `cursor-use vm push <local> <remote>` and `cursor-use vm pull <remote> <local>` sync via `rsync` with `scp` fallback (and S3 artifact fallback on pull).
-- `cursor-use vm down --name <vm-name> --out <dir> --archive` waits for clean terminal run status, pulls `/opt/cursor/artifacts/*`, and optionally archives.
+- `cursor-use vm down --name <vm-name> --out <dir> --archive` waits for clean terminal run status, pulls `/opt/cursor/artifacts/*`, and optionally archives; `cursor-use vm down --name <vm-name> --keep-warm 15m` hands off a clean interactive `RUNNING` VM directly into `IDLE_WARM` for cross-project reuse.
 
 ## Autonomous Keep-Alive & Pinning
 
@@ -29,12 +35,12 @@ Use this reference for lease-locked warm Cloud VMs, multi-platform warm pools, T
 ## Warm VM Pools
 
 - `cursor-use pool acquire --env <env> --min 1 --max 4 --keep-warm 15m --ttl 30m` acquires warm or elastic slots and emits zero-key descriptors.
-- Pass `--affinity <key>` (such as a repository slug) on `pool acquire` to softly prefer warm or frozen slots carrying local disk caches from prior runs without blocking fallback.
+- Pass `--affinity <key>` and `--purpose <label>` on `cursor-use pool acquire --env <env> --affinity <repo> --purpose <phase>` when orchestrating outside a local Git checkout; otherwise both are inferred automatically and surfaced in `cursor-use pool status`.
 - Pass `--verbose` on `pool acquire` to include full lifecycle `events[]` in JSON output; by default only `eventCount` is returned.
 - Pass `--include-self` inside a Cloud VM to register the current sandbox as Slot 0 (protected from self-lock and `--archive`).
 - Pass `--delegate-pool <N> [--delegate-envs a,b]` on `vm up` or `pool acquire` to inject a parent-bound zero-key pool capability into the parent VM over an automatic loopback reverse bridge (`tcp://127.0.0.1:<port>`), or pass `--delegate-endpoint ssh://[user@]host[:port]` when direct inbound SSH to the hub is enabled.
-- `cursor-use pool release --slot-id <id> --keep-warm 15m` (or `cursor-use pool release --lease-id <lease-id> --keep-warm 15m` for ABA-fenced teardown) returns slots to `HOT_IDLE` / `IDLE_WARM`, or add `--archive` to tear down non-Slot-0 VMs.
-- `cursor-use pool renew --slot-id <id>` extends a child lease without LLM tokens. `rolloverRecommended` becomes true at 22h run age (override with `--recommend-rollover-after`).
+- `cursor-use pool release --slot-id <id> --keep-warm 15m` (or `cursor-use pool release --lease-id <lease-id> --keep-warm 15m` for ABA-fenced teardown) runs mandatory user-space hygiene and returns healthy slots to `IDLE_WARM` / `HOT_IDLE` (auto-archiving slots that fail disk/`/tmp/.cursor-use-tainted` checks), or add `--archive` to retire tainted non-Slot-0 VMs directly.
+- `cursor-use pool renew --lease-id <lease-id> --purpose <phase>` extends an active lease without LLM tokens and optionally updates its visible phase. `rolloverRecommended` becomes true at 22h run age (override with `--recommend-rollover-after`).
 - `cursor-use pool status --no-sync` inspects local SQLite pool state without probing live Tailscale peers.
 - `cursor-use trace <selector> --json` reads the redacted lifecycle flight recorder. `vm reconcile` self-heals a dead reverse bridge and rotates caller keys while the master stays pinned.
 

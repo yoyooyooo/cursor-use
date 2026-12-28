@@ -1,7 +1,7 @@
 import { Argument, Command, Flag } from "effect/cli";
 import * as vmOps from "../../modules/vm/service.ts";
 import * as vmClusterOps from "../../workflows/vm-cluster.ts";
-import { vmDown, vmReconcile } from "../../workflows/vm-lifecycle.ts";
+import { vmDown, vmExec, vmReconcile, vmSsh, vmSync } from "../../workflows/vm-lifecycle.ts";
 import { respond } from "../output.ts";
 import {
   booleanFlag,
@@ -9,6 +9,7 @@ import {
   boundedJsonFileFlag,
   delegatePoolFlags,
   durationFlag,
+  durationStringFlag,
   ModelParamsFileSchema,
   optional,
   optionalString,
@@ -33,6 +34,13 @@ export const vmSelectorFlags = {
   ),
   tailscaleTag: optionalString("tailscale-tag").pipe(
     Flag.withDescription("Tailscale peer tag for zero-ID cross-machine discovery (e.g. tag:cursor-cloud)."),
+  ),
+};
+
+export const vmDataPlaneSelectorFlags = {
+  ...vmSelectorFlags,
+  leaseId: optionalString("lease-id").pipe(
+    Flag.withDescription("Active pool lease ID (lease_...); enforces local active-lease fencing and defaults remote cwd to lease workDir."),
   ),
 };
 
@@ -373,7 +381,7 @@ export const vmCommand = Command.make("vm").pipe(
     Command.make(
       "exec",
       {
-        ...vmSelectorFlags,
+        ...vmDataPlaneSelectorFlags,
         command: Flag.String("command").pipe(
           Flag.withAlias("cmd"),
           Flag.optional,
@@ -409,10 +417,11 @@ export const vmCommand = Command.make("vm").pipe(
       },
       (args) =>
         respond(
-          vmOps.vmExec({
+          vmExec({
             name: optional(args.name),
             agentId: optional(args.agentId),
             requestId: optional(args.requestId),
+            leaseId: optional(args.leaseId),
             command: optional(args.command),
             argv: args.argv,
             cwd: optional(args.cwd),
@@ -434,7 +443,7 @@ export const vmCommand = Command.make("vm").pipe(
     Command.make(
       "push",
       {
-        ...vmSelectorFlags,
+        ...vmDataPlaneSelectorFlags,
         delete: booleanFlag("delete").pipe(Flag.withDescription("Delete extraneous files on destination when using rsync.")),
         retries: boundedIntFlag("retries", 0, 5).pipe(
           Flag.optional,
@@ -445,13 +454,14 @@ export const vmCommand = Command.make("vm").pipe(
       },
       (args) =>
         respond(
-          vmOps.vmSync({
+          vmSync({
             direction: "push",
             source: args.source,
             destination: args.destination,
             name: optional(args.name),
             agentId: optional(args.agentId),
             requestId: optional(args.requestId),
+            leaseId: optional(args.leaseId),
             sshUser: optional(args.sshUser),
             tailscaleTag: optional(args.tailscaleTag),
             deleteExtraneous: args.delete,
@@ -462,7 +472,7 @@ export const vmCommand = Command.make("vm").pipe(
     Command.make(
       "pull",
       {
-        ...vmSelectorFlags,
+        ...vmDataPlaneSelectorFlags,
         delete: booleanFlag("delete").pipe(Flag.withDescription("Delete extraneous files on destination when using rsync.")),
         retries: boundedIntFlag("retries", 0, 5).pipe(
           Flag.optional,
@@ -473,13 +483,14 @@ export const vmCommand = Command.make("vm").pipe(
       },
       (args) =>
         respond(
-          vmOps.vmSync({
+          vmSync({
             direction: "pull",
             source: args.source,
             destination: args.destination,
             name: optional(args.name),
             agentId: optional(args.agentId),
             requestId: optional(args.requestId),
+            leaseId: optional(args.leaseId),
             sshUser: optional(args.sshUser),
             tailscaleTag: optional(args.tailscaleTag),
             deleteExtraneous: args.delete,
@@ -490,17 +501,18 @@ export const vmCommand = Command.make("vm").pipe(
     Command.make(
       "ssh",
       {
-        ...vmSelectorFlags,
+        ...vmDataPlaneSelectorFlags,
         print: booleanFlag("print").pipe(
           Flag.withDescription("Return SSH connection metadata JSON without opening an interactive PTY."),
         ),
       },
       (args) =>
         respond(
-          vmOps.vmSsh({
+          vmSsh({
             name: optional(args.name),
             agentId: optional(args.agentId),
             requestId: optional(args.requestId),
+            leaseId: optional(args.leaseId),
             sshUser: optional(args.sshUser),
             tailscaleTag: optional(args.tailscaleTag),
             printOnly: args.print,
@@ -512,7 +524,11 @@ export const vmCommand = Command.make("vm").pipe(
     Command.make(
       "down",
       {
-        ...vmSelectorFlags,
+        ...vmDataPlaneSelectorFlags,
+        keepWarm: durationStringFlag("keep-warm", { minSeconds: 0, maxSeconds: 86_400 }).pipe(
+          Flag.optional,
+          Flag.withDescription("Hand off a clean RUNNING VM into IDLE_WARM for cross-project reuse (e.g. 15m; 0 closes the hold)."),
+        ),
         pullArtifacts: Flag.Directory("pull-artifacts").pipe(
           Flag.withAlias("out"),
           Flag.optional,
@@ -543,6 +559,8 @@ export const vmCommand = Command.make("vm").pipe(
             name: optional(args.name),
             agentId: optional(args.agentId),
             requestId: optional(args.requestId),
+            leaseId: optional(args.leaseId),
+            keepWarm: optional(args.keepWarm),
             pullArtifactsDir: optional(args.pullArtifacts),
             archive: args.archive,
             saveBundleDir: optional(args.saveBundle),

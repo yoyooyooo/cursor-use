@@ -40,6 +40,7 @@ export const PoolSlotDescriptorSchema = Schema.Struct({
   dnsName: Schema.optional(Schema.String),
   ephemeralRoot: Schema.String,
   reposRoot: Schema.String,
+  workDir: Schema.optional(Schema.String),
   expiresAt: Schema.String,
   leaseExpiresAt: Schema.String,
   syncDriver: Schema.Literals(["rsync", "scp", "artifacts"]),
@@ -82,6 +83,8 @@ export type PoolSlotRecord = {
   readonly lastProbedAtMs?: number | undefined;
   readonly lastError?: string | undefined;
   readonly lastAffinityKey?: string | undefined;
+  readonly enrolled?: boolean | undefined;
+  readonly epochStartedAtMs?: number | undefined;
   readonly updatedAt: string;
 };
 
@@ -91,6 +94,8 @@ export type PoolLeaseRecord = {
   readonly agentId: string;
   readonly requestId: string;
   readonly ownerId: string;
+  readonly affinity?: string | undefined;
+  readonly purpose?: string | undefined;
   readonly priority: PoolPriority;
   readonly preempted: boolean;
   readonly keepWarmSeconds: number;
@@ -133,6 +138,7 @@ export class PoolStore extends Context.Service<PoolStore, {
     readonly keepWarmSeconds: number;
     readonly maxActiveVms: number;
     readonly affinityKey?: string | undefined;
+    readonly purpose?: string | undefined;
     readonly excludeAgentIds?: ReadonlySet<string> | undefined;
     readonly nowMs?: number | undefined;
   }) => Effect.Effect<{
@@ -164,6 +170,7 @@ export class PoolStore extends Context.Service<PoolStore, {
     readonly keepWarmSeconds: number;
     readonly descriptor: PoolSlotDescriptor;
     readonly affinityKey?: string | undefined;
+    readonly purpose?: string | undefined;
     readonly nowMs?: number | undefined;
   }) => Effect.Effect<{ readonly slot: PoolSlotRecord; readonly lease: PoolLeaseRecord }, Fault>;
   readonly updateLeaseDescriptor: (leaseId: string, patch: {
@@ -225,6 +232,7 @@ export class PoolStore extends Context.Service<PoolStore, {
     readonly ownerId?: string | undefined;
     readonly leaseId?: string | undefined;
     readonly ttlSeconds: number;
+    readonly purpose?: string | undefined;
     readonly enforceDelegatedOwner?: boolean | undefined;
     readonly nowMs?: number | undefined;
   }) => Effect.Effect<{ readonly lease: PoolLeaseRecord; readonly slot: PoolSlotRecord }, Fault>;

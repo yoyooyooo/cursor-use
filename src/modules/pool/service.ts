@@ -14,6 +14,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Cause, Clock, Effect, Exit, Layer, Option, Schema, SynchronizedRef } from "effect";
 import { currentIsoTimestamp, formatIsoTimestamp } from "../../kernel/clock.ts";
+import { sanitizePoolPurposeText } from "../../platform/caller-context.ts";
 import { tryLoadUserConfigSync } from "../../platform/config.ts";
 import type { ArtifactDownloader } from "../../platform/artifact-downloader.ts";
 import type { CursorApi } from "../../platform/cursor-api.ts";
@@ -202,6 +203,7 @@ export function assertZeroKeyDescriptor(
 }
 
 export const POOL_HOLD_SAFETY_MARGIN_MS = 15_000;
+export const POOL_EPOCH_SAFETY_BUFFER_MS = 10 * 60 * 1000;
 export const STALE_WARM_IDLE_COOLING_MS = 30 * 60 * 1000;
 export const STALE_FROZEN_ARCHIVE_MS = 24 * 60 * 60 * 1000;
 export const ARCHIVED_SLOT_RETENTION_MS = 72 * 60 * 60 * 1000;
@@ -218,10 +220,51 @@ export function normalizePoolAffinityKey(raw?: string | undefined): string | und
   return trimmed;
 }
 
-export function scoreWarmSlotCandidate(slot: PoolSlotRecord, nowMs: number, affinityKey?: string): number {
+export function normalizePoolPurpose(raw?: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  assertInput(trimmed.length <= 160 && !/[\x00-\x1f\x7f]/.test(trimmed), "--purpose must be 1..160 printable characters.");
+  return sanitizePoolPurposeText(trimmed);
+}
+
+export function derivePoolWorkDirSlug(affinityKey?: string | undefined): string {
+  if (!affinityKey) return "default";
+  const slug = affinityKey
+    .trim()
+    .replace(/\/+/g, "__")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "")
+    .slice(0, 96);
+  return slug.length > 0 ? slug : "default";
+}
+
+export function resolvePoolRemoteWorkDir(
+  platform: PoolPlatform,
+  sshUser: string,
+  affinityKey?: string | undefined,
+): string {
+  const slug = derivePoolWorkDirSlug(affinityKey);
+  if (sshUser === "root") return `/root/work/${slug}`;
+  return platform === "macos" ? `/Users/${sshUser}/work/${slug}` : `/home/${sshUser}/work/${slug}`;
+}
+
+export function scoreWarmSlotCandidate(
+  slot: PoolSlotRecord,
+  nowMs: number,
+  affinityKey?: string,
+  requiredTtlSeconds: number = DEFAULT_POOL_LEASE_TTL_SECONDS,
+): number {
   const hasAffinity = Boolean(affinityKey && slot.lastAffinityKey === affinityKey);
   if (slot.state === "FROZEN") return hasAffinity ? -5 : -10;
   if (slot.state !== "HOT_IDLE" && slot.state !== "IDLE_WARM") return Number.NEGATIVE_INFINITY;
+  if (slot.epochStartedAtMs !== undefined && slot.epochStartedAtMs > 0) {
+    const epochAgeMs = Math.max(0, nowMs - slot.epochStartedAtMs);
+    const remainingEpochMs = VM_MAX_RUN_HARD_TIMEOUT_SECONDS * 1000 - epochAgeMs;
+    if (remainingEpochMs < requiredTtlSeconds * 1000 + POOL_EPOCH_SAFETY_BUFFER_MS) {
+      return Number.NEGATIVE_INFINITY;
+    }
+  }
   const hasActiveTrackedHold =
     slot.vmLeaseExpiresAtMs !== undefined && slot.vmLeaseExpiresAtMs > nowMs + POOL_HOLD_SAFETY_MARGIN_MS;
   const hasExpiredTrackedHold = slot.vmLeaseExpiresAtMs !== undefined && !hasActiveTrackedHold;
@@ -268,6 +311,8 @@ type SlotRow = {
   last_probed_at_ms: number | null;
   last_error: string | null;
   last_affinity_key?: string | null;
+  enrolled?: number | null;
+  epoch_started_at_ms?: number | null;
   updated_at: string;
 };
 
@@ -277,6 +322,8 @@ type LeaseRow = {
   agent_id: string;
   request_id: string;
   owner_id: string;
+  affinity_key?: string | null;
+  purpose?: string | null;
   priority: PoolPriority;
   preempted: number;
   keep_warm_seconds: number;
@@ -319,6 +366,8 @@ function ensurePoolSchema(db: Database): void {
       last_probed_at_ms INTEGER,
       last_error TEXT,
       last_affinity_key TEXT,
+      enrolled INTEGER NOT NULL DEFAULT 0,
+      epoch_started_at_ms INTEGER,
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_pool_slots_pickup
@@ -330,6 +379,8 @@ function ensurePoolSchema(db: Database): void {
       agent_id TEXT NOT NULL,
       request_id TEXT NOT NULL UNIQUE,
       owner_id TEXT NOT NULL,
+      affinity_key TEXT,
+      purpose TEXT,
       priority TEXT NOT NULL DEFAULT 'normal',
       preempted INTEGER NOT NULL DEFAULT 0,
       keep_warm_seconds INTEGER NOT NULL DEFAULT 900,
@@ -357,6 +408,19 @@ function ensurePoolSchema(db: Database): void {
   const slotCols = db.query<{ name: string }, []>("PRAGMA table_info(pool_slots)").all();
   if (!slotCols.some((c) => c.name === "last_affinity_key")) {
     db.exec("ALTER TABLE pool_slots ADD COLUMN last_affinity_key TEXT;");
+  }
+  if (!slotCols.some((c) => c.name === "enrolled")) {
+    db.exec("ALTER TABLE pool_slots ADD COLUMN enrolled INTEGER NOT NULL DEFAULT 0;");
+  }
+  if (!slotCols.some((c) => c.name === "epoch_started_at_ms")) {
+    db.exec("ALTER TABLE pool_slots ADD COLUMN epoch_started_at_ms INTEGER;");
+  }
+  const leaseCols = db.query<{ name: string }, []>("PRAGMA table_info(pool_leases)").all();
+  if (!leaseCols.some((c) => c.name === "affinity_key")) {
+    db.exec("ALTER TABLE pool_leases ADD COLUMN affinity_key TEXT;");
+  }
+  if (!leaseCols.some((c) => c.name === "purpose")) {
+    db.exec("ALTER TABLE pool_leases ADD COLUMN purpose TEXT;");
   }
 }
 
@@ -386,6 +450,10 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
     ...(r.last_probed_at_ms !== null ? { lastProbedAtMs: r.last_probed_at_ms } : {}),
     ...(r.last_error ? { lastError: r.last_error } : {}),
     ...(r.last_affinity_key ? { lastAffinityKey: r.last_affinity_key } : {}),
+    ...(r.enrolled === 1 ? { enrolled: true } : {}),
+    ...(r.epoch_started_at_ms !== null && r.epoch_started_at_ms !== undefined
+      ? { epochStartedAtMs: r.epoch_started_at_ms }
+      : {}),
     updatedAt: r.updated_at,
   });
 
@@ -395,6 +463,8 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
     agentId: r.agent_id,
     requestId: r.request_id,
     ownerId: r.owner_id,
+    ...(r.affinity_key ? { affinity: r.affinity_key } : {}),
+    ...(r.purpose ? { purpose: r.purpose } : {}),
     priority: r.priority,
     preempted: r.preempted === 1,
     keepWarmSeconds: r.keep_warm_seconds,
@@ -473,6 +543,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       WHERE vm_name IS NOT NULL
         AND TRIM(vm_name) != ''
         AND LOWER(TRIM(vm_name)) NOT LIKE 'pool-%'
+        AND COALESCE(enrolled, 0) = 0
         AND state NOT IN ('LEASED', 'ARCHIVED', 'DEAD')
         AND NOT EXISTS (
           SELECT 1 FROM pool_leases l
@@ -522,12 +593,14 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
     }
     const safeErr = slot.lastError !== undefined ? redact(slot.lastError) : null;
     const normalizedEphem = normalizeSlotEphemeralRoot(slot.platform, slot.ephemeralRoot);
+    const enrolledBit = slot.enrolled === true ? 1 : (existing?.enrolled === 1 ? 1 : 0);
     db.query(`
       INSERT INTO pool_slots (
         slot_id, agent_id, vm_name, env_name, platform, hibernate_semantics, state,
         host, dns_name, ssh_user, ephemeral_root, repos_root, sync_driver, freeze_stage,
-        vm_lease_expires_at_ms, idle_since_ms, last_probed_at_ms, last_error, last_affinity_key, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        vm_lease_expires_at_ms, idle_since_ms, last_probed_at_ms, last_error, last_affinity_key,
+        enrolled, epoch_started_at_ms, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(agent_id) DO UPDATE SET
         vm_name = COALESCE(excluded.vm_name, pool_slots.vm_name),
         env_name = excluded.env_name,
@@ -546,6 +619,8 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
         last_probed_at_ms = COALESCE(excluded.last_probed_at_ms, pool_slots.last_probed_at_ms),
         last_error = excluded.last_error,
         last_affinity_key = COALESCE(excluded.last_affinity_key, pool_slots.last_affinity_key),
+        enrolled = MAX(pool_slots.enrolled, excluded.enrolled),
+        epoch_started_at_ms = COALESCE(excluded.epoch_started_at_ms, pool_slots.epoch_started_at_ms),
         updated_at = excluded.updated_at
     `).run(
       existing?.slot_id ?? slot.slotId,
@@ -567,6 +642,8 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       slot.lastProbedAtMs ?? null,
       safeErr,
       slot.lastAffinityKey ?? null,
+      enrolledBit,
+      slot.epochStartedAtMs ?? null,
       slot.updatedAt,
     );
     const saved = db.query<SlotRow, [string]>("SELECT * FROM pool_slots WHERE agent_id = ?").get(slot.agentId)!;
@@ -590,7 +667,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
 
     discoverSlot: ({ slot, externallyLeased }) => using((db) => db.transaction(() => {
       const existing = db.query<SlotRow, [string]>("SELECT * FROM pool_slots WHERE agent_id = ?").get(slot.agentId);
-      if (!isPoolManagedVmName(slot.vmName ?? existing?.vm_name)) {
+      if (!isPoolManagedVmName(slot.vmName ?? existing?.vm_name) && existing?.enrolled !== 1) {
         // Never draft bespoke user-named interactive VMs (`vm up --name <custom>`) into the shared warm pool
         return null;
       }
@@ -697,7 +774,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
         ).all(input.envName)
           .map(rowToSlot)
           .filter((s) => !(input.excludeAgentIds?.has(s.agentId)))
-          .map((s) => ({ slot: s, score: scoreWarmSlotCandidate(s, nowMs, input.affinityKey) }))
+          .map((s) => ({ slot: s, score: scoreWarmSlotCandidate(s, nowMs, input.affinityKey, input.ttlSeconds) }))
           .filter((x) => Number.isFinite(x.score))
           .sort(
             (a, b) =>
@@ -722,6 +799,8 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
           const expiresIso = formatIsoTimestamp(expiresAtMs);
           const hostVal = cand.slot.host ?? "";
           const ephemVal = normalizeSlotEphemeralRoot(cand.slot.platform, cand.slot.ephemeralRoot);
+          const effectiveAffinity = input.affinityKey ?? cand.slot.lastAffinityKey;
+          const workDirVal = resolvePoolRemoteWorkDir(cand.slot.platform, cand.slot.sshUser, effectiveAffinity);
           const desc = hostVal
             ? assertZeroKeyDescriptor({
                 schema: "cursor-use.pool.descriptor.v1",
@@ -738,6 +817,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
                 ...(cand.slot.dnsName ? { dnsName: cand.slot.dnsName } : {}),
                 ephemeralRoot: ephemVal,
                 reposRoot: cand.slot.reposRoot,
+                workDir: workDirVal,
                 expiresAt: expiresIso,
                 leaseExpiresAt: expiresIso,
                 syncDriver: cand.slot.syncDriver,
@@ -748,15 +828,17 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
 
           db.query(`
             INSERT INTO pool_leases (
-              lease_id, slot_id, agent_id, request_id, owner_id, priority, preempted,
+              lease_id, slot_id, agent_id, request_id, owner_id, affinity_key, purpose, priority, preempted,
               keep_warm_seconds, acquired_at_ms, expires_at_ms, descriptor_json
-            ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
           `).run(
             leaseId,
             cand.slot.slotId,
             cand.slot.agentId,
             reqId,
             input.ownerId,
+            effectiveAffinity ?? null,
+            input.purpose ?? null,
             input.priority,
             input.keepWarmSeconds,
             claimNowMs,
@@ -870,20 +952,23 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
         ...checkedDesc,
         slotId: savedSlot.slotId,
         leaseId,
+        workDir: checkedDesc.workDir ?? resolvePoolRemoteWorkDir(savedSlot.platform, savedSlot.sshUser, input.affinityKey),
         expiresAt: expiresIso,
         leaseExpiresAt: expiresIso,
       });
       db.query(`
         INSERT INTO pool_leases (
-          lease_id, slot_id, agent_id, request_id, owner_id, priority, preempted,
+          lease_id, slot_id, agent_id, request_id, owner_id, affinity_key, purpose, priority, preempted,
           keep_warm_seconds, acquired_at_ms, expires_at_ms, descriptor_json
-        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
       `).run(
         leaseId,
         savedSlot.slotId,
         savedSlot.agentId,
         input.requestId,
         input.ownerId,
+        input.affinityKey ?? null,
+        input.purpose ?? null,
         input.priority,
         input.keepWarmSeconds,
         nowMs,
@@ -921,6 +1006,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
             ephemeral_root = COALESCE(?, ephemeral_root),
             sync_driver = COALESCE(?, sync_driver),
             vm_lease_expires_at_ms = COALESCE(?, vm_lease_expires_at_ms),
+            epoch_started_at_ms = COALESCE(?, epoch_started_at_ms),
             last_probed_at_ms = ?,
             updated_at = ?
         WHERE slot_id = ? AND state = 'LEASED'
@@ -931,6 +1017,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
         patch.ephemeralRoot ?? null,
         patch.syncDriver ?? null,
         patch.vmLeaseExpiresAtMs ?? null,
+        (patch as { readonly epochStartedAtMs?: number | undefined }).epochStartedAtMs ?? null,
         nowMs,
         formatIsoTimestamp(nowMs),
         lease.slot_id,
@@ -1146,7 +1233,8 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       }
       const row = owned[0]!;
       const expiresAtMs = nowMs + input.ttlSeconds * 1000;
-      const nowIso = new Date(nowMs).toISOString();
+      const nowIso = formatIsoTimestamp(nowMs);
+      const sanitizedPurpose = normalizePoolPurpose(input.purpose);
       let descriptorJson = row.descriptor_json;
       if (descriptorJson) {
         try {
@@ -1154,19 +1242,28 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
           const next = assertZeroKeyDescriptor({
             ...parsed,
             leaseId: parsed.leaseId ?? row.lease_id,
-            expiresAt: new Date(expiresAtMs).toISOString(),
-            leaseExpiresAt: new Date(expiresAtMs).toISOString(),
+            expiresAt: formatIsoTimestamp(expiresAtMs),
+            leaseExpiresAt: formatIsoTimestamp(expiresAtMs),
           });
           descriptorJson = JSON.stringify(next);
         } catch {
           descriptorJson = row.descriptor_json;
         }
       }
-      db.query("UPDATE pool_leases SET expires_at_ms = ?, descriptor_json = ? WHERE lease_id = ?").run(
-        expiresAtMs,
-        descriptorJson,
-        row.lease_id,
-      );
+      if (sanitizedPurpose !== undefined) {
+        db.query("UPDATE pool_leases SET expires_at_ms = ?, purpose = ?, descriptor_json = ? WHERE lease_id = ?").run(
+          expiresAtMs,
+          sanitizedPurpose,
+          descriptorJson,
+          row.lease_id,
+        );
+      } else {
+        db.query("UPDATE pool_leases SET expires_at_ms = ?, descriptor_json = ? WHERE lease_id = ?").run(
+          expiresAtMs,
+          descriptorJson,
+          row.lease_id,
+        );
+      }
       db.query("UPDATE pool_slots SET vm_lease_expires_at_ms = ?, updated_at = ? WHERE slot_id = ?").run(
         expiresAtMs,
         nowIso,
@@ -1270,7 +1367,6 @@ function syncDiscoveredVmsToPool(envFilter?: string) {
       if (!item.agentId) continue;
       if (pinnedIds.has(item.agentId)) continue;
       if (isClusterTaggedVm(item)) continue;
-      if (!isPoolManagedVmName(item.vmName)) continue;
       const envName = item.environmentName ?? item.target ?? envFilter;
       if (!envName) continue;
       if (isWindowsEnvName(envName)) continue;
@@ -1301,6 +1397,7 @@ function syncDiscoveredVmsToPool(envFilter?: string) {
           freezeStage: item.freezeStage,
           ...(discoveredVmLeaseExpiresAtMs !== undefined ? { vmLeaseExpiresAtMs: discoveredVmLeaseExpiresAtMs } : {}),
           ...(item.idleSinceEpoch ? { idleSinceMs: item.idleSinceEpoch * 1000 } : {}),
+          ...(item.startedAtEpoch ? { epochStartedAtMs: item.startedAtEpoch * 1000 } : {}),
           ...(item.sshReachable ? { lastProbedAtMs: nowMs } : {}),
           updatedAt: nowIso,
         },
@@ -1334,9 +1431,11 @@ export function buildPoolSlotHealScript(options: {
   readonly ownerId: string;
   readonly expiresAtMs: number;
   readonly keepSimulator?: boolean | undefined;
+  readonly workDirSlug?: string | undefined;
 }): string {
   const ephemRoot = normalizeSlotEphemeralRoot(options.platform, options.ephemeralRoot);
   const keepSimExport = options.keepSimulator ? "export MACOS_KEEP_SIMULATOR=1; " : "";
+  const safeWorkSlug = derivePoolWorkDirSlug(options.workDirSlug);
   const expSec = Math.floor(options.expiresAtMs / 1000);
   const platformCheck = options.platform === "macos"
     ? [
@@ -1390,7 +1489,14 @@ export function buildPoolSlotHealScript(options: {
     "  fi",
     "fi",
   ];
-  return ["set -e", ...fencedLock.slice(0, 2), ...platformCheck, ...fencedLock.slice(2), 'printf \'POOL_SLOT_READY %s\\n\' "$HOLD_STATUS"'].join("\n");
+  return [
+    "set -e",
+    ...fencedLock.slice(0, 2),
+    ...platformCheck,
+    `mkdir -p -m 0755 "$HOME/work/${safeWorkSlug}" 2>/dev/null || true`,
+    ...fencedLock.slice(2),
+    'printf \'POOL_SLOT_READY %s\\n\' "$HOLD_STATUS"',
+  ].join("\n");
 }
 
 export function buildFencedLeaseLockClearScript(leaseId: string): string {
@@ -1470,6 +1576,7 @@ function verifyAndHealWarmSlot(
             ownerId: lease.ownerId,
             expiresAtMs: targetExpiresAtMs,
             keepSimulator: options.keepSimulator,
+            workDirSlug: lease.affinity ?? slot.lastAffinityKey,
           }),
           connectTimeoutSeconds: 5,
           timeoutSeconds: 20,
@@ -1564,6 +1671,7 @@ function verifyAndHealWarmSlot(
 
     const finalizeNowMs = yield* Clock.currentTimeMillis;
     const expiresIso = formatIsoTimestamp(effectiveExpiresAtMs);
+    const workDir = resolvePoolRemoteWorkDir(slot.platform, sshUser, lease.affinity ?? slot.lastAffinityKey);
     const descriptor = assertZeroKeyDescriptor({
       schema: "cursor-use.pool.descriptor.v1",
       slotId: slot.slotId,
@@ -1579,6 +1687,7 @@ function verifyAndHealWarmSlot(
       ...(dnsName ? { dnsName } : {}),
       ephemeralRoot: publishedEphemRoot,
       reposRoot: slot.reposRoot,
+      workDir,
       expiresAt: expiresIso,
       leaseExpiresAt: expiresIso,
       syncDriver,
@@ -1598,8 +1707,9 @@ function verifyAndHealWarmSlot(
       descriptor,
       ...(effectiveExpiresAtMs !== lease.expiresAtMs ? { expiresAtMs: effectiveExpiresAtMs } : {}),
       ...(nextVmLeaseExpiresAtMs !== undefined ? { vmLeaseExpiresAtMs: nextVmLeaseExpiresAtMs } : {}),
+      ...(wokeOrExtendedViaVmUp && slot.state === "FROZEN" ? { epochStartedAtMs: finalizeNowMs } : {}),
       nowMs: finalizeNowMs,
-    });
+    } as Parameters<typeof poolStore.updateLeaseDescriptor>[1] & { readonly epochStartedAtMs?: number | undefined });
     return descriptor;
   });
 }
@@ -1615,6 +1725,7 @@ export type PoolAcquireOptions = {
   readonly allowHostSlot0?: boolean | undefined;
   readonly ownerId?: string | undefined;
   readonly affinity?: string | undefined;
+  readonly purpose?: string | undefined;
   readonly priority?: PoolPriority | undefined;
   readonly maxActiveVms?: number | undefined;
   readonly keepSimulator?: boolean | undefined;
@@ -1697,6 +1808,7 @@ export const poolAcquire: (
           ...(options.tier !== undefined ? { tier: options.tier } : {}),
           ...(options.priority !== undefined ? { priority: options.priority } : {}),
           ...(options.affinity !== undefined ? { affinity: options.affinity } : {}),
+          ...(options.purpose !== undefined ? { purpose: options.purpose } : {}),
           ...(options.keepSimulator !== undefined ? { keepSimulator: options.keepSimulator } : {}),
           ...(options.requestId !== undefined ? { requestId: options.requestId } : {}),
           ...(options.exportDescriptor !== undefined ? { exportDescriptor: options.exportDescriptor } : {}),
@@ -1752,8 +1864,9 @@ export const poolAcquire: (
       assertInput(["cheap", "tiny", "auto"].includes(tier), '--tier must be "cheap", "tiny", or "auto".');
       const ownerId = (options.ownerId ?? "local-controller").trim();
       const affinityKey = normalizePoolAffinityKey(options.affinity);
+      const purpose = normalizePoolPurpose(options.purpose);
       const requestIdPrefix = options.requestId ?? `pool_${nowMs.toString(36)}_${randomBytes(3).toString("hex")}`;
-      return { min, max, keepWarmSeconds, ttlSeconds, priority, maxActiveVms, tier, ownerId, affinityKey, requestIdPrefix };
+      return { min, max, keepWarmSeconds, ttlSeconds, priority, maxActiveVms, tier, ownerId, affinityKey, purpose, requestIdPrefix };
     });
 
     const poolCfg = tryLoadUserConfigSync();
@@ -1814,6 +1927,7 @@ export const poolAcquire: (
         host: selfInfo.host ?? "127.0.0.1",
         ephemeralRoot: meta.ephemeralRoot,
         reposRoot: meta.reposRoot,
+        workDir: resolvePoolRemoteWorkDir(meta.platform, meta.sshUser, validated.affinityKey),
         expiresAt: expIso,
         leaseExpiresAt: expIso,
         syncDriver: "rsync",
@@ -1910,6 +2024,7 @@ export const poolAcquire: (
           keepWarmSeconds: validated.keepWarmSeconds,
           maxActiveVms: validated.maxActiveVms,
           affinityKey: validated.affinityKey,
+          purpose: validated.purpose,
           excludeAgentIds: excludeAgents,
           nowMs: claimNowMs,
         });
@@ -2100,7 +2215,8 @@ export const poolAcquire: (
           const confirmedSyncDriver = up.syncDriver ?? "rsync";
           const slotId = `slot-${up.agentId.slice(3, 11)}`;
           const regNowMs = yield* Clock.currentTimeMillis;
-          const expIso = new Date(regNowMs + validated.ttlSeconds * 1000).toISOString();
+          const expIso = formatIsoTimestamp(regNowMs + validated.ttlSeconds * 1000);
+          const coldSshUser = up.sshUser === "lume" ? "lume" : meta.sshUser;
           const rawDesc = assertZeroKeyDescriptor({
             schema: "cursor-use.pool.descriptor.v1",
             slotId,
@@ -2109,12 +2225,13 @@ export const poolAcquire: (
             envName: options.env,
             platform: meta.platform,
             hibernateSemantics: meta.hibernateSemantics,
-            sshUser: up.sshUser === "lume" ? "lume" : meta.sshUser,
+            sshUser: coldSshUser,
             tailscaleHost: up.host,
             host: up.host,
             ...(up.hostname ? { dnsName: up.hostname } : {}),
             ephemeralRoot: meta.ephemeralRoot,
             reposRoot: meta.reposRoot,
+            workDir: resolvePoolRemoteWorkDir(meta.platform, coldSshUser, validated.affinityKey),
             expiresAt: expIso,
             leaseExpiresAt: expIso,
             syncDriver: confirmedSyncDriver,
@@ -2137,8 +2254,9 @@ export const poolAcquire: (
               reposRoot: meta.reposRoot,
               syncDriver: confirmedSyncDriver,
               vmLeaseExpiresAtMs: regNowMs + validated.ttlSeconds * 1000,
+              epochStartedAtMs: regNowMs,
               lastProbedAtMs: regNowMs,
-              updatedAt: new Date(regNowMs).toISOString(),
+              updatedAt: formatIsoTimestamp(regNowMs),
             },
             requestId: coldReqId,
             ownerId: validated.ownerId,
@@ -2147,6 +2265,7 @@ export const poolAcquire: (
             keepWarmSeconds: validated.keepWarmSeconds,
             descriptor: rawDesc,
             affinityKey: validated.affinityKey,
+            purpose: validated.purpose,
             nowMs: regNowMs,
           });
           yield* SynchronizedRef.update(rollbackStateRef, (cur) => ({
@@ -2386,6 +2505,7 @@ export const poolAcquire: (
 });
 
 export function buildFencedWarmReleaseScript(leaseId: string, expEpoch: number): string {
+  const safeLease = leaseId.replace(/[^a-zA-Z0-9._-]/g, "_");
   return [
     "set -e",
     "NOW_EPOCH=$(date +%s)",
@@ -2401,13 +2521,66 @@ export function buildFencedWarmReleaseScript(leaseId: string, expEpoch: number):
     '  rm -f "$HOME/.cursor-use/lock"',
     "fi",
     REMOTE_LOCK_GUARD_RELEASE_LINE,
-    'if [ -d "$HOME/work" ] && [ -n "$(ls -A "$HOME/work" 2>/dev/null || true)" ]; then',
-    `  REL_DEST="$HOME/.cursor-use-released/${leaseId.replace(/[^a-zA-Z0-9._-]/g, "_")}-$NOW_EPOCH"`,
-    '  mkdir -p -m 0700 "$REL_DEST"',
+    'if [ -e /tmp/.cursor-use-tainted ] || [ -L /tmp/.cursor-use-tainted ] || [ -e "$HOME/.cursor-use/tainted" ] || [ -L "$HOME/.cursor-use/tainted" ]; then',
+    "  printf 'SLOT_TAINTED:marker\\n'",
+    "  exit 0",
+    "fi",
+    'if [ "${CURSOR_USE_SKIP_PROC_HYGIENE:-0}" != "1" ]; then',
+    '  if [ -d /proc ] && [ -e "/proc/$$/cwd" ]; then',
+    "    for _pdir in /proc/[0-9]*; do",
+    '      [ -O "$_pdir" ] || continue',
+    '      _pid="${_pdir#/proc/}"',
+    '      [ "$_pid" = "$$" ] || [ "$_pid" = "$PPID" ] && continue',
+    '      _pcwd=$(readlink "$_pdir/cwd" 2>/dev/null || true)',
+    '      _pcmd=$(tr "\\000" " " < "$_pdir/cmdline" 2>/dev/null || true)',
+    '      case "$_pcmd" in',
+    '        *cursor-use-lease*|*tailscale*|*cb_bridge*|*pod-daemon*|*anyrun*|*sshd*|*sccache*) continue ;;',
+    "      esac",
+    '      case "$_pcwd $_pcmd" in',
+    '        *"$HOME/work/"*|*"/tmp/cursor-burst"*) kill -TERM "$_pid" 2>/dev/null || true ;;',
+    "      esac",
+    "    done",
+    "  elif command -v ps >/dev/null 2>&1; then",
+    '    ps -u "$(id -u)" -o pid=,command= 2>/dev/null | while read -r _pid _pcmd; do',
+    '      [ -n "$_pid" ] || continue',
+    '      [ "$_pid" = "$$" ] || [ "$_pid" = "$PPID" ] && continue',
+    '      case "$_pcmd" in',
+    '        *cursor-use-lease*|*tailscale*|*cb_bridge*|*pod-daemon*|*anyrun*|*sshd*|*sccache*) continue ;;',
+    '        *"$HOME/work/"*|*"/tmp/cursor-burst"*) kill -TERM "$_pid" 2>/dev/null || true ;;',
+    "      esac",
+    "    done",
+    "  fi",
+    "fi",
+    "rm -rf /tmp/cursor-burst /tmp/cursor-burst-* 2>/dev/null || true",
+    'if [ -d "$HOME/work" ]; then',
+    `  REL_DEST="$HOME/.cursor-use-released/${safeLease}-$NOW_EPOCH"`,
     '  for _entry in "$HOME/work"/* "$HOME/work"/.[!.]* "$HOME/work"/..?*; do',
-    '    [ -e "$_entry" ] || continue',
+    '    [ -e "$_entry" ] || [ -L "$_entry" ] || continue',
+    '    if [ -d "$_entry" ] && [ ! -L "$_entry" ]; then',
+    "      continue",
+    "    fi",
+    '    mkdir -p -m 0700 "$REL_DEST"',
     '    mv "$_entry" "$REL_DEST/" 2>/dev/null || true',
     "  done",
+    "fi",
+    'if [ -d "$HOME/.cursor-use-released" ]; then',
+    '  ls -1dt "$HOME/.cursor-use-released"/* 2>/dev/null | tail -n +4 | while IFS= read -r _old; do',
+    '    [ -n "$_old" ] && rm -rf "$_old" 2>/dev/null || true',
+    "  done",
+    "fi",
+    '_MIN_ROOT_KB="${CURSOR_USE_MIN_FREE_KB:-5242880}"',
+    '_ROOT_FREE_KB=$(df -Pk "$HOME" 2>/dev/null | awk \'NR==2 {print $4}\' || true)',
+    'case "$_ROOT_FREE_KB" in',
+    '  ""|*[!0-9]*) ;;',
+    '  *) if [ "$_ROOT_FREE_KB" -lt "$_MIN_ROOT_KB" ]; then printf \'SLOT_TAINTED:low-disk\\n\'; exit 0; fi ;;',
+    "esac",
+    "if [ -d /dev/shm ]; then",
+    '  _MIN_SHM_KB="${CURSOR_USE_MIN_SHM_KB:-262144}"',
+    '  _SHM_FREE_KB=$(df -Pk /dev/shm 2>/dev/null | awk \'NR==2 {print $4}\' || true)',
+    '  case "$_SHM_FREE_KB" in',
+    '    ""|*[!0-9]*) ;;',
+    '    *) if [ "$_SHM_FREE_KB" -lt "$_MIN_SHM_KB" ]; then printf \'SLOT_TAINTED:low-shm\\n\'; exit 0; fi ;;',
+    "  esac",
     "fi",
     "if [ -f /tmp/cursor-use-lease.expires ] && [ ! -L /tmp/cursor-use-lease.expires ]; then",
     "  OLD_EXP=$(tr -dc '0-9' < /tmp/cursor-use-lease.expires 2>/dev/null || true)",
@@ -2575,7 +2748,7 @@ export const poolRelease: (options: {
           archive: true,
           saveBundleDir: options.saveBundleDir,
           savePatchDir: options.savePatchDir,
-          allowDirty: options.allowDirty,
+          allowDirty: options.allowDirty ?? (!options.saveBundleDir && !options.savePatchDir),
         }, downHooks));
         if (downRes._tag === "Failure") {
           yield* poolStore.abortLeaseTeardown({
@@ -2693,6 +2866,32 @@ export const poolRelease: (options: {
             slotId: slot.slotId,
             agentId: slot.agentId,
             error: "Remote slot lock is owned by a newer active lease; refusing to clobber replacement owner.",
+          });
+          continue;
+        }
+        if (sshRes.success.stdout.includes("SLOT_TAINTED")) {
+          const claim = yield* poolStore.beginLeaseTeardown({ leaseId: lease.leaseId });
+          if (!claim.claimed) {
+            continue;
+          }
+          yield* Effect.ignore(vmDownCore({
+            agentId: slot.agentId,
+            archive: true,
+            allowDirty: true,
+          }, downHooks));
+          yield* poolStore.finalizeLeaseRelease({
+            leaseId: lease.leaseId,
+            nextSlotState: "ARCHIVED",
+            reason: "hygiene-tainted",
+          });
+          archivedCount += 1;
+          items.push({
+            slotId: slot.slotId,
+            agentId: slot.agentId,
+            leaseId: lease.leaseId,
+            action: "archived-tainted",
+            archived: true,
+            keepWarmSeconds: 0,
           });
           continue;
         }
@@ -2865,6 +3064,7 @@ export type PoolRenewResult = {
   readonly leaseId: string;
   readonly slotId: string;
   readonly agentId: string;
+  readonly purpose?: string | undefined;
   readonly expiresAt: string;
   readonly expiresAtEpoch: number;
   readonly ttlSeconds: number;
@@ -2880,6 +3080,7 @@ export const poolRenew: (options: {
   readonly ownerId?: string | undefined;
   readonly leaseId?: string | undefined;
   readonly ttlSeconds?: number | undefined;
+  readonly purpose?: string | undefined;
   readonly recommendRolloverAfterSeconds?: number | undefined;
   readonly enforceDelegatedOwner?: boolean | undefined;
   readonly nowMs?: number | undefined;
@@ -2904,6 +3105,7 @@ export const poolRenew: (options: {
           ...(options.ownerId ? { ownerId: options.ownerId } : {}),
           ...(options.leaseId ? { leaseId: options.leaseId } : {}),
           ...(options.ttlSeconds !== undefined ? { ttlSeconds: options.ttlSeconds } : {}),
+          ...(options.purpose !== undefined ? { purpose: options.purpose } : {}),
           ...(options.recommendRolloverAfterSeconds !== undefined
             ? { recommendRolloverAfterSeconds: options.recommendRolloverAfterSeconds }
             : {}),
@@ -2974,6 +3176,7 @@ export const poolRenew: (options: {
           ownerId: options.ownerId,
           leaseId: options.leaseId,
           ttlSeconds,
+          purpose: options.purpose,
           enforceDelegatedOwner: options.enforceDelegatedOwner,
           nowMs,
         });
@@ -2999,7 +3202,8 @@ export const poolRenew: (options: {
           leaseId: renewed.lease.leaseId,
           slotId: renewed.lease.slotId,
           agentId: renewed.lease.agentId,
-          expiresAt: new Date(renewed.lease.expiresAtMs).toISOString(),
+          ...(renewed.lease.purpose ? { purpose: renewed.lease.purpose } : {}),
+          expiresAt: formatIsoTimestamp(renewed.lease.expiresAtMs),
           expiresAtEpoch,
           ttlSeconds,
           preempted: renewed.lease.preempted,
@@ -3405,6 +3609,8 @@ export function buildPoolServeDeps(
       ttlSeconds: params.ttlSeconds,
       tier: params.tier,
       priority: params.priority,
+      affinity: params.affinity,
+      purpose: params.purpose,
       keepSimulator: params.keepSimulator,
       requestId: params.requestId,
       includeSelf: false,
@@ -3449,6 +3655,7 @@ export function buildPoolServeDeps(
       ownerId: params.ownerId,
       leaseId: params.leaseId,
       ttlSeconds: params.ttlSeconds,
+      purpose: params.purpose,
       recommendRolloverAfterSeconds: params.recommendRolloverAfterSeconds,
       enforceDelegatedOwner: true,
       nowMs: overrides?.nowMs,

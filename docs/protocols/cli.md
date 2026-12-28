@@ -21,10 +21,10 @@
 | run | 目标、prompt、--request-id，可选 --pull-artifacts、--archive-on-finish | 一体式幂等发车/续等、非空结果门禁、拉取全部产物并可选完活软归档 |
 | vm up | 目标或 --name/--agent-id/--request-id，可选 --label、--ttl、--timeout（默认 360s，最高 900s）、--verify-agent、--ssh-user、--tailscale-tag、--delegate-pool、--delegate-hard-ttl（最短 60s，默认 24h）、--max-hours、--no-auto-pin、--rollover-after、--caller-key-label、--caller-key-ttl、--caller-key-helper | 创建、唤醒或零 Token 热顺延租约锁定的 Linux/macOS 云端 VM；`--delegate-pool` 仅 Linux 主机且默认自动 pin；传入 `--caller-key-label` 时在 `vm up` 返回前铸造并安装调用方密钥 |
 | vm list | 可选 --name、--label、--concurrency、--tailscale-tag、--ssh-user、--all | 基于 Tailscale Tag 与有界并发多候选用户 SSH 探测零密钥跨机器发现在线云端 VM、逻辑名、标签与四档冻结置信度 |
-| vm exec | 可选 --name/--agent-id/--request-id、--cwd、--detach、--stdin/--stdin-file、--release，`-- <cmd...>` 或 `--command` | 走 Tailscale SSH 零 Token 远程执行命令（支持 `--detach` 后台守护脱钩返回 `remotePid` 及最大 16 MiB 标准输入流透传免落盘），附带 120s 滑动租约续期协程。换班窗口内 SSH 已可达但租约文件被摘除时，并发 `409 agent_busy` 不使本次 exec 失败，也不再补发第二次唤醒 follow-up |
-| vm push / vm pull | `<src> <dst>`，可选 --name/--agent-id/--request-id、--delete | `vm push` 走 `rsync --partial`（瞬态错误最多 3 次自动重试）/scp（需 SSH）；`vm pull` 走 rsync/scp，无 SSH 时支持拉取 `/opt/cursor/artifacts/*` S3 产物 |
-| vm ssh | 可选 --name/--agent-id/--request-id、--print | 交互式接入 Tailscale SSH（带滑动续租）或输出连接元数据 JSON |
-| vm down | 可选 --name/--agent-id/--request-id、--pull-artifacts、--archive | 删除租约锁令 Run 自然结束、回写算力遥测、可选拉取 S3 产物并归档（自动解除 pin） |
+| vm exec | 可选 --lease-id/--name/--agent-id/--request-id、--cwd、--detach、--stdin/--stdin-file、--release，`-- <cmd...>` 或 `--command` | 走 Tailscale SSH 零 Token 远程执行命令（传入 `--lease-id` 时在本地强制校验租约仍 `ACTIVE` 防越权串台，且默认进入租约隔离 `workDir`；支持 `--detach` 后台脱钩返回 `remotePid` 及最大 16 MiB 标准输入流透传免落盘），附带 120s 滑动租约续期协程 |
+| vm push / vm pull | `<src> <dst>`，可选 --lease-id/--name/--agent-id/--request-id、--delete | 支持 `--lease-id` 本地租约栅栏校验；`vm push` 走 `rsync --partial`（瞬态错误最多 3 次自动重试）/scp（需 SSH）；`vm pull` 走 rsync/scp，无 SSH 时支持拉取 `/opt/cursor/artifacts/*` S3 产物 |
+| vm ssh | 可选 --lease-id/--name/--agent-id/--request-id、--print | 支持 `--lease-id` 本地租约栅栏校验；交互式接入 Tailscale SSH（带滑动续租）或输出连接元数据 JSON |
+| vm down | 可选 --lease-id/--name/--agent-id/--request-id、--keep-warm、--pull-artifacts、--archive | 默认删除租约锁令 Run 自然结束、回写算力遥测、可选拉取 S3 产物并归档；传入 `--keep-warm <dur>` 时执行强制用户态复位并将干净 `RUNNING` VM 同构登记入 `IDLE_WARM` 温池供跨项目复用 |
 | vm pin / vm unpin | 可选 --name/--agent-id/--request-id，pin 支持 --ttl、--max-hours、--rollover-after、--rollover-jitter；unpin 支持 --all | 在本地 SQLite `vm_pins` 表登记或解除跨天托管保活策略（自动计算确定性错峰换班偏移防惊群） |
 | vm reconcile | 可选 --name/--agent-id、--rollover-after、--extend-below、--concurrency、--verify-agent、--dry-run | 有界并发幂等托管巡检：0-pin 零网络短路、`IDLE` 幻影租约热窗口自愈、0-Token SSH 热续租、错峰 23.5h 无缝换班接力与意外冻结唤醒 |
 | vm cluster up | 目标、--prefix、--count，可选 --concurrency、--allow-partial、--pin、--label、--request-id | 有界并发批量拉起或复用 `<prefix>-01..NN` 命名集群，支持 `--allow-partial` 触及配额上限优雅收敛 |
@@ -66,7 +66,7 @@
 | artifacts download | --agent-id, --path, --output, --sha256, --max-bytes, --timeout | 下载到新文件，计算并可核对 SHA-256，不覆盖已有文件 |
 | artifacts bundle push / pull | push: --src, --dest, --name, --chunk-mb；pull: --agent-id, --name, --dest, --concurrency | 跨平台非压缩 `90 MiB` POSIX USTAR `.tar.partNN` 流式分卷与并发 SHA-256 校验拉取 |
 | job submit / status / resume / pull / ls / cancel | submit: 目标, --cmd, 可选 --tier, --push, --chunk-mb, --drain-after, --max-epochs | Exit-0 单回合确定性脱机作业执行器、禁自续链安全窗、同 Agent 受控 `job resume` 与校验后归档拉取 |
-| pool acquire / release / status / ls / renew / heartbeat / complete | acquire: --env, --min, --max, --keep-warm, --delegate-pool；release: --slot-id/--agent-id/--lease-id/--owner-id, --keep-warm, --archive；renew: --slot-id/--agent-id/--lease-id, --ttl, --recommend-rollover-after | 温池抢锁（产出含 `leaseId` 围栏的零密钥描述符）、ABA 安全释放与零 Token 续租；`pool renew` 在 run age ≥ 22h 时返回 `rolloverRecommended`；`pool complete --pid` 先吊销委派再级联回收子租约 |
+| pool acquire / release / status / ls / renew / heartbeat / complete | acquire: --env, --min, --max, --keep-warm, --affinity, --purpose, --delegate-pool；release: --slot-id/--agent-id/--lease-id/--owner-id, --keep-warm, --archive；renew: --slot-id/--agent-id/--lease-id, --ttl, --purpose, --recommend-rollover-after | 温池抢锁（未传参时自动推断 Git `affinity`/`purpose`/`ownerId` 并返回隔离 `workDir`，自动过滤 24h 临期槽位）、强制用户态复位 + 命名子目录保留 + `.cursor-use-tainted`/磁盘水位自检降级的安全释放（`--archive` 单参数直毁污染机免 `--allow-dirty`）与零 Token 续租 |
 | trace | `<selector>`，可选 --limit、--event-type | 按时间顺序读取脱敏后的 `lifecycle_events` 飞行记录 |
 | projects list | 无 | 明确返回 UNSUPPORTED，不返回伪造空列表 |
 
