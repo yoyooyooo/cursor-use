@@ -1211,12 +1211,12 @@ function buildForwardedGitEnvExports(env) {
 }
 
 /**
- * Stage the built-in `cargo_burst.py` helper outside `ws/` (`<remoteDir>/cargo_burst.py`) when Python 3 is present.
+ * Stage the built-in `cargo_burst.py` helper outside `ws/` (`<remoteDir>/cargo_burst.py`).
  * @param {string} remoteDir
  */
 function buildStageCargoHelperCmd(remoteDir) {
   const helperQuoted = shQuote(`${remoteDir}/cargo_burst.py`);
-  return `if command -v python3 >/dev/null 2>&1; then python3 -c 'import base64,os,sys; p=sys.argv[1]; open(p,"wb").write(base64.b64decode(sys.argv[2])); os.chmod(p,0o755)' ${helperQuoted} '${CARGO_BURST_PY_B64}'; fi`;
+  return `(printf '%s' '${CARGO_BURST_PY_B64}' | (base64 -d 2>/dev/null || base64 -D) > ${helperQuoted} && chmod 0755 ${helperQuoted})`;
 }
 
 /**
@@ -1625,6 +1625,7 @@ export async function executeBurstAction(opts = {}) {
   if (!shardCmd) {
     throw new BurstError("MISSING_SHARD_CMD", "Input 'shard-cmd' is required");
   }
+  const needsCargoHelper = /\b(?:CURSOR_BURST_CARGO_HELPER|cargo_burst)\b/.test(`${prepareCmd}\n${shardCmd}`);
 
   const sshBin = env.CURSOR_BURST_SSH_BIN || "ssh";
   const leaseTtlSec = Number.parseInt(env.CURSOR_BURST_LEASE_TTL_SEC || "180", 10) || 180;
@@ -1903,7 +1904,8 @@ export async function executeBurstAction(opts = {}) {
       const prepDirCmd = alreadyPrewarmed
         ? `mkdir -p ${shQuote(w.remoteDir)}/ws`
         : `rm -rf ${shQuote(w.remoteDir)} && mkdir -p ${shQuote(w.remoteDir)}/ws`;
-      const script = `${prepDirCmd} && ${buildStageCargoHelperCmd(w.remoteDir)} && ${extractCmd}`;
+      const stageHelperPart = needsCargoHelper ? ` && ${buildStageCargoHelperCmd(w.remoteDir)}` : "";
+      const script = `${prepDirCmd}${stageHelperPart} && ${extractCmd}`;
       const res = await sshExec(w, script, null, 180_000, archiveFile);
       if (res.code !== 0) {
         throw new BurstError("WORKER_SYNC_FAILED", `${w.vmName}: ${res.stderr.trim() || res.stdout.trim()}`);
