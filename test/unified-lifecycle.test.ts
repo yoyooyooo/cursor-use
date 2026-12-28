@@ -402,7 +402,9 @@ describe("v0.13.0 unified minimal VM/Pool lifecycle & zero-boilerplate Agent con
       // Step F: vm down --keep-warm 15m donates a clean named VM ("custom-pet-vm") into IDLE_WARM (enrolled=true),
       // and 1-flag `pool release --archive` retires it cleanly WITHOUT requiring --allow-dirty!
       const yielded = (await Effect.runPromise(
-        vmDown({ name: "custom-pet-vm", keepWarm: "15m" }).pipe(Effect.provide(testLayer)),
+        vmDown({ name: "custom-pet-vm", keepWarm: "15m", tailscaleTag: "tag:cursor-vm" }).pipe(
+          Effect.provide(testLayer),
+        ),
       )) as any;
       expect(yielded.enrolled).toBe(true);
       expect(yielded.releaseMethod).toBe("warm-pool-enrolled");
