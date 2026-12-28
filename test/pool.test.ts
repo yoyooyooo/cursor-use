@@ -16,6 +16,7 @@ import {
   buildFencedTeardownPrecheckScript,
   buildFencedWarmReleaseScript,
   buildPoolSlotHealScript,
+  isPoolManagedVmName,
   makePoolStore,
   POOL_HOLD_SAFETY_MARGIN_MS,
   PoolStore,
@@ -1385,6 +1386,78 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
     } finally {
       if (prevApiKey === undefined) delete process.env.CURSOR_API_KEY;
       else process.env.CURSOR_API_KEY = prevApiKey;
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("v0.11.5: bespoke user-named interactive VMs are never drafted into pool_slots and legacy rows auto-evict", async () => {
+    expect(isPoolManagedVmName(undefined)).toBe(true);
+    expect(isPoolManagedVmName("")).toBe(true);
+    expect(isPoolManagedVmName("pool-env-linux-c52ed7ee")).toBe(true);
+    expect(isPoolManagedVmName("dev-feature-sandbox")).toBe(false);
+
+    const sandbox = mkdtempSync(join(tmpdir(), "cursor-use-pool-named-"));
+    try {
+      const poolStore = makePoolStore(join(sandbox, "state"));
+      const nowIso = new Date().toISOString();
+
+      // 1) Passive discovery refuses bespoke user-named interactive VMs
+      const ignoredNamed = await Effect.runPromise(
+        poolStore.discoverSlot({
+          externallyLeased: false,
+          slot: {
+            slotId: "slot-custom-1",
+            agentId: "bc-custom11-1111-1111-1111-111111111111",
+            vmName: "dev-feature-sandbox",
+            envName: "env-linux",
+            platform: "linux",
+            hibernateSemantics: "ram_and_disk",
+            state: "HOT_IDLE",
+            host: "100.64.77.10",
+            sshUser: "ubuntu",
+            ephemeralRoot: "/dev/shm/cursor-slot",
+            reposRoot: "/workspace",
+            syncDriver: "rsync",
+            updatedAt: nowIso,
+          },
+        }),
+      );
+      expect(ignoredNamed).toBeNull();
+
+      // 2) Legacy pre-v0.11.5 row with bespoke non-pool vmName is auto-evicted to ARCHIVED by reapInline and never claimed
+      await Effect.runPromise(
+        poolStore.upsertSlot({
+          slotId: "slot-legacy-named",
+          agentId: "bc-legacy11-2222-2222-2222-222222222222",
+          vmName: "interactive-ticket-vm",
+          envName: "env-linux",
+          platform: "linux",
+          hibernateSemantics: "ram_and_disk",
+          state: "IDLE_WARM",
+          host: "100.64.77.11",
+          sshUser: "ubuntu",
+          ephemeralRoot: "/dev/shm/cursor-slot",
+          reposRoot: "/workspace",
+          syncDriver: "rsync",
+          updatedAt: nowIso,
+        }),
+      );
+      const claimRes = await Effect.runPromise(
+        poolStore.claimWarmSlots({
+          envName: "env-linux",
+          count: 1,
+          ownerId: "ci-owner",
+          priority: "normal",
+          ttlSeconds: 300,
+          keepWarmSeconds: 900,
+          maxActiveVms: 4,
+        }),
+      );
+      expect(claimRes.claimed.length).toBe(0);
+      const listed = await Effect.runPromise(poolStore.listSlots({ envName: "env-linux" }));
+      expect(listed[0]?.state).toBe("ARCHIVED");
+      expect(listed[0]?.lastError).toBe("non-pool-named-vm-excluded");
+    } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }
   });

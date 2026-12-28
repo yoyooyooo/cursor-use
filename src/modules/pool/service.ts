@@ -137,6 +137,11 @@ export function buildDeterministicPoolVmName(envName: string, requestId: string)
   return `pool-${cleanEnv}-${suffix}`;
 }
 
+export function isPoolManagedVmName(vmName: string | null | undefined): boolean {
+  const trimmed = typeof vmName === "string" ? vmName.trim() : "";
+  return trimmed.length === 0 || trimmed.toLowerCase().startsWith("pool-");
+}
+
 export function deriveRemoteOrdinalRequestIds(prefix: string, remoteCount: number, hasSlot0: boolean): ReadonlyArray<string> {
   if (remoteCount <= 0) return [];
   if (remoteCount === 1 && !hasSlot0) return [prefix];
@@ -459,6 +464,22 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
         AND (last_probed_at_ms IS NULL OR last_probed_at_ms <= ?)
     `).run(nowIso, staleWarmCutoffMs, staleWarmCutoffMs, nowMs, staleWarmCutoffMs);
 
+    // Evict passively-discovered bespoke user-named interactive VMs (`vm up --name <custom>`) that were never pool-registered
+    db.query(`
+      UPDATE pool_slots
+      SET state = 'ARCHIVED',
+          last_error = COALESCE(last_error, 'non-pool-named-vm-excluded'),
+          updated_at = ?
+      WHERE vm_name IS NOT NULL
+        AND TRIM(vm_name) != ''
+        AND LOWER(TRIM(vm_name)) NOT LIKE 'pool-%'
+        AND state NOT IN ('LEASED', 'ARCHIVED', 'DEAD')
+        AND NOT EXISTS (
+          SELECT 1 FROM pool_leases l
+          WHERE l.slot_id = pool_slots.slot_id
+        )
+    `).run(nowIso);
+
     const archivedCutoffIso = formatIsoTimestamp(nowMs - ARCHIVED_SLOT_RETENTION_MS);
     const staleArchived = db.query<{ slot_id: string }, [string]>(`
       SELECT slot_id FROM pool_slots
@@ -569,6 +590,10 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
 
     discoverSlot: ({ slot, externallyLeased }) => using((db) => db.transaction(() => {
       const existing = db.query<SlotRow, [string]>("SELECT * FROM pool_slots WHERE agent_id = ?").get(slot.agentId);
+      if (!isPoolManagedVmName(slot.vmName ?? existing?.vm_name)) {
+        // Never draft bespoke user-named interactive VMs (`vm up --name <custom>`) into the shared warm pool
+        return null;
+      }
       if (!existing && externallyLeased) {
         // Never enroll an unleased/external VM with a live /tmp/cursor-use-lease.expires hold as claimable IDLE_WARM
         return null;
@@ -1245,6 +1270,7 @@ function syncDiscoveredVmsToPool(envFilter?: string) {
       if (!item.agentId) continue;
       if (pinnedIds.has(item.agentId)) continue;
       if (isClusterTaggedVm(item)) continue;
+      if (!isPoolManagedVmName(item.vmName)) continue;
       const envName = item.environmentName ?? item.target ?? envFilter;
       if (!envName) continue;
       if (isWindowsEnvName(envName)) continue;

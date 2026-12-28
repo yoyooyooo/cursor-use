@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+## 0.11.5 - 2026-12-27
+
+- `src/modules/pool/service.ts` 与 `actions/burst`：阻止 Tailscale 被动发现在未经显式入池的情况下将用户自定义命名的交互式开发机（非 `pool-*` 前缀的 `vm up --name <custom>` 实例）卷入共享温池账本，并在 `reapInline` 中自动将历史遗留的非 `pool-*` 无租约记录迁出为 `ARCHIVED`（不触碰原开发机工作区）；在 `actions/burst` 新增坏机瞬败熔断隔离机制（当多机池中某台辅机首批次在 `<2s` 内瞬败且此前零通过记录时，立即以 `keepWarm: "0s"` 隔离淘汰该槽位并将分片重排至健康节点，杜绝单台失配机器吸干共享工作窃取队列）。
+
 ## 0.11.4 - 2026-12-27
 
 - `actions/burst`：在启用 `canonical-build-slot` 时为 `prepare-cmd` 注入受 `0700` 与 `flock` 保护的工作区外持久化缓存目录 `CURSOR_BURST_SLOT_CACHE`（`/tmp/<slug>-build-slot-<uid>/cache`），使 `CARGO_TARGET_DIR` / `.fingerprint` / `build.rs` 等增量编译产物跨 CI 运行常驻保留且完全不进入跨机广播归档；在拉取与分发 `prepare-cmd` 产物包时自动协商多线程 `zstd -1 -T0` 流式压缩（基于文件魔数自动识别 `zstd` / `gzip` 并在缺失 `zstd` 时无损回退 `gzip`）；在从 Slot-0 拉取产物包的同时并发预热辅分片机 SSH `ControlMaster` 复用连接与工作目录；并在多批次队列下启用零屏障流式开跑（Slot-0 在拉包结束瞬间立即抢跑首个最重分片，各辅机解压完成即刻独立入列窃取分片）。

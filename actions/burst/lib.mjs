@@ -1105,7 +1105,7 @@ export function buildPrepareRemoteScript(opts) {
     '  echo "[cursor-burst] refusing untrusted canonical build slot directory: $SLOT_ROOT" >&2',
     "  exit 1",
     "fi",
-    'mkdir -p "$SLOT_ROOT"',
+    'mkdir -p -m 0700 "$SLOT_ROOT"',
     'chmod 0700 "$SLOT_ROOT"',
     'test ! -L "$SLOT_ROOT" && test -O "$SLOT_ROOT" && test "$(stat -c \'%a\' "$SLOT_ROOT" 2>/dev/null || stat -f \'%Lp\' "$SLOT_ROOT")" = "700"',
     'export SCCACHE_SERVER_UDS="$SLOT_ROOT/sccache.sock"',
@@ -1130,7 +1130,7 @@ export function buildPrepareRemoteScript(opts) {
     '  echo "[cursor-burst] refusing untrusted canonical build slot cache directory: $SLOT_CACHE" >&2',
     "  exit 1",
     "fi",
-    'mkdir -p "$SLOT_CACHE"',
+    'mkdir -p -m 0700 "$SLOT_CACHE"',
     'chmod 0700 "$SLOT_CACHE"',
     'test ! -L "$SLOT_CACHE" && test -O "$SLOT_CACHE" && test "$(stat -c \'%a\' "$SLOT_CACHE" 2>/dev/null || stat -f \'%Lp\' "$SLOT_CACHE")" = "700"',
     'export CURSOR_BURST_SLOT_CACHE="$SLOT_CACHE"',
@@ -1481,7 +1481,7 @@ export async function executeBurstAction(opts = {}) {
 
   /** @type {ReturnType<typeof setInterval> | null} */
   let heartbeatTimer = null;
-  /** @type {Array<{ slotId: string; leaseId: string; vmName: string; envName: string; host: string; sshUser: string; muxPath: string; remoteDir: string; quarantined?: boolean; batchesRun: number; busySec: number }>} */
+  /** @type {Array<{ slotId: string; leaseId: string; vmName: string; envName: string; host: string; sshUser: string; muxPath: string; remoteDir: string; muxEstablished?: boolean; quarantined?: boolean; quarantineReason?: string; batchesRun: number; batchesPassed: number; busySec: number }>} */
   const leasedWorkers = [];
 
   try {
@@ -1552,7 +1552,9 @@ export async function executeBurstAction(opts = {}) {
         muxEstablished: false,
         remoteDir: `/tmp/cursor-burst/${ownerId}`,
         quarantined: false,
+        quarantineReason: "",
         batchesRun: 0,
+        batchesPassed: 0,
         busySec: 0,
       };
       leasedWorkers.push(worker);
@@ -1562,9 +1564,11 @@ export async function executeBurstAction(opts = {}) {
     /**
      * Deterministically tear down SSH mux (and any reverse port forwards) BEFORE releasing a quarantined VM back to the warm pool.
      * @param {typeof leasedWorkers[number]} w
+     * @param {string} [reason]
      */
-    const quarantineAndReleaseWorker = async w => {
+    const quarantineAndReleaseWorker = async (w, reason = "SSH 255") => {
       w.quarantined = true;
+      w.quarantineReason = reason;
       w.muxEstablished = false;
       if (existsSync(w.muxPath)) {
         try {
@@ -1919,11 +1923,34 @@ export async function executeBurstAction(opts = {}) {
           process.stderr.write(
             `::warning::[cursor-burst] ${w.vmName} SSH transport disconnected (exit 255); quarantining slot and re-queuing shard #${batch.id}\n`
           );
-          await quarantineAndReleaseWorker(w);
+          await quarantineAndReleaseWorker(w, "SSH 255");
+          return;
+        }
+
+        // Poison-worker fast-fail circuit breaker: prevent one broken/misconfigured VM in a multi-VM pool
+        // (0 prior passed batches, <2.0s instant exit) from draining and failing the entire shared queue.
+        const healthyPeerExists = leasedWorkers.some(other => other !== w && !other.quarantined);
+        if (
+          !aborted &&
+          res.code !== 0 &&
+          w.batchesPassed === 0 &&
+          elapsedSec < 2.0 &&
+          batch.retries < 1 &&
+          healthyPeerExists
+        ) {
+          batch.retries += 1;
+          queue.unshift(batch);
+          process.stderr.write(
+            `::warning::[cursor-burst] ${w.vmName} failed initial shard #${batch.id} in ${elapsedSec.toFixed(2)}s (exit ${res.code}) with 0 prior passes; quarantining suspect worker and re-queuing on peer VM\n`
+          );
+          await quarantineAndReleaseWorker(w, `Fast-Fail exit ${res.code}`);
           return;
         }
 
         w.batchesRun += 1;
+        if (res.code === 0) {
+          w.batchesPassed += 1;
+        }
         w.busySec += elapsedSec;
         serialCpuSec += elapsedSec;
 
@@ -2173,7 +2200,7 @@ export async function executeBurstAction(opts = {}) {
     const summaryRows = leasedWorkers
       .map(
         w =>
-          `| \`${w.vmName}\` | \`${w.envName}\` | ${w.batchesRun} | ${w.busySec.toFixed(1)}s | ${w.quarantined ? "Quarantined (SSH 255)" : "Released Warm"} |`
+          `| \`${w.vmName}\` | \`${w.envName}\` | ${w.batchesRun} | ${w.busySec.toFixed(1)}s | ${w.quarantined ? `Quarantined (${w.quarantineReason || "SSH 255"})` : "Released Warm"} |`
       )
       .join("\n");
 
