@@ -72,6 +72,11 @@ inputs:
     required: false
     default: "two-wave"
 
+  warm-utilization:
+    description: "Warm-pool concurrency strategy when sharding='auto': 'greedy' (eagerly utilize available HOT_IDLE VMs up to batch parallelism while reserving target-duration-sec strictly for cold-boot ROI) or 'sla' (cap warm VMs to target-duration-sec budget)."
+    required: false
+    default: "greedy"
+
   priority:
     description: "Pool lease priority ('normal' or 'eco')."
     required: false

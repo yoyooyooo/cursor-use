@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+## 0.12.0 - 2026-12-27
+
+- `actions/burst`：新增热池贪婪并发利用策略（`warm-utilization: greedy | sla`，默认 `greedy`），使 `sharding: auto` 在温池已有空闲 `HOT_IDLE` 机器时无需人为调低 `target-duration-sec` 即可按实际批次并行度贪婪吃满零冷启热机，同时让 `target-duration-sec` 严格回归冷启动扩容（`wave2Count`）的净收益判定；内置基于历史耗时与二进制体积的零白名单通用 Rust/Cargo 自动 ROI 测试分片引擎（`actions/burst/cargo_burst.py`，以工作区外 `$CURSOR_BURST_CARGO_HELPER`、`$CURSOR_BURST_DYNAMIC_SHARDS_FILE` 与 `$CURSOR_BURST_PRIOR_TIMINGS_FILE` 自动下发），跨 CI 运行与跨 VM 轮换持久化每个测试产物的 `(ewmaSlotCostSec, rawBytes, strippedBytes, testCount)` 账本，自动模拟 Slot-0 多核 LPT 完工时间与 `strip --strip-unneeded` + `zstd` 归档传输成本的盈亏平衡点，将大体积中短耗时二进制留在 Slot-0 本地并发执行，并将净收益为正的重测试二进制自动拆分为 `1..N` 份 `--exact` 取模跨机分片（`rust-test:*`）。
+
 ## 0.11.5 - 2026-12-27
 
 - `src/modules/pool/service.ts` 与 `actions/burst`：阻止 Tailscale 被动发现在未经显式入池的情况下将用户自定义命名的交互式开发机（非 `pool-*` 前缀的 `vm up --name <custom>` 实例）卷入共享温池账本，并在 `reapInline` 中自动将历史遗留的非 `pool-*` 无租约记录迁出为 `ARCHIVED`（不触碰原开发机工作区）；在 `actions/burst` 新增坏机瞬败熔断隔离机制（当多机池中某台辅机首批次在 `<2s` 内瞬败且此前零通过记录时，立即以 `keepWarm: "0s"` 隔离淘汰该槽位并将分片重排至健康节点，杜绝单台失配机器吸干共享工作窃取队列）。
