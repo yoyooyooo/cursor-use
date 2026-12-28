@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   buildOwnerId,
   buildPrepareRemoteScript,
+  detectArchiveCompression,
   executeBurstAction,
   executePostCleanup,
   formatFailureDigest,
@@ -537,6 +538,7 @@ exit 0
       env: { GITHUB_SHA: "deadbeef1234", GITHUB_REF_NAME: "main" },
     });
     expect(prepScript).toContain('SLOT_ROOT="/tmp/engine-build-slot-$(id -u)"');
+    expect(prepScript).toContain('export CURSOR_BURST_SLOT_CACHE="$SLOT_CACHE"');
     expect(prepScript).toContain('export SCCACHE_BASEDIRS="$FIXED_WS"');
     expect(prepScript).toContain("http://127.0.0.1:18921");
     expect(prepScript).toContain("export GITHUB_SHA='deadbeef1234'");
@@ -640,6 +642,130 @@ exit 0
       expect(summaryMd).toContain("#### Failed Shards");
       expect(summaryMd).toContain("BOOM_ROOT_CAUSE");
       expect(readFileSync(sshLog, "utf8")).toContain("-R 127.0.0.1:18921:127.0.0.1:18921");
+    } finally {
+      server.close();
+      rmSync(sockPath, { force: true });
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("detectArchiveCompression distinguishes zstd magic bytes from gzip and streams multi-batch Wave-1 workers", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "cb-zstd-stream-"));
+    const zstdSample = join(scratch, "sample.zst");
+    const gzipSample = join(scratch, "sample.gz");
+    writeFileSync(zstdSample, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01]));
+    writeFileSync(gzipSample, Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00]));
+    expect(detectArchiveCompression(zstdSample)).toBe("zstd");
+    expect(detectArchiveCompression(gzipSample)).toBe("gzip");
+    expect(detectArchiveCompression(join(scratch, "missing.bin"))).toBe("gzip");
+
+    const sockPath = join("/tmp", `cb-zs-${process.pid}-${Date.now()}.sock`);
+    const server = createServer(conn => {
+      let buf = "";
+      conn.on("data", chunk => {
+        buf += chunk.toString("utf8");
+        const idx = buf.indexOf("\n");
+        if (idx === -1) return;
+        const req = JSON.parse(buf.slice(0, idx));
+        if (req.verb === "vm_pool.status") {
+          conn.end(
+            JSON.stringify({
+              ok: true,
+              slots: [
+                { id: "s1", env: "env-linux", state: "hot-idle" },
+                { id: "s2", env: "env-linux", state: "hot-idle" },
+              ],
+              ciQuota: { availableSlots: 4 },
+            }) + "\n"
+          );
+        } else if (req.verb === "vm_pool.acquire") {
+          const reqIdStr = String(req.params?.requestId || "");
+          const slots = reqIdStr.endsWith("-prep")
+            ? [{ slotId: "s1", leaseId: "l1", vmName: "vm-s1", envName: "env-linux", host: "100.64.2.1", sshUser: "ubuntu" }]
+            : [{ slotId: "s2", leaseId: "l2", vmName: "vm-s2", envName: "env-linux", host: "100.64.2.2", sshUser: "ubuntu" }];
+          conn.end(JSON.stringify({ ok: true, slots }) + "\n");
+        } else if (req.verb === "vm_pool.release") {
+          conn.end(JSON.stringify({ ok: true, released: true }) + "\n");
+        }
+      });
+    });
+    await new Promise<void>(res => server.listen(sockPath, res));
+
+    try {
+      const ws = join(scratch, "repo");
+      mkdirSync(join(ws, "items"), { recursive: true });
+      for (let i = 1; i <= 8; i++) {
+        writeFileSync(join(ws, "items", `t${i}.sh`), `#!/usr/bin/env bash\necho "ran-${i}"\n`, "utf8");
+      }
+      const vmRootBase = join(scratch, "vms");
+      const fakeSsh = join(scratch, "fake-ssh.sh");
+      writeFileSync(
+        fakeSsh,
+        [
+          "#!/usr/bin/env bash",
+          "set -euo pipefail",
+          'if [[ "$*" == *" -O exit "* ]]; then exit 0; fi',
+          "target=''",
+          "cmd=''",
+          "while [[ $# -gt 0 ]]; do",
+          '  case "$1" in -F|-o|-R) shift 2 ;; *@*) target="$1"; shift; cmd="$*"; break ;; *) shift ;; esac',
+          "done",
+          'host="${target#*@}"',
+          `vm_home="${vmRootBase}/\${host}"`,
+          'mkdir -p "$vm_home"',
+          'rewritten="${cmd//\\/tmp\\/cursor-burst/$vm_home/cursor-burst}"',
+          'rewritten="${rewritten//\\/tmp\\/streamtest-build-slot/$vm_home/streamtest-build-slot}"',
+          'exec /bin/bash -c "$rewritten"',
+        ].join("\n") + "\n",
+        "utf8"
+      );
+      chmodSync(fakeSsh, 0o755);
+
+      // Run 1: auto codec (zstd if present, gzip fallback otherwise) + persistent CURSOR_BURST_SLOT_CACHE write
+      const res1 = await executeBurstAction({
+        baseTmp: scratch,
+        env: {
+          ...process.env,
+          GITHUB_WORKSPACE: ws,
+          GITHUB_REPOSITORY: "acme/rust-engine",
+          CURSOR_BURST_CACHE_DIR: "off",
+          CURSOR_USE_BROKER_SOCK: sockPath,
+          CURSOR_BURST_SSH_BIN: fakeSsh,
+          "INPUT_SHARD-GLOBS": "items/*.sh",
+          "INPUT_CANONICAL-BUILD-SLOT": "streamtest",
+          "INPUT_PREPARE-CMD":
+            'echo "cached-artifact" > "$CURSOR_BURST_SLOT_CACHE/persist.txt" && cp "$CURSOR_BURST_SLOT_CACHE/persist.txt" prepared.txt',
+          "INPUT_SHARD-CMD":
+            'test "$(cat prepared.txt)" = "cached-artifact" && test ! -e persist.txt && for f in $BURST_SHARD_ITEMS; do bash "$f"; done',
+          "INPUT_BATCH-MAX-ITEMS": "1",
+          "INPUT_SHARDING": "2",
+        },
+      });
+      expect(res1.itemsCount).toBe(8);
+      expect(res1.leasedVms).toBe(2);
+
+      // Run 2: force gzip codec fallback AND verify $CURSOR_BURST_SLOT_CACHE survived Run 1 outside workspace!
+      const res2 = await executeBurstAction({
+        baseTmp: scratch,
+        env: {
+          ...process.env,
+          GITHUB_WORKSPACE: ws,
+          GITHUB_REPOSITORY: "acme/rust-engine",
+          CURSOR_BURST_CACHE_DIR: "off",
+          CURSOR_BURST_ARCHIVE_CODEC: "gzip",
+          CURSOR_USE_BROKER_SOCK: sockPath,
+          CURSOR_BURST_SSH_BIN: fakeSsh,
+          "INPUT_SHARD-GLOBS": "items/*.sh",
+          "INPUT_CANONICAL-BUILD-SLOT": "streamtest",
+          "INPUT_PREPARE-CMD":
+            'test "$(cat "$CURSOR_BURST_SLOT_CACHE/persist.txt")" = "cached-artifact" && echo "warm-hit" > prepared.txt',
+          "INPUT_SHARD-CMD":
+            'test "$(cat prepared.txt)" = "warm-hit" && for f in $BURST_SHARD_ITEMS; do bash "$f"; done',
+          "INPUT_BATCH-MAX-ITEMS": "1",
+          "INPUT_SHARDING": "2",
+        },
+      });
+      expect(res2.itemsCount).toBe(8);
     } finally {
       server.close();
       rmSync(sockPath, { force: true });

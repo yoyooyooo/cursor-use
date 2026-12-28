@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+## 0.11.4 - 2026-12-27
+
+- `actions/burst`：在启用 `canonical-build-slot` 时为 `prepare-cmd` 注入受 `0700` 与 `flock` 保护的工作区外持久化缓存目录 `CURSOR_BURST_SLOT_CACHE`（`/tmp/<slug>-build-slot-<uid>/cache`），使 `CARGO_TARGET_DIR` / `.fingerprint` / `build.rs` 等增量编译产物跨 CI 运行常驻保留且完全不进入跨机广播归档；在拉取与分发 `prepare-cmd` 产物包时自动协商多线程 `zstd -1 -T0` 流式压缩（基于文件魔数自动识别 `zstd` / `gzip` 并在缺失 `zstd` 时无损回退 `gzip`）；在从 Slot-0 拉取产物包的同时并发预热辅分片机 SSH `ControlMaster` 复用连接与工作目录；并在多批次队列下启用零屏障流式开跑（Slot-0 在拉包结束瞬间立即抢跑首个最重分片，各辅机解压完成即刻独立入列窃取分片）。
+
 ## 0.11.3 - 2026-12-27
 
 - `src/modules/pool/service.ts` 与 `src/modules/vm/service.ts`：彻底封死 `HOT_IDLE` / `IDLE_WARM` 槽位在超过 `vmLeaseExpiresAtMs` 后的 15m–31m 平台冻结临界窗口（结合 `POOL_HOLD_SAFETY_MARGIN_MS = 15s` 账本安全余量与远端 `/tmp/cursor-use-lease.expires` 的 `HOLD_EXTENDED` / `HOLD_EXPIRED` / `HOLD_ABSENT` 实盘核验），拒绝仅凭裸 SSH 探活直接下发无锁临界 VM，自动走 `vmUp`（含 `verifyAgent: true` 零 Token 续期快路径与 `waitForUnleasedWindDown: true` 收尾平滑等待）重新建立保活租约并重置运行纪元；同时在 `pool release` 确认 `HOLD_CONFIRMED` / `HOLD_MISSING` 时精确写回 `vmLeaseExpiresAtMs`，在候选打分中让有效持锁热槽严格优先于过租约临界槽，并在 `pool status` / `pool ls` 活体探测前先行回收已过期租约。

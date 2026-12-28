@@ -3,13 +3,16 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   appendFileSync,
+  closeSync,
   createReadStream,
   createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -29,6 +32,40 @@ export class BurstError extends Error {
     this.name = "BurstError";
     this.code = code;
   }
+}
+
+/**
+ * Inspect archive magic bytes (`0x28 0xB5 0x2F 0xFD` for zstd; fallback to gzip).
+ * @param {string} archiveFile
+ * @returns {"zstd" | "gzip"}
+ */
+export function detectArchiveCompression(archiveFile) {
+  let fd = -1;
+  try {
+    fd = openSync(archiveFile, "r");
+    const magic = Buffer.alloc(4);
+    const bytesRead = readSync(fd, magic, 0, 4, 0);
+    if (
+      bytesRead === 4 &&
+      magic[0] === 0x28 &&
+      magic[1] === 0xb5 &&
+      magic[2] === 0x2f &&
+      magic[3] === 0xfd
+    ) {
+      return "zstd";
+    }
+  } catch {
+    // fall back to gzip
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return "gzip";
 }
 
 /**
@@ -1072,8 +1109,31 @@ export function buildPrepareRemoteScript(opts) {
     'chmod 0700 "$SLOT_ROOT"',
     'test ! -L "$SLOT_ROOT" && test -O "$SLOT_ROOT" && test "$(stat -c \'%a\' "$SLOT_ROOT" 2>/dev/null || stat -f \'%Lp\' "$SLOT_ROOT")" = "700"',
     'export SCCACHE_SERVER_UDS="$SLOT_ROOT/sccache.sock"',
-    'exec 9>"$SLOT_ROOT/slot.lock"',
-    'flock -w 120 9 || { echo "[cursor-burst] canonical build slot $SLOT_ROOT remained locked after 120s" >&2; exit 1; }',
+    "_cb_has_flock=0",
+    "if command -v flock >/dev/null 2>&1; then",
+    "  _cb_has_flock=1",
+    '  exec 9>"$SLOT_ROOT/slot.lock"',
+    '  flock -w 120 9 || { echo "[cursor-burst] canonical build slot $SLOT_ROOT remained locked after 120s" >&2; exit 1; }',
+    "else",
+    "  _cb_waited=0",
+    '  while ! mkdir "$SLOT_ROOT/slot.lockdir" 2>/dev/null; do',
+    "    _cb_waited=$((_cb_waited + 1))",
+    '    if [ "$_cb_waited" -ge 1200 ]; then',
+    '      echo "[cursor-burst] canonical build slot $SLOT_ROOT remained locked after 120s" >&2',
+    "      exit 1",
+    "    fi",
+    "    sleep 0.1",
+    "  done",
+    "fi",
+    'SLOT_CACHE="$SLOT_ROOT/cache"',
+    'if [ -L "$SLOT_CACHE" ] || { [ -e "$SLOT_CACHE" ] && { [ ! -d "$SLOT_CACHE" ] || [ ! -O "$SLOT_CACHE" ]; }; }; then',
+    '  echo "[cursor-burst] refusing untrusted canonical build slot cache directory: $SLOT_CACHE" >&2',
+    "  exit 1",
+    "fi",
+    'mkdir -p "$SLOT_CACHE"',
+    'chmod 0700 "$SLOT_CACHE"',
+    'test ! -L "$SLOT_CACHE" && test -O "$SLOT_CACHE" && test "$(stat -c \'%a\' "$SLOT_CACHE" 2>/dev/null || stat -f \'%Lp\' "$SLOT_CACHE")" = "700"',
+    'export CURSOR_BURST_SLOT_CACHE="$SLOT_CACHE"',
     'FIXED_WS="$SLOT_ROOT/ws"',
     'rm -rf "$FIXED_WS"',
     "_cb_restore_ws() {",
@@ -1087,7 +1147,11 @@ export function buildPrepareRemoteScript(opts) {
     '  if [ -d "$FIXED_WS" ] && [ ! -e "$ORIG_WS" ]; then',
     '    mv "$FIXED_WS" "$ORIG_WS"',
     "  fi",
-    "  flock -u 9 >/dev/null 2>&1 || true",
+    '  if [ "$_cb_has_flock" = "1" ]; then',
+    "    flock -u 9 >/dev/null 2>&1 || true",
+    "  else",
+    '    rmdir "$SLOT_ROOT/slot.lockdir" >/dev/null 2>&1 || true',
+    "  fi",
     '  return "$rc"',
     "}",
     "trap _cb_restore_ws EXIT",
@@ -1100,7 +1164,7 @@ export function buildPrepareRemoteScript(opts) {
     'rm -f "$SCCACHE_SERVER_UDS"',
     ...sccacheWebdavLines,
     "(",
-    "  exec 9>&-",
+    '  if [ "$_cb_has_flock" = "1" ]; then exec 9>&-; fi',
     opts.prepareCmd,
     ")",
   ].join("\n");
@@ -1606,9 +1670,18 @@ export async function executeBurstAction(opts = {}) {
     /**
      * @param {typeof leasedWorkers[number]} w
      * @param {string} archiveFile
+     * @param {boolean} [alreadyPrewarmed]
      */
-    const syncArchiveToWorker = async (w, archiveFile) => {
-      const script = `rm -rf ${shQuote(w.remoteDir)} && mkdir -p ${shQuote(w.remoteDir)}/ws && tar -xzf - -C ${shQuote(w.remoteDir)}/ws`;
+    const syncArchiveToWorker = async (w, archiveFile, alreadyPrewarmed = false) => {
+      const codec = detectArchiveCompression(archiveFile);
+      const extractCmd =
+        codec === "zstd"
+          ? `zstd -dc -q | tar -xf - -C ${shQuote(w.remoteDir)}/ws`
+          : `tar -xzf - -C ${shQuote(w.remoteDir)}/ws`;
+      const prepDirCmd = alreadyPrewarmed
+        ? `mkdir -p ${shQuote(w.remoteDir)}/ws`
+        : `rm -rf ${shQuote(w.remoteDir)} && mkdir -p ${shQuote(w.remoteDir)}/ws`;
+      const script = `${prepDirCmd} && ${extractCmd}`;
       const res = await sshExec(w, script, null, 180_000, archiveFile);
       if (res.code !== 0) {
         throw new BurstError("WORKER_SYNC_FAILED", `${w.vmName}: ${res.stderr.trim() || res.stdout.trim()}`);
@@ -1691,9 +1764,17 @@ export async function executeBurstAction(opts = {}) {
     const needPreparedPull =
       Boolean(prepareCmd) &&
       (lazyPeerCount > 0 || wave1Workers.some(w => w !== slot0 && !w.quarantined) || plan.wave2Count > 0);
+    /** @type {Set<typeof leasedWorkers[number]>} */
+    const prewarmedPeers = new Set();
 
     if (needPreparedPull) {
+      const pullStartMs = Date.now();
+      const archiveCodec = (env.CURSOR_BURST_ARCHIVE_CODEC || "auto").trim().toLowerCase();
       const remoteExcludes = excludes.map(p => `--exclude=${shQuote(p)}`).join(" ");
+      const remotePullCmd =
+        archiveCodec === "gzip"
+          ? `cd ${shQuote(slot0.remoteDir)}/ws && COPYFILE_DISABLE=1 tar ${remoteExcludes} -czf - .`
+          : `cd ${shQuote(slot0.remoteDir)}/ws && if command -v zstd >/dev/null 2>&1; then COPYFILE_DISABLE=1 tar ${remoteExcludes} -cf - . | zstd -1 -T0 -q; else COPYFILE_DISABLE=1 tar ${remoteExcludes} -czf - .; fi`;
       const pullPreparedPromise = new Promise((resolvePull, rejectPull) => {
         const errChunks = /** @type {Buffer[]} */ ([]);
         const outStream = createWriteStream(prepArchivePath);
@@ -1710,7 +1791,7 @@ export async function executeBurstAction(opts = {}) {
           [
             ...buildSshArgs(slot0.muxPath, knownHostsPath),
             `${slot0.sshUser}@${slot0.host}`,
-            `cd ${shQuote(slot0.remoteDir)}/ws && COPYFILE_DISABLE=1 tar ${remoteExcludes} -czf - .`,
+            `/bin/bash -eo pipefail -c ${shQuote(remotePullCmd)}`,
           ],
           { env, stdio: ["ignore", "pipe", "pipe"] }
         );
@@ -1740,7 +1821,7 @@ export async function executeBurstAction(opts = {}) {
         });
       });
 
-      const lazyAcquirePromise =
+      const lazyAcquireAndPrewarmPromise =
         lazyPeerCount > 0
           ? provider
               .acquire({
@@ -1758,31 +1839,40 @@ export async function executeBurstAction(opts = {}) {
                 process.stderr.write(`[cursor-burst] warning: lazy Wave-1 peer acquire degraded to Slot-0: ${String(err)}\n`);
                 return [];
               })
-          : Promise.resolve([]);
+              .then(async lazyPeers => {
+                if (lazyPeers.length === 0) return;
+                const addedPeers = registerUniqueWorkers(lazyPeers);
+                wave1Workers.push(...addedPeers);
+                warmHitVms = Math.min(wave1Workers.filter(w => !w.quarantined).length, poolStat.hotIdleCount);
+                // Pre-warm SSH ControlMaster mux + clean remote workspace directory in parallel with Slot-0 archive pull
+                await Promise.all(
+                  addedPeers.map(async peer => {
+                    if (peer.quarantined) return;
+                    try {
+                      const res = await sshExec(
+                        peer,
+                        `rm -rf ${shQuote(peer.remoteDir)} && mkdir -p ${shQuote(peer.remoteDir)}/ws`,
+                        null,
+                        30_000
+                      );
+                      if (res.code === 0) {
+                        prewarmedPeers.add(peer);
+                      }
+                    } catch {
+                      // syncArchiveToWorker retries full directory setup or quarantines unreachable peers
+                    }
+                  })
+                );
+              })
+          : Promise.resolve();
 
-      const [, lazyPeers] = await Promise.all([pullPreparedPromise, lazyAcquirePromise]);
-      if (lazyPeers.length > 0) {
-        const addedPeers = registerUniqueWorkers(lazyPeers);
-        wave1Workers.push(...addedPeers);
-        warmHitVms = Math.min(wave1Workers.filter(w => !w.quarantined).length, poolStat.hotIdleCount);
-      }
+      await Promise.all([pullPreparedPromise, lazyAcquireAndPrewarmPromise]);
+      const prepBytes = existsSync(prepArchivePath) ? statSync(prepArchivePath).size : 0;
+      const prepCodec = detectArchiveCompression(prepArchivePath);
+      process.stdout.write(
+        `[cursor-burst] pulled prepared workspace (${(prepBytes / (1024 * 1024)).toFixed(2)} MiB, codec=${prepCodec}) in ${((Date.now() - pullStartMs) / 1000).toFixed(2)}s\n`
+      );
     }
-
-    // Sync Wave-1 workers (Slot-0 already synced if prepareCmd ran)
-    await Promise.all(
-      wave1Workers.map(async w => {
-        if (w.quarantined) return;
-        if (w === slot0 && prepareCmd) return;
-        try {
-          await syncArchiveToWorker(w, broadcastArchive);
-        } catch (err) {
-          process.stderr.write(
-            `::warning::[cursor-burst] ${w.vmName} failed initial SSH workspace sync; quarantining slot (${String(err)})\n`
-          );
-          await quarantineAndReleaseWorker(w);
-        }
-      })
-    );
 
     // Shared Work-Stealing Queue
     const queue = [...plan.batches];
@@ -1869,8 +1959,46 @@ export async function executeBurstAction(opts = {}) {
       }
     };
 
+    const streamWave1Immediately =
+      Boolean(prepareCmd) && queue.length > Math.max(4, wave1Workers.length * 2);
+
     /** @type {Promise<void>[]} */
-    const workerPromises = wave1Workers.map((w, idx) => runWorkerLoop(w, idx));
+    let workerPromises;
+    if (streamWave1Immediately) {
+      // Zero-barrier streaming dispatch: Slot-0 starts executing shard #1 immediately while each
+      // peer enters work-stealing as soon as its own archive extraction finishes.
+      workerPromises = wave1Workers.map(async (w, idx) => {
+        if (w.quarantined) return;
+        if (w !== slot0) {
+          try {
+            await syncArchiveToWorker(w, broadcastArchive, prewarmedPeers.has(w));
+          } catch (err) {
+            process.stderr.write(
+              `::warning::[cursor-burst] ${w.vmName} failed initial SSH workspace sync; quarantining slot (${String(err)})\n`
+            );
+            await quarantineAndReleaseWorker(w);
+            return;
+          }
+        }
+        await runWorkerLoop(w, idx);
+      });
+    } else {
+      await Promise.all(
+        wave1Workers.map(async w => {
+          if (w.quarantined) return;
+          if (w === slot0 && prepareCmd) return;
+          try {
+            await syncArchiveToWorker(w, broadcastArchive, prewarmedPeers.has(w));
+          } catch (err) {
+            process.stderr.write(
+              `::warning::[cursor-burst] ${w.vmName} failed initial SSH workspace sync; quarantining slot (${String(err)})\n`
+            );
+            await quarantineAndReleaseWorker(w);
+          }
+        })
+      );
+      workerPromises = wave1Workers.map((w, idx) => runWorkerLoop(w, idx));
+    }
 
     // Async Wave-2 Cold-Burst Join: start acquiring immediately without blocking Wave-1!
     let wave2Promise = Promise.resolve();

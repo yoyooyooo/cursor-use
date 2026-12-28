@@ -6,6 +6,10 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.11.4 - 2026-12-27
+
+- `actions/burst`: expose a persistent `0700` out-of-workspace `CURSOR_BURST_SLOT_CACHE` directory (`/tmp/<slug>-build-slot-<uid>/cache`) during `canonical-build-slot` `prepare-cmd` runs so incremental build caches (`CARGO_TARGET_DIR`, `.fingerprint`, `build.rs` outputs) survive across CI runs without bloating the broadcast workspace archive; auto-negotiate multi-threaded `zstd -1 -T0` compression (with magic-byte `zstd`/`gzip` detection and transparent `gzip` fallback) when pulling and distributing `prepare-cmd` workspaces; pre-warm Stage-2 peer SSH `ControlMaster` mux connections in parallel with the Slot-0 archive pull; and stream Wave-1 worker launch with zero peer barrier on multi-batch queues so Slot-0 begins executing shard #1 immediately while each peer joins work-stealing upon finishing extraction.
+
 ## 0.11.3 - 2026-12-27
 
 - `src/modules/pool/service.ts` & `src/modules/vm/service.ts`: eliminate the 15m–31m post-`vmLeaseExpiresAtMs` Firecracker freeze cliff on `HOT_IDLE` / `IDLE_WARM` slots by detecting expired or missing `/tmp/cursor-use-lease.expires` holds (`POOL_HOLD_SAFETY_MARGIN_MS = 15s` + remote `HOLD_EXTENDED` / `HOLD_EXPIRED` / `HOLD_ABSENT` verification), re-locking unheld reachable VMs via `vmUp` (`verifyAgent: true`, `waitForUnleasedWindDown: true`) instead of handing out unlocked SSH probes, persisting confirmed `keep-warm` hold timestamps (`vmLeaseExpiresAtMs`) on `pool release`, scoring actively held warm slots above expired-hold cliff slots, and reaping expired leases before live peer discovery in `pool status` / `pool ls`.
