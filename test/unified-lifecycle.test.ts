@@ -83,7 +83,16 @@ describe("v0.13.0 unified minimal VM/Pool lifecycle & zero-boilerplate Agent con
       const fwdRes = forwardToRemoteHost(
         parseSshHostUrl("ssh://root@example-hub", "--host"),
         ["pool", "acquire", "--env", "env-linux"],
-        { sshBin: fakeSsh, remoteBin: fakeRemote, cwd: repoDir, env: { ...process.env, USER: "runner" } },
+        {
+          sshBin: fakeSsh,
+          remoteBin: fakeRemote,
+          cwd: repoDir,
+          env: {
+            PATH: process.env.PATH,
+            HOME: process.env.HOME,
+            USER: "runner",
+          },
+        },
       );
       expect(fwdRes.exitCode).toBe(0);
       expect(fwdRes.stdout).toContain("--affinity acme/orbital-sdk");
@@ -265,7 +274,7 @@ describe("v0.13.0 unified minimal VM/Pool lifecycle & zero-boilerplate Agent con
                 ip: "100.64.10.77",
                 tailscaleIps: ["100.64.10.77"],
                 online: true,
-                tags: ["tag:cursor-cloud"],
+                tags: ["tag:cursor-vm", "tag:cursor-cloud"],
               } as any,
             ]);
           },
