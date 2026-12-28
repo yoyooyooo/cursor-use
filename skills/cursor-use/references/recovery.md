@@ -24,10 +24,12 @@ Use this reference for recovering ambiguous launches, handling busy agents, veri
 - Wait with `cursor-use runs wait --agent-id <bc-...> --run-id <run-id> --timeout 15m` or stream SSE events with `cursor-use runs stream`.
 - Use `cursor-use agents archive --agent-id <bc-...>` only after results and artifacts are verified.
 
-## Dirty Worktree Protection & Teardown
+## Dirty Worktree Protection, Lease Fencing & Pool Teardown
 
-- `vm down`, `vm cluster down`, and `pool release --archive` refuse teardown if dirty or unpushed git worktrees are detected unless `--allow-dirty` is passed.
-- Preserve local copies before teardown with `--save-bundle ./bundles` (git bundle + uncommitted tarball) or `--save-patch ./patches` (git diff + uncommitted tarball).
+- `cursor-use vm down` and `cursor-use vm cluster down` refuse teardown with `VM_DIRTY_WORKTREE` if dirty or unpushed git worktrees are detected under `$HOME/work` unless `--allow-dirty`, `--save-bundle`, or `--save-patch` is passed.
+- Preserve local copies before named VM teardown with `--save-bundle ./bundles` (git bundle + uncommitted tarball) or `--save-patch ./patches` (git diff + uncommitted tarball).
+- Pooled sandboxes decouple OS taint from Git dirty-tree protection: `cursor-use pool release <lease-id>` runs mandatory `<100ms` user-space hygiene (reaping orphan task processes rooted in `$HOME/work/` or `/tmp/cursor-burst`, sweeping loose top-level files, preserving named `$HOME/work/<project>` directories, and checking disk/`/dev/shm` health gates), while `cursor-use pool release <lease-id> --archive` permanently retires tainted pooled VMs in one flag without `--allow-dirty` (touch `/tmp/.cursor-use-tainted` before privileged `sudo`/`/etc` mutations so even a normal `pool release` auto-archives).
+- `cursor-use vm exec --lease-id <lease-id>` (plus `vm push`, `vm pull`, `vm ssh`, and `vm down`) enforces local active-lease fencing before SSH, returning `POOL_LEASE_EXPIRED` or `POOL_LEASE_NOT_FOUND` immediately if a stale handle is reused after release or expiry.
 - Always keep `WAITING_FOR_BACKGROUND_WORK` runs foreground-held on Cloud VMs; backgrounding the lease-holder command terminates the run and freezes the VM.
 
 ## Flight Recorder
