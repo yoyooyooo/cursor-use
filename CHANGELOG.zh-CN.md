@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+## 0.12.1 - 2026-12-27
+
+- `actions/burst`：在 `cargo_burst.py` 中对大体积（`>= 64 MiB`）Slot-0 本地测试二进制施加并发信号量限流以消除冷编译落盘期多引擎并发抢核抖动，对本地并发波次中失败的测试单元执行单次独占隔离复核重试（无损区分并发资源抖动与真实确定性故障），并在任一目标失败时仍将已通过目标的实测耗时持久化写入 `$CURSOR_BURST_SLOT_CACHE/cargo-burst-ledger.json`。
+
 ## 0.12.0 - 2026-12-27
 
 - `actions/burst`：新增热池贪婪并发利用策略（`warm-utilization: greedy | sla`，默认 `greedy`），使 `sharding: auto` 在温池已有空闲 `HOT_IDLE` 机器时无需人为调低 `target-duration-sec` 即可按实际批次并行度贪婪吃满零冷启热机，同时让 `target-duration-sec` 严格回归冷启动扩容（`wave2Count`）的净收益判定；内置基于历史耗时与二进制体积的零白名单通用 Rust/Cargo 自动 ROI 测试分片引擎（`actions/burst/cargo_burst.py`，以工作区外 `$CURSOR_BURST_CARGO_HELPER`、`$CURSOR_BURST_DYNAMIC_SHARDS_FILE` 与 `$CURSOR_BURST_PRIOR_TIMINGS_FILE` 自动下发），跨 CI 运行与跨 VM 轮换持久化每个测试产物的 `(ewmaSlotCostSec, rawBytes, strippedBytes, testCount)` 账本，自动模拟 Slot-0 多核 LPT 完工时间与 `strip --strip-unneeded` + `zstd` 归档传输成本的盈亏平衡点，将大体积中短耗时二进制留在 Slot-0 本地并发执行，并将净收益为正的重测试二进制自动拆分为 `1..N` 份 `--exact` 取模跨机分片（`rust-test:*`）。

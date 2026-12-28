@@ -6,6 +6,10 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+## 0.12.1 - 2026-12-27
+
+- `actions/burst`: throttle concurrent execution of large (`>= 64 MiB`) Slot-0 local Rust test binaries in `cargo_burst.py` to prevent multi-engine CPU and dirty-page writeback starvation during cold builds, automatically verify parallel local failures via a single isolated uncontended retry before failing `prepare-cmd`, and persist passing targets' EWMA timings into `$CURSOR_BURST_SLOT_CACHE/cargo-burst-ledger.json` even when another target fails.
+
 ## 0.12.0 - 2026-12-27
 
 - `actions/burst`: add greedy warm-pool concurrency utilization (`warm-utilization: greedy | sla`, default `greedy`) so `sharding: auto` eagerly utilizes already-running `HOT_IDLE` VMs up to real parallel batch demand without artificially lowering `target-duration-sec`, while keeping `target-duration-sec` strictly governing cold-boot expansion (`wave2Count`); ship a universal runtime- & binary-size-aware Auto-ROI Cargo test builder and dynamic sharder (`actions/burst/cargo_burst.py`, staged outside the workspace as `$CURSOR_BURST_CARGO_HELPER` alongside `$CURSOR_BURST_DYNAMIC_SHARDS_FILE` and `$CURSOR_BURST_PRIOR_TIMINGS_FILE`) that persists per-target `(ewmaSlotCostSec, rawBytes, strippedBytes, testCount)` across CI runs and VM rotations, simulates Slot-0 LPT multi-core makespan against `strip --strip-unneeded` + `zstd` archive transfer cost, keeps high-bytes/sec mid-duration binaries local on Slot-0, and dynamically partitions net-positive heavy binaries into `1..N` `--exact` modulo `rust-test:*` shards across peer VMs with zero project-specific crate whitelists.
