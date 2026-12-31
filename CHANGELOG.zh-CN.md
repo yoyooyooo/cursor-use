@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- `src/workflows/job.ts`：Windows 单轮批处理包装器在落盘 `workload.ps1` 时改为写入带 UTF-8 BOM 的 `System.Text.UTF8Encoding($true)`，确保 Windows PowerShell 5.1（`powershell.exe -File`）按 UTF-8 解析 `--cmd` 中的多字节字符（如 `—` 或中文字符）而不再回退至系统 ANSI / Windows-1252 触发引号误闭合解析崩溃，同时保持 `job_result.json` 与 `bundle_push.py` 为无 BOM UTF-8。
+
 ## 0.12.1 - 2026-12-27
 
 - `actions/burst`：在 `cargo_burst.py` 中对大体积（`>= 64 MiB`）Slot-0 本地测试二进制施加并发信号量限流以消除冷编译落盘期多引擎并发抢核抖动，对本地并发波次中失败的测试单元执行单次独占隔离复核重试（无损区分并发资源抖动与真实确定性故障），并在任一目标失败时仍将已通过目标的实测耗时持久化写入 `$CURSOR_BURST_SLOT_CACHE/cargo-burst-ledger.json`。

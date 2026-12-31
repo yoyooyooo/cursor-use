@@ -6,6 +6,8 @@ This file records notable public changes. Unreleased work stays under `Unrelease
 
 ## Unreleased
 
+- `src/workflows/job.ts`: write Windows detached-job `workload.ps1` with a UTF-8 BOM (`System.Text.UTF8Encoding($true)`) so Windows PowerShell 5.1 (`powershell.exe -File`) parses multi-byte UTF-8 characters (such as `—` or CJK text) as UTF-8 instead of ANSI/Windows-1252, while keeping `job_result.json` and `bundle_push.py` BOM-free UTF-8.
+
 ## 0.12.1 - 2026-12-27
 
 - `actions/burst`: throttle concurrent execution of large (`>= 64 MiB`) Slot-0 local Rust test binaries in `cargo_burst.py` to prevent multi-engine CPU and dirty-page writeback starvation during cold builds, automatically verify parallel local failures via a single isolated uncontended retry before failing `prepare-cmd`, and persist passing targets' EWMA timings into `$CURSOR_BURST_SLOT_CACHE/cargo-burst-ledger.json` even when another target fails.
