@@ -891,6 +891,7 @@ function buildWindowsDelegationEnvSnippetForPrompt(rawToken: string, endpoint: s
  * - Avoids MSYS2 `bash.exe` (`msys-2.0.dll`), which faults with `0xC0000005` inside Windows Server 2022 Cloud Agent containers.
  * - Defaults artifacts output to `C:/opt/cursor/artifacts` so Cursor's Windows S3 harvester persists `job_result.json`, `run.log`, and bundles.
  * - Enforces Zero-Key sandbox (`Remove-Item Env:\CURSOR_API_KEY`), hydrates `~/.config/cursor-use/hooks/on-wake.ps1` and `~/.config/cursor-use/env.sh` path pointers, stages bundles on persistent disk, verifies all parts before removing staged sources, and exits 0.
+ * - Writes `workload.ps1` with a UTF-8 BOM (`System.Text.UTF8Encoding($true)`) so Windows PowerShell 5.1 (`powershell.exe -File`) parses multi-byte UTF-8 characters deterministically instead of falling back to ANSI/CP1252, while keeping JSON/Python files BOM-free UTF-8.
  */
 export function buildWindowsSingleTurnEntrypointScript(input: EntrypointBuildInput): string {
   validateJobId(input.jobId);
@@ -1048,9 +1049,10 @@ export function buildWindowsSingleTurnEntrypointScript(input: EntrypointBuildInp
     "  $env:CURSOR_JOB_DRAIN_DEADLINE_EPOCH = [string]($StartSec + $DrainAfter)",
     '  $RunLog = Join-Path $ArtifactsDir "run.log"',
     '  $WorkScript = Join-Path $JobScratch "workload.ps1"',
+    "  $utf8Bom = New-Object System.Text.UTF8Encoding($true)",
     "  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)",
     `  $WorkBody = ${psHereStringExpr(workloadPs1)}`,
-    "  [IO.File]::WriteAllText($WorkScript, $WorkBody, $utf8NoBom)",
+    "  [IO.File]::WriteAllText($WorkScript, $WorkBody, $utf8Bom)",
     "  $psi = New-Object System.Diagnostics.ProcessStartInfo",
     '  $psi.FileName = "cmd.exe"',
     '  $psi.Arguments = "/d /s /c ""powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$WorkScript"" > ""$RunLog"" 2>&1"""',

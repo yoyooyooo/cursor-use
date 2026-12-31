@@ -420,12 +420,40 @@ describe("AH-1678 single-turn Exit-0 detached job runner", () => {
     expect(ps1).not.toContain('""""$WorkScript""""');
     expect(ps1).not.toContain("$HOME = ");
     expect(ps1).toContain("if (-not $env:HOME)");
+    expect(ps1).toContain("$utf8Bom = New-Object System.Text.UTF8Encoding($true)");
+    expect(ps1).toContain("[IO.File]::WriteAllText($WorkScript, $WorkBody, $utf8Bom)");
 
     const prompt = buildWindowsSingleTurnJobPrompt(ps1);
     expect(prompt).toContain("```powershell");
     expect(prompt).toContain("NEVER invoke `bash.exe`");
     expect(prompt).not.toContain("FromBase64String");
     expect(prompt).not.toContain("/bin/bash");
+  });
+
+  test("Windows job wrapper writes workload.ps1 with UTF-8 BOM for PowerShell 5.1 while keeping JSON and Python outputs BOM-free", async () => {
+    const { buildWindowsSingleTurnEntrypointScript, buildWindowsSingleTurnJobPrompt, DEFAULT_WINDOWS_ARTIFACTS_DIR } = await import("../src/workflows/job.ts");
+    const ps1 = buildWindowsSingleTurnEntrypointScript({
+      jobId: "job_winutf8bom01",
+      command: 'Write-Output "phase 1 — 中文多字节校验"\nexit 0',
+      artifactsDir: DEFAULT_WINDOWS_ARTIFACTS_DIR,
+      bundleName: "win-utf8-bundle",
+      chunkMb: 90,
+      drainAfterSeconds: 120,
+      epochCurrent: 1,
+      epochMax: 1,
+      epochFence: "ep_0001_aabbccdd",
+      remoteWorkdir: ".cursor-use-jobs/job_winutf8bom01/workspace",
+    });
+    expect(ps1).toContain("$utf8Bom = New-Object System.Text.UTF8Encoding($true)");
+    expect(ps1).toContain("$utf8NoBom = New-Object System.Text.UTF8Encoding($false)");
+    expect(ps1).toContain("[IO.File]::WriteAllText($WorkScript, $WorkBody, $utf8Bom)");
+    expect(ps1).not.toContain("[IO.File]::WriteAllText($WorkScript, $WorkBody, $utf8NoBom)");
+    expect(ps1).toContain("[IO.File]::WriteAllText($pyFile, $PyBundleBody, $utf8NoBom)");
+    expect(ps1).toContain("[IO.File]::WriteAllText($tmpRes, $resJson, $utf8NoBom)");
+    expect(ps1).toContain("[IO.File]::WriteAllText($tmpScoped, $resJson, $utf8NoBom)");
+    expect(ps1).toContain('Write-Output "phase 1 — 中文多字节校验"');
+    const prompt = buildWindowsSingleTurnJobPrompt(ps1);
+    expect(prompt).toContain('Write-Output "phase 1 — 中文多字节校验"');
   });
 
   test("jobSubmit --wait and late jobStatus absorb post-FINISHED S3 job_result.json indexing lag for exitCode 0 and 42", async () => {
