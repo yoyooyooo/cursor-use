@@ -13,6 +13,14 @@ export function buildOwnerId(env?: NodeJS.ProcessEnv): string;
 export function localCleanupManifestPath(ownerId: string, baseTmp?: string): string;
 export function globToRegExp(pattern: string): RegExp;
 export function muxSocketPath(ownerId: string, slotId: string): string;
+export function udsBrokerRpc(
+  socketPath: string,
+  verb: string,
+  params: Record<string, unknown>,
+  idempotencyKey: string,
+  timeoutMs?: number,
+  signal?: AbortSignal
+): Promise<Record<string, unknown>>;
 export function parseReverseForwards(raw: string): Array<{ remotePort: number; localPort: number }>;
 export function resolveBurstAffinity(explicitRaw: string, env?: NodeJS.ProcessEnv): string;
 export function parseCanonicalBuildSlot(raw: string): string;

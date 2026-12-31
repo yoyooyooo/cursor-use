@@ -161,10 +161,15 @@ export function localCleanupManifestPath(ownerId, baseTmp = tmpdir()) {
  * @param {Record<string, unknown>} params
  * @param {string} idempotencyKey
  * @param {number} [timeoutMs]
+ * @param {AbortSignal} [signal]
  * @returns {Promise<Record<string, any>>}
  */
-export function udsBrokerRpc(socketPath, verb, params, idempotencyKey, timeoutMs = 430_000) {
+export function udsBrokerRpc(socketPath, verb, params, idempotencyKey, timeoutMs = 430_000, signal) {
   return new Promise((resolvePromise, rejectPromise) => {
+    if (signal?.aborted) {
+      rejectPromise(new BurstError("BROKER_ABORTED", `${verb} aborted`));
+      return;
+    }
     let settled = false;
     let buffer = "";
     const client = createConnection(socketPath);
@@ -175,10 +180,16 @@ export function udsBrokerRpc(socketPath, verb, params, idempotencyKey, timeoutMs
       rejectPromise(new BurstError("BROKER_TIMEOUT", `${verb} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
+    const onAbort = () => {
+      finish(new BurstError("BROKER_ABORTED", `${verb} aborted`), null);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
     const finish = (/** @type {Error | null} */ err, /** @type {Record<string, any> | null} */ res) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       client.destroy();
       if (err) rejectPromise(err);
       else resolvePromise(res ?? { ok: false, code: "EMPTY_RESPONSE" });
@@ -226,11 +237,15 @@ export function udsBrokerRpc(socketPath, verb, params, idempotencyKey, timeoutMs
 /**
  * @param {string} cmd
  * @param {string[]} args
- * @param {{ cwd?: string; env?: NodeJS.ProcessEnv; stdinBytes?: Buffer | null; stdinFile?: string; activeProcs?: Set<import("node:child_process").ChildProcess>; timeoutMs?: number }} [opts]
+ * @param {{ cwd?: string; env?: NodeJS.ProcessEnv; stdinBytes?: Buffer | null; stdinFile?: string; activeProcs?: Set<import("node:child_process").ChildProcess>; timeoutMs?: number; signal?: AbortSignal }} [opts]
  * @returns {Promise<{ code: number; stdout: string; stderr: string }>}
  */
 export function runSubprocess(cmd, args, opts = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
+    if (opts.signal?.aborted) {
+      rejectPromise(new BurstError("SUBPROCESS_ABORTED", `${cmd} aborted`));
+      return;
+    }
     const child = spawn(cmd, args, {
       cwd: opts.cwd,
       env: opts.env ?? process.env,
@@ -247,17 +262,27 @@ export function runSubprocess(cmd, args, opts = {}) {
         child.kill("SIGTERM");
       }, opts.timeoutMs);
     }
+    const onAbort = () => {
+      child.kill("SIGTERM");
+    };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
     child.stdin.on("error", () => {});
     child.stdout.on("data", c => outChunks.push(Buffer.from(c)));
     child.stderr.on("data", c => errChunks.push(Buffer.from(c)));
     child.on("error", err => {
       if (timer) clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
       opts.activeProcs?.delete(child);
       rejectPromise(err);
     });
     child.on("close", code => {
       if (timer) clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
       opts.activeProcs?.delete(child);
+      if (opts.signal?.aborted) {
+        rejectPromise(new BurstError("SUBPROCESS_ABORTED", `${cmd} aborted`));
+        return;
+      }
       resolvePromise({
         code: code ?? 1,
         stdout: Buffer.concat(outChunks).toString("utf8"),
@@ -333,7 +358,7 @@ export function createPoolProvider(opts = {}) {
         return { hotIdleCount, availableQuota: Math.max(0, avail) };
       },
       /**
-       * @param {{ envName: string; count: number; ttlSec: number; keepWarm: string; priority: string; ownerId: string; requestId: string; allowPartial: boolean; runnerPid?: number; affinity?: string }} req
+       * @param {{ envName: string; count: number; ttlSec: number; keepWarm: string; priority: string; ownerId: string; requestId: string; allowPartial: boolean; runnerPid?: number; affinity?: string; purpose?: string; signal?: AbortSignal }} req
        */
       async acquire(req) {
         const baseParams = {
@@ -352,7 +377,7 @@ export function createPoolProvider(opts = {}) {
           ...(req.affinity ? { affinity: req.affinity } : {}),
           ...(req.purpose ? { purpose: req.purpose } : {}),
         };
-        let res = await udsBrokerRpc(candidateSock, "vm_pool.acquire", params, req.requestId, 430_000);
+        let res = await udsBrokerRpc(candidateSock, "vm_pool.acquire", params, req.requestId, 430_000, req.signal);
         if (
           !res.ok &&
           req.purpose &&
@@ -362,14 +387,14 @@ export function createPoolProvider(opts = {}) {
             ...baseParams,
             ...(req.affinity ? { affinity: req.affinity } : {}),
           };
-          res = await udsBrokerRpc(candidateSock, "vm_pool.acquire", affOnly, `${req.requestId}-np`, 430_000);
+          res = await udsBrokerRpc(candidateSock, "vm_pool.acquire", affOnly, `${req.requestId}-np`, 430_000, req.signal);
         }
         if (
           !res.ok &&
           req.affinity &&
           (res.code === "UNKNOWN_FIELD" || res.code === "UNKNOWN_PARAM" || res.code === "INVALID_PARAMS")
         ) {
-          res = await udsBrokerRpc(candidateSock, "vm_pool.acquire", baseParams, `${req.requestId}-na`, 430_000);
+          res = await udsBrokerRpc(candidateSock, "vm_pool.acquire", baseParams, `${req.requestId}-na`, 430_000, req.signal);
         }
         if (!res.ok) {
           throw new BurstError(String(res.code || "POOL_ACQUIRE_FAILED"), res.detail);
@@ -454,7 +479,7 @@ export function createPoolProvider(opts = {}) {
       return { hotIdleCount, availableQuota: 12 };
     },
     /**
-     * @param {{ envName: string; count: number; ttlSec: number; keepWarm: string; priority: string; ownerId: string; requestId: string; allowPartial: boolean; affinity?: string }} req
+     * @param {{ envName: string; count: number; ttlSec: number; keepWarm: string; priority: string; ownerId: string; requestId: string; allowPartial: boolean; affinity?: string; purpose?: string; signal?: AbortSignal }} req
      */
     async acquire(req) {
       const minCount = req.allowPartial ? 1 : req.count;
@@ -488,6 +513,7 @@ export function createPoolProvider(opts = {}) {
         env,
         activeProcs: opts.activeProcs,
         timeoutMs: 430_000,
+        signal: req.signal,
       });
       if (
         res.code !== 0 &&
@@ -498,6 +524,7 @@ export function createPoolProvider(opts = {}) {
           env,
           activeProcs: opts.activeProcs,
           timeoutMs: 430_000,
+          signal: req.signal,
         });
       }
       if (
@@ -509,6 +536,7 @@ export function createPoolProvider(opts = {}) {
           env,
           activeProcs: opts.activeProcs,
           timeoutMs: 430_000,
+          signal: req.signal,
         });
       }
       const doc = parseLastJsonObject(res.stdout);
@@ -1313,6 +1341,14 @@ export function buildPrepareRemoteScript(opts) {
   /** @type {string[]} */
   const sccacheWebdavLines = opts.sccacheWebdav
     ? [
+        'if [ -z "${SCCACHE_DIR:-}" ]; then',
+        '  if [ -n "${CURSOR_BURST_SLOT_CACHE:-}" ]; then',
+        '    export SCCACHE_DIR="$CURSOR_BURST_SLOT_CACHE/sccache"',
+        "  else",
+        '    export SCCACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/sccache"',
+        "  fi",
+        "fi",
+        'mkdir -p -m 0700 "$SCCACHE_DIR" 2>/dev/null || mkdir -p "$SCCACHE_DIR"',
         `if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 -o /dev/null ${shQuote(`http://127.0.0.1:${opts.sccacheWebdav.port}/`)} 2>/dev/null; then`,
         `  export SCCACHE_WEBDAV_ENDPOINT=${shQuote(`http://127.0.0.1:${opts.sccacheWebdav.port}`)}`,
         `  export SCCACHE_WEBDAV_KEY_PREFIX=${shQuote(opts.sccacheWebdav.prefix)}`,
@@ -1366,6 +1402,10 @@ export function buildPrepareRemoteScript(opts) {
     'chmod 0700 "$SLOT_CACHE"',
     'test ! -L "$SLOT_CACHE" && test -O "$SLOT_CACHE" && test "$(stat -c \'%a\' "$SLOT_CACHE" 2>/dev/null || stat -f \'%Lp\' "$SLOT_CACHE")" = "700"',
     'export CURSOR_BURST_SLOT_CACHE="$SLOT_CACHE"',
+    'if [ -z "${SCCACHE_DIR:-}" ]; then',
+    '  export SCCACHE_DIR="$SLOT_CACHE/sccache"',
+    "fi",
+    'mkdir -p -m 0700 "$SCCACHE_DIR"',
     'FIXED_WS="$SLOT_ROOT/ws"',
     'rm -rf "$FIXED_WS"',
     "_cb_restore_ws() {",
@@ -1862,8 +1902,15 @@ export async function executeBurstAction(opts = {}) {
       return added;
     };
 
-    const initialAcquireCount = prepareCmd ? 1 : plan.wave1Count;
-    const initialRequestId = prepareCmd ? `${ownerId}-prep` : `${ownerId}-w1`;
+    // When hotIdle === 0 (entire pool is cold/frozen), avoid serializing two ~185s VM cold-wakes
+    // (Slot-0 first, then Wave-1 peers after prepare-cmd); wake Wave-1 VMs in parallel upfront.
+    const eagerColdParallelWake =
+      Boolean(prepareCmd) &&
+      poolStat.hotIdleCount <= 0 &&
+      plan.wave1Count > 1 &&
+      coldBurstPolicy !== "warm-only";
+    const initialAcquireCount = !prepareCmd || eagerColdParallelWake ? plan.wave1Count : 1;
+    const initialRequestId = prepareCmd && !eagerColdParallelWake ? `${ownerId}-prep` : `${ownerId}-w1`;
 
     const [initialSlots] = await Promise.all([
       provider.acquire({
@@ -1877,7 +1924,7 @@ export async function executeBurstAction(opts = {}) {
         allowPartial: true,
         runnerPid: process.pid,
         ...(affinity ? { affinity } : {}),
-        purpose: buildPhasePurpose(prepareCmd ? "prepare" : "wave-1"),
+        purpose: buildPhasePurpose(prepareCmd && !eagerColdParallelWake ? "prepare" : "wave-1"),
       }),
       packLocalPromise,
     ]);
@@ -1952,6 +1999,8 @@ export async function executeBurstAction(opts = {}) {
     let broadcastArchive = srcArchivePath;
     let observedPrepSec;
     let slot0 = wave1Workers[0];
+    /** @type {Set<typeof leasedWorkers[number]>} */
+    const prewarmedPeers = new Set();
     if (!slot0) throw new BurstError("NO_SLOT0", "Missing Slot-0 worker");
 
     if (prepareCmd) {
@@ -2002,6 +2051,25 @@ export async function executeBurstAction(opts = {}) {
         throw lastSyncErr || new BurstError("NO_SLOT0", "All Wave-1 VMs failed initial SSH sync");
       }
       slot0 = syncedSlot0;
+      const upfrontPeers = wave1Workers.filter(w => w !== slot0 && !w.quarantined);
+      const upfrontPrewarmPromise =
+        upfrontPeers.length > 0
+          ? Promise.all(
+              upfrontPeers.map(async peer => {
+                try {
+                  const res = await sshExec(
+                    peer,
+                    `rm -rf ${shQuote(peer.remoteDir)} && mkdir -p ${shQuote(peer.remoteDir)}/ws`,
+                    null,
+                    30_000
+                  );
+                  if (res.code === 0) prewarmedPeers.add(peer);
+                } catch {
+                  // syncArchiveToWorker retries full setup or quarantines unreachable peers
+                }
+              })
+            )
+          : Promise.resolve();
       const priorTimingsB64 = encodePriorTimingsForPrepare(timings);
       const prepScript = buildPrepareRemoteScript({
         remoteWsDir: `${slot0.remoteDir}/ws`,
@@ -2014,6 +2082,7 @@ export async function executeBurstAction(opts = {}) {
       });
       process.stdout.write(`::group::[Prepare · ${slot0.vmName}] ${prepareCmd}\n`);
       const prepRes = await sshExec(slot0, prepScript, null, 1_200_000);
+      await upfrontPrewarmPromise;
       process.stdout.write(prepRes.stdout);
       if (prepRes.stderr) process.stderr.write(prepRes.stderr);
       process.stdout.write("::endgroup::\n");
@@ -2087,13 +2156,20 @@ export async function executeBurstAction(opts = {}) {
     }
 
     // Stage-2 Lazy Peer Acquire + Binary-safe archive pull from Slot-0 after prepareCmd completes
-    const lazyPeerCount = prepareCmd && plan.batches.length > 0 ? Math.max(0, plan.wave1Count - 1) : 0;
+    const bgAcquireController = new AbortController();
+    const activeWave1Count = wave1Workers.filter(w => !w.quarantined).length;
+    const lazyPeerCount =
+      prepareCmd && plan.batches.length > 0 ? Math.max(0, plan.wave1Count - activeWave1Count) : 0;
+    const lazyWave1RequestId = initialRequestId === `${ownerId}-w1` ? `${ownerId}-w1-more` : `${ownerId}-w1`;
     const needPreparedPull =
       Boolean(prepareCmd) &&
       plan.batches.length > 0 &&
       (lazyPeerCount > 0 || wave1Workers.some(w => w !== slot0 && !w.quarantined) || plan.wave2Count > 0);
-    /** @type {Set<typeof leasedWorkers[number]>} */
-    const prewarmedPeers = new Set();
+    let lazyPeersResolved = lazyPeerCount <= 0;
+    /** @type {Array<{ slotId: string; leaseId: string; vmName: string; envName: string; host: string; sshUser: string }>} */
+    let rawLazyPeers = [];
+    let lazyRawAcquirePromise = Promise.resolve(/** @type {typeof rawLazyPeers} */ ([]));
+    let lazyDeferredToBackground = false;
 
     if (needPreparedPull) {
       const pullStartMs = Date.now();
@@ -2149,7 +2225,7 @@ export async function executeBurstAction(opts = {}) {
         });
       });
 
-      const lazyAcquireAndPrewarmPromise =
+      lazyRawAcquirePromise =
         lazyPeerCount > 0
           ? provider
               .acquire({
@@ -2159,49 +2235,83 @@ export async function executeBurstAction(opts = {}) {
                 keepWarm,
                 priority,
                 ownerId,
-                requestId: `${ownerId}-w1`,
+                requestId: lazyWave1RequestId,
                 allowPartial: true,
                 runnerPid: process.pid,
                 ...(affinity ? { affinity } : {}),
                 purpose: buildPhasePurpose("wave-1"),
+                signal: bgAcquireController.signal,
+              })
+              .then(slots => {
+                rawLazyPeers = slots;
+                lazyPeersResolved = true;
+                return slots;
               })
               .catch(err => {
-                process.stderr.write(`[cursor-burst] warning: lazy Wave-1 peer acquire degraded to Slot-0: ${String(err)}\n`);
+                lazyPeersResolved = true;
+                if (!bgAcquireController.signal.aborted) {
+                  process.stderr.write(
+                    `[cursor-burst] warning: lazy Wave-1 peer acquire degraded to Slot-0: ${String(err)}\n`
+                  );
+                }
                 return [];
               })
-              .then(async lazyPeers => {
-                if (lazyPeers.length === 0) return;
-                const addedPeers = registerUniqueWorkers(lazyPeers);
-                wave1Workers.push(...addedPeers);
-                warmHitVms = Math.min(wave1Workers.filter(w => !w.quarantined).length, poolStat.hotIdleCount);
-                // Pre-warm SSH ControlMaster mux + clean remote workspace directory in parallel with Slot-0 archive pull
-                await Promise.all(
-                  addedPeers.map(async peer => {
-                    if (peer.quarantined) return;
-                    try {
-                      const res = await sshExec(
-                        peer,
-                        `rm -rf ${shQuote(peer.remoteDir)} && mkdir -p ${shQuote(peer.remoteDir)}/ws`,
-                        null,
-                        30_000
-                      );
-                      if (res.code === 0) {
-                        prewarmedPeers.add(peer);
-                      }
-                    } catch {
-                      // syncArchiveToWorker retries full directory setup or quarantines unreachable peers
-                    }
-                  })
-                );
-              })
-          : Promise.resolve();
+          : Promise.resolve([]);
 
-      await Promise.all([pullPreparedPromise, lazyAcquireAndPrewarmPromise]);
+      await pullPreparedPromise;
       const prepBytes = existsSync(prepArchivePath) ? statSync(prepArchivePath).size : 0;
       const prepCodec = detectArchiveCompression(prepArchivePath);
       process.stdout.write(
         `[cursor-burst] pulled prepared workspace (${(prepBytes / (1024 * 1024)).toFixed(2)} MiB, codec=${prepCodec}) in ${((Date.now() - pullStartMs) / 1000).toFixed(2)}s\n`
       );
+
+      // Bounded warm-pickup grace window: warm peers arrive in <2-3s and join Wave-1 before dispatch,
+      // while any freeze-cliff cold wake (>grace) never head-of-line blocks Slot-0 or already-ready peers.
+      const parsedGraceMs = Number.parseInt(env.CURSOR_BURST_LAZY_PEER_GRACE_MS ?? "8000", 10);
+      const lazyPeerGraceMs = Number.isFinite(parsedGraceMs) && parsedGraceMs >= 0 ? parsedGraceMs : 8_000;
+      if (!lazyPeersResolved) {
+        const remainingGraceMs = Math.max(0, lazyPeerGraceMs - (Date.now() - pullStartMs));
+        if (remainingGraceMs > 0) {
+          await Promise.race([
+            lazyRawAcquirePromise,
+            new Promise(res => {
+              const t = setTimeout(res, remainingGraceMs);
+              if (typeof t.unref === "function") t.unref();
+            }),
+          ]);
+        }
+      }
+
+      if (lazyPeersResolved) {
+        if (rawLazyPeers.length > 0) {
+          const addedPeers = registerUniqueWorkers(rawLazyPeers);
+          wave1Workers.push(...addedPeers);
+          warmHitVms = Math.min(wave1Workers.filter(w => !w.quarantined).length, poolStat.hotIdleCount);
+          await Promise.all(
+            addedPeers.map(async peer => {
+              if (peer.quarantined) return;
+              try {
+                const res = await sshExec(
+                  peer,
+                  `rm -rf ${shQuote(peer.remoteDir)} && mkdir -p ${shQuote(peer.remoteDir)}/ws`,
+                  null,
+                  30_000
+                );
+                if (res.code === 0) {
+                  prewarmedPeers.add(peer);
+                }
+              } catch {
+                // syncArchiveToWorker retries full directory setup or quarantines unreachable peers
+              }
+            })
+          );
+        }
+      } else {
+        lazyDeferredToBackground = true;
+        process.stdout.write(
+          `[cursor-burst] lazy Wave-1 peer acquire still waking after ${(lazyPeerGraceMs / 1000).toFixed(1)}s; dispatching ready worker(s) without barrier\n`
+        );
+      }
     }
 
     // Shared Work-Stealing Queue
@@ -2355,6 +2465,44 @@ export async function executeBurstAction(opts = {}) {
       workerPromises = wave1Workers.map((w, idx) => runWorkerLoop(w, idx));
     }
 
+    /** @type {Promise<void>[]} */
+    const dynamicWorkerPromises = [];
+
+    // Async Late Wave-1 Join (when lazy peer acquire exceeded warm-pickup grace due to a freeze-cliff wake)
+    let lazyPeerJoinPromise = Promise.resolve();
+    if (lazyDeferredToBackground) {
+      lazyPeerJoinPromise = (async () => {
+        const lateSlots = await lazyRawAcquirePromise;
+        if (!lateSlots || lateSlots.length === 0) return;
+        if (aborted || stopDispatch || failures.length > 0 || queue.length === 0) {
+          for (const s of lateSlots) {
+            if (s.leaseId) {
+              void provider.releaseLease({ leaseId: s.leaseId, ownerId, keepWarm }).catch(() => {});
+            }
+          }
+          return;
+        }
+        const addedLatePeers = registerUniqueWorkers(lateSlots);
+        wave1Workers.push(...addedLatePeers);
+        warmHitVms = Math.min(wave1Workers.filter(w => !w.quarantined).length, poolStat.hotIdleCount);
+        const p = Promise.all(
+          addedLatePeers.map(async w => {
+            if (w.quarantined || aborted || stopDispatch || queue.length === 0) return;
+            const workerIdx = leasedWorkers.indexOf(w);
+            try {
+              await syncArchiveToWorker(w, broadcastArchive);
+              await runWorkerLoop(w, workerIdx >= 0 ? workerIdx : wave1Workers.length);
+            } catch (err) {
+              process.stderr.write(`[cursor-burst] late Wave-1 worker ${w.vmName} skipped: ${String(err)}\n`);
+              await quarantineAndReleaseWorker(w);
+            }
+          })
+        ).then(() => {});
+        dynamicWorkerPromises.push(p);
+        await p;
+      })();
+    }
+
     // Async Wave-2 Cold-Burst Join: start acquiring immediately without blocking Wave-1!
     let wave2Promise = Promise.resolve();
     if (plan.wave2Count > 0) {
@@ -2373,6 +2521,7 @@ export async function executeBurstAction(opts = {}) {
             runnerPid: process.pid,
             ...(affinity ? { affinity } : {}),
             purpose: buildPhasePurpose("wave-2"),
+            signal: bgAcquireController.signal,
           });
           const wave2Workers = wave2Slots.map(registerWorker);
           if (aborted || stopDispatch || failures.length > 0 || queue.length === 0) {
@@ -2383,7 +2532,7 @@ export async function executeBurstAction(opts = {}) {
             }
             return;
           }
-          await Promise.all(
+          const p = Promise.all(
             wave2Workers.map(async (w, offset) => {
               if (aborted || stopDispatch || queue.length === 0) return;
               try {
@@ -2394,14 +2543,26 @@ export async function executeBurstAction(opts = {}) {
                 await quarantineAndReleaseWorker(w);
               }
             })
-          );
+          ).then(() => {});
+          dynamicWorkerPromises.push(p);
+          await p;
         } catch (err) {
-          process.stderr.write(`[cursor-burst] Wave-2 elastic expansion skipped: ${String(err)}\n`);
+          if (!bgAcquireController.signal.aborted) {
+            process.stderr.write(`[cursor-burst] Wave-2 elastic expansion skipped: ${String(err)}\n`);
+          }
         }
       })();
     }
 
-    await Promise.all([...workerPromises, wave2Promise]);
+    await Promise.all(workerPromises);
+    while (dynamicWorkerPromises.length > 0) {
+      const batchPromises = dynamicWorkerPromises.splice(0, dynamicWorkerPromises.length);
+      await Promise.all(batchPromises);
+    }
+    if (queue.length === 0 || stopDispatch || aborted || failures.length > 0) {
+      bgAcquireController.abort();
+    }
+    await Promise.allSettled([lazyPeerJoinPromise, wave2Promise]);
 
     // Fallback recovery if ALL Wave-1 workers suffered SSH 255 disconnect while items remained
     if (!aborted && !stopDispatch && queue.length > 0 && failures.length === 0) {

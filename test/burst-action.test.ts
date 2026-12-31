@@ -851,9 +851,20 @@ exit 0
     });
     expect(prepScript).toContain('SLOT_ROOT="/tmp/engine-build-slot-$(id -u)"');
     expect(prepScript).toContain('export CURSOR_BURST_SLOT_CACHE="$SLOT_CACHE"');
+    expect(prepScript).toContain('export SCCACHE_DIR="$SLOT_CACHE/sccache"');
     expect(prepScript).toContain('export SCCACHE_BASEDIRS="$FIXED_WS"');
     expect(prepScript).toContain("http://127.0.0.1:18921");
     expect(prepScript).toContain("export GITHUB_SHA='deadbeef1234'");
+
+    const nonCanonicalSccacheScript = buildPrepareRemoteScript({
+      remoteWsDir: "/tmp/cursor-burst/ci-2/ws",
+      prepareCmd: 'echo "sccache=$SCCACHE_DIR"',
+      canonicalSlotSlug: "",
+      sccacheWebdav: { port: 18921, prefix: "/engine-v1" },
+      env: {},
+    });
+    expect(nonCanonicalSccacheScript).toContain('export SCCACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/sccache"');
+    expect(nonCanonicalSccacheScript).toContain('export SCCACHE_MULTILEVEL_CHAIN="disk,webdav"');
 
     const digest = formatFailureDigest([
       {
@@ -1177,6 +1188,216 @@ exit 0
       expect(res.itemsCount).toBe(6);
       expect(releaseCalls.some(p => p.leaseId === "l-poison" && p.keepWarm === "0s")).toBe(true);
       expect(readFileSync(ghSummary, "utf8")).toContain("Quarantined (Fast-Fail exit 1)");
+    } finally {
+      server.close();
+      rmSync(sockPath, { force: true });
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("hotIdle=0 cold pool wakes Wave-1 VMs in parallel upfront instead of two serialized cold acquires", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "cb-cold-parallel-"));
+    const sockPath = join("/tmp", `cb-cp-${process.pid}-${Date.now()}.sock`);
+    const acquireCalls: Array<Record<string, unknown>> = [];
+
+    const server = createServer(conn => {
+      let buf = "";
+      conn.on("data", chunk => {
+        buf += chunk.toString("utf8");
+        const idx = buf.indexOf("\n");
+        if (idx === -1) return;
+        const req = JSON.parse(buf.slice(0, idx));
+        if (req.verb === "vm_pool.status") {
+          conn.end(
+            JSON.stringify({
+              ok: true,
+              slots: [
+                { id: "s1", env: "env-linux", state: "frozen" },
+                { id: "s2", env: "env-linux", state: "frozen" },
+                { id: "s3", env: "env-linux", state: "frozen" },
+              ],
+              ciQuota: { availableSlots: 6 },
+            }) + "\n"
+          );
+        } else if (req.verb === "vm_pool.acquire") {
+          acquireCalls.push(req.params || {});
+          conn.end(
+            JSON.stringify({
+              ok: true,
+              slots: [
+                { slotId: "s1", leaseId: "l1", vmName: "vm-c1", envName: "env-linux", host: "100.64.7.1", sshUser: "ubuntu" },
+                { slotId: "s2", leaseId: "l2", vmName: "vm-c2", envName: "env-linux", host: "100.64.7.2", sshUser: "ubuntu" },
+                { slotId: "s3", leaseId: "l3", vmName: "vm-c3", envName: "env-linux", host: "100.64.7.3", sshUser: "ubuntu" },
+              ],
+            }) + "\n"
+          );
+        } else if (req.verb === "vm_pool.release") {
+          conn.end(JSON.stringify({ ok: true, released: true }) + "\n");
+        }
+      });
+    });
+    await new Promise<void>(res => server.listen(sockPath, res));
+
+    try {
+      const ws = join(scratch, "repo");
+      mkdirSync(join(ws, "jobs"), { recursive: true });
+      for (let i = 1; i <= 6; i++) {
+        writeFileSync(join(ws, "jobs", `j${i}.sh`), `#!/usr/bin/env bash\necho "ok-${i}"\n`, "utf8");
+      }
+      const vmRootBase = join(scratch, "vms");
+      const fakeSsh = join(scratch, "fake-ssh.sh");
+      writeFileSync(
+        fakeSsh,
+        [
+          "#!/usr/bin/env bash",
+          "set -euo pipefail",
+          'if [[ "$*" == *" -O exit "* ]]; then exit 0; fi',
+          "target=''",
+          "cmd=''",
+          "while [[ $# -gt 0 ]]; do",
+          '  case "$1" in -F|-o|-R) shift 2 ;; *@*) target="$1"; shift; cmd="$*"; break ;; *) shift ;; esac',
+          "done",
+          'host="${target#*@}"',
+          `vm_home="${vmRootBase}/\${host}"`,
+          'mkdir -p "$vm_home"',
+          'rewritten="${cmd//\\/tmp\\/cursor-burst/$vm_home/cursor-burst}"',
+          'exec /bin/bash -c "$rewritten"',
+        ].join("\n") + "\n",
+        "utf8"
+      );
+      chmodSync(fakeSsh, 0o755);
+
+      const res = await executeBurstAction({
+        baseTmp: scratch,
+        env: {
+          ...process.env,
+          GITHUB_WORKSPACE: ws,
+          GITHUB_REPOSITORY: "acme/rust-engine",
+          CURSOR_BURST_CACHE_DIR: "off",
+          CURSOR_USE_BROKER_SOCK: sockPath,
+          CURSOR_BURST_SSH_BIN: fakeSsh,
+          "INPUT_SHARD-GLOBS": "jobs/*.sh",
+          "INPUT_PREPARE-CMD": 'echo "built" > marker.txt',
+          "INPUT_SHARD-CMD": 'test "$(cat marker.txt)" = "built" && for f in $BURST_SHARD_ITEMS; do bash "$f"; done',
+          "INPUT_BATCH-MAX-ITEMS": "1",
+          "INPUT_SHARDING": "3",
+        },
+      });
+
+      expect(res.itemsCount).toBe(6);
+      expect(res.leasedVms).toBe(3);
+      // Must execute a single parallel Wave-1 acquire of count=3 instead of count=1 followed by count=2!
+      expect(acquireCalls.length).toBe(1);
+      expect(acquireCalls[0]?.count).toBe(3);
+      expect(String(acquireCalls[0]?.requestId)).toEndWith("-w1");
+    } finally {
+      server.close();
+      rmSync(sockPath, { force: true });
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("stalled lazy Wave-1 freeze-cliff peer never head-of-line blocks Slot-0 and aborts cleanly once queue drains", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "cb-lazy-grace-"));
+    const sockPath = join("/tmp", `cb-lg-${process.pid}-${Date.now()}.sock`);
+    let lazyAcquireAborted = false;
+    let ownerTombstoned = false;
+
+    const server = createServer(conn => {
+      let buf = "";
+      conn.on("data", chunk => {
+        buf += chunk.toString("utf8");
+        const idx = buf.indexOf("\n");
+        if (idx === -1) return;
+        const req = JSON.parse(buf.slice(0, idx));
+        if (req.verb === "vm_pool.status") {
+          conn.end(
+            JSON.stringify({
+              ok: true,
+              slots: [
+                { id: "s1", env: "env-linux", state: "hot-idle" },
+                { id: "s2", env: "env-linux", state: "hot-idle" },
+              ],
+              ciQuota: { availableSlots: 4 },
+            }) + "\n"
+          );
+        } else if (req.verb === "vm_pool.acquire") {
+          const reqIdStr = String(req.params?.requestId || "");
+          if (reqIdStr.endsWith("-prep")) {
+            conn.end(
+              JSON.stringify({
+                ok: true,
+                slots: [{ slotId: "s1", leaseId: "l1", vmName: "vm-hot-1", envName: "env-linux", host: "100.64.8.1", sshUser: "ubuntu" }],
+              }) + "\n"
+            );
+          } else {
+            // Simulate s2 hitting the 185s freeze cliff and never responding before Slot-0 finishes all shards
+            conn.on("close", () => {
+              lazyAcquireAborted = true;
+            });
+          }
+        } else if (req.verb === "vm_pool.release") {
+          if (req.params?.ownerId && !req.params?.leaseId) ownerTombstoned = true;
+          conn.end(JSON.stringify({ ok: true, released: true, tombstoned: true }) + "\n");
+        }
+      });
+    });
+    await new Promise<void>(res => server.listen(sockPath, res));
+
+    try {
+      const ws = join(scratch, "repo");
+      mkdirSync(join(ws, "jobs"), { recursive: true });
+      for (let i = 1; i <= 4; i++) {
+        writeFileSync(join(ws, "jobs", `j${i}.sh`), `#!/usr/bin/env bash\necho "ok-${i}"\n`, "utf8");
+      }
+      const vmRootBase = join(scratch, "vms");
+      const fakeSsh = join(scratch, "fake-ssh.sh");
+      writeFileSync(
+        fakeSsh,
+        [
+          "#!/usr/bin/env bash",
+          "set -euo pipefail",
+          'if [[ "$*" == *" -O exit "* ]]; then exit 0; fi',
+          "target=''",
+          "cmd=''",
+          "while [[ $# -gt 0 ]]; do",
+          '  case "$1" in -F|-o|-R) shift 2 ;; *@*) target="$1"; shift; cmd="$*"; break ;; *) shift ;; esac',
+          "done",
+          'host="${target#*@}"',
+          `vm_home="${vmRootBase}/\${host}"`,
+          'mkdir -p "$vm_home"',
+          'rewritten="${cmd//\\/tmp\\/cursor-burst/$vm_home/cursor-burst}"',
+          'exec /bin/bash -c "$rewritten"',
+        ].join("\n") + "\n",
+        "utf8"
+      );
+      chmodSync(fakeSsh, 0o755);
+
+      const t0 = Date.now();
+      const res = await executeBurstAction({
+        baseTmp: scratch,
+        env: {
+          ...process.env,
+          GITHUB_WORKSPACE: ws,
+          GITHUB_REPOSITORY: "acme/rust-engine",
+          CURSOR_BURST_CACHE_DIR: "off",
+          CURSOR_BURST_LAZY_PEER_GRACE_MS: "120",
+          CURSOR_USE_BROKER_SOCK: sockPath,
+          CURSOR_BURST_SSH_BIN: fakeSsh,
+          "INPUT_SHARD-GLOBS": "jobs/*.sh",
+          "INPUT_PREPARE-CMD": 'echo "built" > marker.txt',
+          "INPUT_SHARD-CMD": 'test "$(cat marker.txt)" = "built" && for f in $BURST_SHARD_ITEMS; do bash "$f"; done',
+          "INPUT_BATCH-MAX-ITEMS": "1",
+          "INPUT_SHARDING": "2",
+        },
+      });
+      const elapsedMs = Date.now() - t0;
+
+      expect(res.itemsCount).toBe(4);
+      expect(res.leasedVms).toBe(1);
+      expect(elapsedMs).toBeLessThan(5_000);
+      expect(lazyAcquireAborted).toBe(true);
+      expect(ownerTombstoned).toBe(true);
     } finally {
       server.close();
       rmSync(sockPath, { force: true });
