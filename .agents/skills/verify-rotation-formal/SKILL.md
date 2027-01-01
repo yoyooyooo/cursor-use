@@ -1,0 +1,70 @@
+---
+name: verify-rotation-formal
+description: Exhaustively model-check the cross-slot generation rotation statechart, PostgreSQL 15 dedicated-UID kill(-1) self-fencing, four-boundary cold adoption, reentrant archive, and dual-lane quota conservation in TLA+ with 6/6 destructive mutation kills.
+---
+
+# verify-rotation-formal
+
+Verify the formal safety and temporal liveness guarantees of make-before-break Cloud VM rotation, dual-lane host quota conservation (`standard` orthogonal to `storage` with `LEASE_ID` self-exclusion), remote `.lock.guard` concurrency, and phase-staggered dual-leg PostgreSQL 15 failover before shipping control-plane or harness changes.
+
+## Models & Statechart Scope
+
+The formal specification under `.agents/skills/verify-rotation-formal/models/` splits into two exhaustive TLA+ statecharts checked via `tlc2.TLC` breadth-first exploration (`-dump dot` statechart export inside ephemeral scratch directories):
+
+1. **`StorageCutoverFencing.tla` (`StorageCutoverFencing.cfg`)** — Phase-staggered dual-leg PostgreSQL 15 cutover, bounded semi-synchronous degradation, dedicated `postgres` UID `kill(-1, SIGKILL)` self-fencing, and clean-signal `mv -T` cold bootstrap:
+   - **`NoSplitBrainAndZeroCommittedLoss`**:
+     - Planned step-down clears `synchronous_standby_names` via standalone autocommit and reloads `default_transaction_read_only = on`, then executes `SET LOCAL transaction_read_only = off; SET LOCAL synchronous_commit = local; ALTER ROLE app_rw NOLOGIN` and drains all `client backend` sessions before sampling `finalLsn`; promotion waits until `Shadow.appliedLsn >= OldPrimary.finalLsn` and increments `epoch`.
+     - Bounded semi-sync degrades to async via standalone single-statement clear of `synchronous_standby_names` after standby disconnect exceeds `T_sync_degrade`.
+     - Unplanned failover is forbidden while keyless and requires both `archiveAgent` confirmation and crossing `T_fence + clock_skew` past the local `CLOCK_BOOTTIME` watchdog switching `ruid/euid/suid` to the dedicated `postgres` UID to execute `kill(-1, SIGKILL)` across all `postgres` processes (including `setsid()`-detached active write backends), guaranteeing `CommittedDataLoss = 0` and `SplitBrainWrite = 0`.
+   - **`TwoPhaseCutoverSafety` & `TwoPhaseCutoverAndBootstrapWritable`**:
+     - Keyless forward promotion from `CUTOVER_INTENT` when the shadow leg is healthy.
+     - Deadlock-free rollback when the shadow leg dies before promotion: standalone clear of `synchronous_standby_names` plus reset of `default_transaction_read_only` and reload, followed by `SET LOCAL transaction_read_only = off; SET LOCAL synchronous_commit = local; ALTER ROLE app_rw LOGIN` (preventing both `SyncRepWaitForLSN` hangs and read-only transaction aborts).
+     - Tier-3 cold bootstrap scrubs `{standby,recovery}.signal` and residual `postgresql.auto.conf` replication/read-only settings prior to atomic `mv -T`, satisfying `Always (~WritablePrimaryExists => <>WritablePrimaryExists)` and `<>WritablePrimaryExists`.
+
+2. **`PoolRotationQuota.tla` (`PoolRotationQuota.cfg`)** — Four-boundary crash adoption, pre-key reentrant archive, dual-lane quota conservation, and `.lock.guard` concurrency:
+   - **`NoLeaseIdTombstoneAndReentrantArchive`**:
+     - Four-boundary cold-pull crash recovery: `404` (`dispatching/unknown`) cleans reservations and increments `attempt + 1`; premature non-lock-holding terminal runs archive first before advancing `attempt + 1`; active lock-holding runs adopt via `waitForVmReady`; deterministic `sys-rot:*` leases write remote `.lock` before inserting `pool_leases` (transitioning to `ARCHIVE_PENDING` rather than unlocked `HOT_IDLE` on remote lock failure).
+     - `poolRelease --archive` prechecks API key availability before deleting remote `.lock`, `reapInline` exempts `ARCHIVING` slots from `ttl-expired`, passive discovery protects one-way draining states (`ARCHIVING | ARCHIVE_PENDING | EVICTING`) from resurrecting to `HOT_IDLE`, and interrupted teardown re-enters idempotently until `ARCHIVED` (`OrphanVms = 0`, zero fake-green `archivedCount = 0`).
+   - **`NoCrossGroupCausalDeadlock` & `DualLaneQuotaConservation` & `BothGroupsEventuallyRotate`**:
+     - Enforces the unique `< 1ms` lock hierarchy (outer host quota `flock` -> inner SQLite `BEGIN IMMEDIATE` -> immediate release before network/child execution).
+     - Orthogonal `standard` and `storage` lane accounting at a single deduction point with `LEASE_ID` self-exclusion (`standard <= 18 - B_other, storage <= 3` for regular pools; `standard <= 5, storage <= 3` for isolated verification leases; online warm claims `Delta = 0`; `FROZEN` wake `Delta = +1`).
+     - Proves `ActiveCloudVms <= 21` and deadlock-free dual-group `<>Rotated` under worst-case `evictableIdle = 0` with concurrent `B_verify = 8`.
+   - **`NoActiveLeaseOrExpiresRollback`**:
+     - Remote `$HOME/.cursor-use/.lock.guard` (`_CU_GUARD_HELD` gated only when `mkdir` returns `0`, including concurrent stale-guard recovery), dual-branch `renew` (`LEASED` refreshes `.lock + .expires`; unleased `Sprint Anchor` extends only `.expires`), and post-cleanup `release` re-acquiring `.lock.guard` to re-verify absence of `.lock` before monotonically updating `.expires`, plus `slotState = ARCHIVED => cloudArchived = TRUE`.
+
+## Prerequisites
+
+The runner automatically locates `java` (`JAVA_BIN`, `PATH`, or `~/.local/bin/java`) and `tla2tools.jar` (`TLA2TOOLS_JAR` or `~/.cache/tla2tools/tla2tools.jar`). All TLC `-metadir` scratch directories and Graphviz `.dot` statecharts are materialized strictly under `/tmp/verify-rotation-formal-<pid>-*` and cleaned up on exit so the Git worktree stays clean.
+
+## Drive
+
+Run baseline exhaustive model checking plus statechart `.dot` verification:
+
+```sh
+bun .agents/skills/verify-rotation-formal/scripts/run-formal-verify.ts
+```
+
+Run baseline verification plus the mandatory 6/6 destructive mutation kill suite (and optionally persist JSON + Graphviz `.dot` proof outside the repository):
+
+```sh
+bun .agents/skills/verify-rotation-formal/scripts/run-formal-verify.ts \
+  --selftest-mutations \
+  --evidence-dir /tmp/rotation-formal-proof
+```
+
+Run the unified 4-in-1 automated gate (TLA+ baseline + 6/6 mutation kills, `Effect TestClock` `0ms` multi-generation fault injection, `< 3s` `local-real` `127.0.0.1` `SO_LINGER(1, 0)` `RST` loopback bridge cutover, and `twin-01` negative/positive purity verification):
+
+```sh
+bun test test/verify-rotation-formal.test.ts
+```
+
+## Destructive Mutation Matrix (`6/6` Required Kills)
+
+| ID | Injected Fault Constant | Expected TLC Violation |
+| --- | --- | --- |
+| `M1` | `MutMergeLanesDoubleDeduct = TRUE` | `BothGroupsEventuallyRotate` (`DualLaneQuotaConservation`) |
+| `M2` | `MutWatchdogMissSetsid = TRUE` | `NoSplitBrainAndZeroCommittedLoss` |
+| `M3` | `MutRollbackSkipClearOrSetLocal = TRUE` | `TwoPhaseCutoverSafety` (`TwoPhaseCutoverAndBootstrapWritable`) |
+| `M4` | `MutReapArchivingTtlExpired = TRUE` | `NoLeaseIdTombstoneAndReentrantArchive` |
+| `M5` | `MutPassiveResurrectDraining = TRUE` | `NoLeaseIdTombstoneAndReentrantArchive` |
+| `M6` | `MutReleaseExpiresOutsideGuard = TRUE` | `NoActiveLeaseOrExpiresRollback` |
