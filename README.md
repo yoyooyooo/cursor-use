@@ -174,6 +174,7 @@ cursor-use skill --install --dest ~/.agents/skills --json
 - [Documentation map](docs/README.md)
 - [GitHub Action (`actions/burst`)](actions/burst/README.md)
 - [Wire-Twin verification harness](.agents/skills/verify-cursor-use/SKILL.md)
+- [Formal rotation verification harness](.agents/skills/verify-rotation-formal/SKILL.md)
 - [Changelog](CHANGELOG.md) | [中文变更记录](CHANGELOG.zh-CN.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
