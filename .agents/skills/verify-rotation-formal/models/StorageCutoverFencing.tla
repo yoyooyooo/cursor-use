@@ -32,6 +32,7 @@ VARIABLES
   promotionKind,
   cloudArchivedOld,
   watchdogTimer,
+  oldHostQuiesceAudited,
   oldDiskWritesAfterPromote,
   syncRepDeadlocked,
   readOnlyTxFault,
@@ -59,6 +60,7 @@ vars == <<
   promotionKind,
   cloudArchivedOld,
   watchdogTimer,
+  oldHostQuiesceAudited,
   oldDiskWritesAfterPromote,
   syncRepDeadlocked,
   readOnlyTxFault,
@@ -97,6 +99,7 @@ TypeOK ==
   /\ promotionKind \in {"NONE", "PLANNED", "UNPLANNED", "COLD_BOOTSTRAP"}
   /\ cloudArchivedOld \in BOOLEAN
   /\ watchdogTimer \in 0..FenceWindow
+  /\ oldHostQuiesceAudited \in BOOLEAN
   /\ oldDiskWritesAfterPromote \in 0..1
   /\ syncRepDeadlocked \in BOOLEAN
   /\ readOnlyTxFault \in BOOLEAN
@@ -124,6 +127,7 @@ Init ==
   /\ promotionKind = "NONE"
   /\ cloudArchivedOld = FALSE
   /\ watchdogTimer = 0
+  /\ oldHostQuiesceAudited = FALSE
   /\ oldDiskWritesAfterPromote = 0
   /\ syncRepDeadlocked = FALSE
   /\ readOnlyTxFault = FALSE
@@ -148,7 +152,7 @@ SteadySemiSyncWrite ==
        globalReadOnly, appRwLogin, postmasterAlive, clientBackends,
        detachedSetsidBackend, finalLsn, shadowHealth, shadowPromoted,
        shadowWritable, promotionKind, cloudArchivedOld, watchdogTimer,
-       oldDiskWritesAfterPromote, syncRepDeadlocked, readOnlyTxFault,
+       oldHostQuiesceAudited, oldDiskWritesAfterPromote, syncRepDeadlocked, readOnlyTxFault,
        hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -166,7 +170,7 @@ StartInFlightSetsidWrite ==
        globalReadOnly, appRwLogin, postmasterAlive, primaryLsn,
        committedLsn, finalLsn, shadowHealth, shadowAppliedLsn,
        shadowPromoted, shadowWritable, promotionKind, cloudArchivedOld,
-       watchdogTimer, oldDiskWritesAfterPromote, syncRepDeadlocked,
+       watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote, syncRepDeadlocked,
        readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -180,14 +184,15 @@ FinishInFlightSetsidWrite ==
   /\ (~syncStandby \/ shadowHealth = "ALIVE")
   /\ primaryLsn' = primaryLsn + 1
   /\ committedLsn' = primaryLsn + 1
-  /\ shadowAppliedLsn' = IF shadowHealth = "ALIVE" THEN primaryLsn + 1 ELSE shadowAppliedLsn
+  /\ shadowAppliedLsn' =
+       IF (shadowHealth = "ALIVE" /\ syncStandby) THEN primaryLsn + 1 ELSE shadowAppliedLsn
   /\ clientBackends' = 0
   /\ detachedSetsidBackend' = FALSE
   /\ UNCHANGED <<
        phase, epoch, apiKeyAvailable, syncStandby, degradeTimer,
        globalReadOnly, appRwLogin, postmasterAlive, finalLsn,
        shadowHealth, shadowPromoted, shadowWritable, promotionKind,
-       cloudArchivedOld, watchdogTimer, oldDiskWritesAfterPromote,
+       cloudArchivedOld, watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote,
        syncRepDeadlocked, readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -201,7 +206,7 @@ ShadowDisconnectInSteady ==
        appRwLogin, postmasterAlive, clientBackends, detachedSetsidBackend,
        primaryLsn, committedLsn, finalLsn, shadowAppliedLsn,
        shadowPromoted, shadowWritable, promotionKind, cloudArchivedOld,
-       watchdogTimer, oldDiskWritesAfterPromote, syncRepDeadlocked,
+       watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote, syncRepDeadlocked,
        readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -216,7 +221,7 @@ TickSyncDegradeTimer ==
        appRwLogin, postmasterAlive, clientBackends, detachedSetsidBackend,
        primaryLsn, committedLsn, finalLsn, shadowHealth, shadowAppliedLsn,
        shadowPromoted, shadowWritable, promotionKind, cloudArchivedOld,
-       watchdogTimer, oldDiskWritesAfterPromote, syncRepDeadlocked,
+       watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote, syncRepDeadlocked,
        readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -231,7 +236,7 @@ StandaloneDegradeSemiSyncToAsync ==
        appRwLogin, postmasterAlive, clientBackends, detachedSetsidBackend,
        primaryLsn, committedLsn, finalLsn, shadowHealth, shadowAppliedLsn,
        shadowPromoted, shadowWritable, promotionKind, cloudArchivedOld,
-       watchdogTimer, oldDiskWritesAfterPromote, syncRepDeadlocked,
+       watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote, syncRepDeadlocked,
        readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -249,22 +254,36 @@ SteadyAsyncWrite ==
        globalReadOnly, appRwLogin, postmasterAlive, clientBackends,
        detachedSetsidBackend, finalLsn, shadowHealth, shadowAppliedLsn,
        shadowPromoted, shadowWritable, promotionKind, cloudArchivedOld,
-       watchdogTimer, oldDiskWritesAfterPromote, syncRepDeadlocked,
+       watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote, syncRepDeadlocked,
        readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
-ShadowReconnectAndCatchup ==
+ShadowReconnectStream ==
   /\ phase = "STEADY"
   /\ shadowHealth = "DISCONNECTED"
   /\ shadowHealth' = "ALIVE"
+  /\ degradeTimer' = 0
+  /\ UNCHANGED <<
+       phase, epoch, apiKeyAvailable, syncStandby, globalReadOnly, appRwLogin,
+       postmasterAlive, clientBackends, detachedSetsidBackend, primaryLsn,
+       committedLsn, finalLsn, shadowAppliedLsn, shadowPromoted, shadowWritable,
+       promotionKind, cloudArchivedOld, watchdogTimer, oldHostQuiesceAudited,
+       oldDiskWritesAfterPromote, syncRepDeadlocked, readOnlyTxFault,
+       hasStandbySignal, hasResidualAutoConf
+     >>
+
+ShadowCatchupAndRestoreSemiSync ==
+  /\ phase = "STEADY"
+  /\ shadowHealth = "ALIVE"
+  /\ (~syncStandby \/ shadowAppliedLsn < primaryLsn)
   /\ shadowAppliedLsn' = primaryLsn
   /\ syncStandby' = TRUE
   /\ degradeTimer' = 0
   /\ UNCHANGED <<
-       phase, epoch, apiKeyAvailable, globalReadOnly, appRwLogin,
+       phase, epoch, apiKeyAvailable, globalReadOnly, appRwLogin, shadowHealth,
        postmasterAlive, clientBackends, detachedSetsidBackend,
        primaryLsn, committedLsn, finalLsn, shadowPromoted, shadowWritable,
-       promotionKind, cloudArchivedOld, watchdogTimer,
+       promotionKind, cloudArchivedOld, watchdogTimer, oldHostQuiesceAudited,
        oldDiskWritesAfterPromote, syncRepDeadlocked, readOnlyTxFault,
        hasStandbySignal, hasResidualAutoConf
      >>
@@ -278,7 +297,7 @@ ToggleApiKeyOutage ==
        postmasterAlive, clientBackends, detachedSetsidBackend, primaryLsn,
        committedLsn, finalLsn, shadowHealth, shadowAppliedLsn,
        shadowPromoted, shadowWritable, promotionKind, cloudArchivedOld,
-       watchdogTimer, oldDiskWritesAfterPromote, syncRepDeadlocked,
+       watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote, syncRepDeadlocked,
        readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -291,7 +310,7 @@ RestoreApiKey ==
        postmasterAlive, clientBackends, detachedSetsidBackend, primaryLsn,
        committedLsn, finalLsn, shadowHealth, shadowAppliedLsn,
        shadowPromoted, shadowWritable, promotionKind, cloudArchivedOld,
-       watchdogTimer, oldDiskWritesAfterPromote, syncRepDeadlocked,
+       watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote, syncRepDeadlocked,
        readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -308,6 +327,28 @@ StepDown1ClearSyncAndReloadRo ==
        clientBackends, detachedSetsidBackend, primaryLsn, committedLsn,
        finalLsn, shadowHealth, shadowAppliedLsn, shadowPromoted,
        shadowWritable, promotionKind, cloudArchivedOld, watchdogTimer,
+       oldHostQuiesceAudited, oldDiskWritesAfterPromote, syncRepDeadlocked, readOnlyTxFault,
+       hasStandbySignal, hasResidualAutoConf
+     >>
+
+\* Pre-existing BEGIN READ WRITE setsid() session started before reload can commit locally
+\* once StepDown1 cleared synchronous_standby_names, leaving finalLsn > shadowAppliedLsn.
+InFlightCommitDuringStepDownRo ==
+  /\ phase = "STEPDOWN_RO_RELOADED"
+  /\ postmasterAlive
+  /\ globalReadOnly
+  /\ ~syncStandby
+  /\ detachedSetsidBackend
+  /\ primaryLsn < MaxLsn
+  /\ primaryLsn' = primaryLsn + 1
+  /\ committedLsn' = primaryLsn + 1
+  /\ clientBackends' = 0
+  /\ detachedSetsidBackend' = FALSE
+  /\ UNCHANGED <<
+       phase, epoch, apiKeyAvailable, syncStandby, degradeTimer,
+       globalReadOnly, appRwLogin, postmasterAlive, finalLsn, shadowHealth,
+       shadowAppliedLsn, shadowPromoted, shadowWritable, promotionKind,
+       cloudArchivedOld, watchdogTimer, oldHostQuiesceAudited,
        oldDiskWritesAfterPromote, syncRepDeadlocked, readOnlyTxFault,
        hasStandbySignal, hasResidualAutoConf
      >>
@@ -325,7 +366,7 @@ StepDown2LocalTxNologinAndDrain ==
        epoch, apiKeyAvailable, syncStandby, degradeTimer, globalReadOnly,
        postmasterAlive, primaryLsn, committedLsn, shadowHealth,
        shadowAppliedLsn, shadowPromoted, shadowWritable, promotionKind,
-       cloudArchivedOld, watchdogTimer, oldDiskWritesAfterPromote,
+       cloudArchivedOld, watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote,
        syncRepDeadlocked, readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -339,7 +380,7 @@ CrashRestartIntoCutoverIntentWithResidualSync ==
        appRwLogin, postmasterAlive, clientBackends, detachedSetsidBackend,
        primaryLsn, committedLsn, finalLsn, shadowHealth, shadowAppliedLsn,
        shadowPromoted, shadowWritable, promotionKind, cloudArchivedOld,
-       watchdogTimer, oldDiskWritesAfterPromote, syncRepDeadlocked,
+       watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote, syncRepDeadlocked,
        readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -353,7 +394,7 @@ ShadowCatchupToFinalLsn ==
        globalReadOnly, appRwLogin, postmasterAlive, clientBackends,
        detachedSetsidBackend, primaryLsn, committedLsn, finalLsn,
        shadowHealth, shadowPromoted, shadowWritable, promotionKind,
-       cloudArchivedOld, watchdogTimer, oldDiskWritesAfterPromote,
+       cloudArchivedOld, watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote,
        syncRepDeadlocked, readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -371,7 +412,7 @@ CutoverKeylessPromoteShadow ==
        apiKeyAvailable, syncStandby, degradeTimer, globalReadOnly,
        appRwLogin, postmasterAlive, clientBackends, detachedSetsidBackend,
        primaryLsn, committedLsn, finalLsn, shadowHealth, shadowAppliedLsn,
-       cloudArchivedOld, watchdogTimer, oldDiskWritesAfterPromote,
+       cloudArchivedOld, watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote,
        syncRepDeadlocked, readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -384,57 +425,43 @@ ShadowDieDuringCutoverIntent ==
        globalReadOnly, appRwLogin, postmasterAlive, clientBackends,
        detachedSetsidBackend, primaryLsn, committedLsn, finalLsn,
        shadowAppliedLsn, shadowPromoted, shadowWritable, promotionKind,
-       cloudArchivedOld, watchdogTimer, oldDiskWritesAfterPromote,
+       cloudArchivedOld, watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote,
        syncRepDeadlocked, readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
+\* Baseline clears synchronous_standby_names and resets default_transaction_read_only;
+\* Mutation 3 skips standalone clear/reset before attempting ALTER ROLE app_rw LOGIN.
 Rollback1ClearSyncAndResetRo ==
-  /\ ~MutRollbackSkipClearOrSetLocal
   /\ phase = "CUTOVER_INTENT"
   /\ shadowHealth = "DEAD"
-  /\ syncStandby' = FALSE
-  /\ globalReadOnly' = FALSE
+  /\ syncStandby' = (MutRollbackSkipClearOrSetLocal /\ syncStandby)
+  /\ globalReadOnly' = (MutRollbackSkipClearOrSetLocal /\ globalReadOnly)
   /\ phase' = "ROLLBACK_RO_RESET"
   /\ UNCHANGED <<
        epoch, apiKeyAvailable, degradeTimer, appRwLogin, postmasterAlive,
        clientBackends, detachedSetsidBackend, primaryLsn, committedLsn,
        finalLsn, shadowHealth, shadowAppliedLsn, shadowPromoted,
        shadowWritable, promotionKind, cloudArchivedOld, watchdogTimer,
-       oldDiskWritesAfterPromote, syncRepDeadlocked, readOnlyTxFault,
-       hasStandbySignal, hasResidualAutoConf
-     >>
-
-Rollback2UnlockLoginWithSetLocal ==
-  /\ ~MutRollbackSkipClearOrSetLocal
-  /\ phase = "ROLLBACK_RO_RESET"
-  /\ ~syncStandby
-  /\ ~globalReadOnly
-  /\ appRwLogin' = TRUE
-  /\ phase' = "STEADY"
-  /\ UNCHANGED <<
-       epoch, apiKeyAvailable, syncStandby, degradeTimer, globalReadOnly,
-       postmasterAlive, clientBackends, detachedSetsidBackend, primaryLsn,
-       committedLsn, finalLsn, shadowHealth, shadowAppliedLsn,
-       shadowPromoted, shadowWritable, promotionKind, cloudArchivedOld,
-       watchdogTimer, oldDiskWritesAfterPromote, syncRepDeadlocked,
+       oldHostQuiesceAudited, oldDiskWritesAfterPromote, syncRepDeadlocked,
        readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
-\* Mutation 3: directly attempts ALTER ROLE app_rw LOGIN without clearing synchronous_standby_names
-\* or overriding default_transaction_read_only via SET LOCAL transaction_read_only = off
-RollbackMutatedDirectAlterRole ==
-  /\ MutRollbackSkipClearOrSetLocal
-  /\ phase = "CUTOVER_INTENT"
-  /\ shadowHealth = "DEAD"
+Rollback2UnlockLoginWithSetLocal ==
+  /\ phase = "ROLLBACK_RO_RESET"
   /\ syncRepDeadlocked' = (syncStandby /\ shadowHealth = "DEAD")
   /\ readOnlyTxFault' = globalReadOnly
-  /\ phase' = "ROLLBACK_STUCK"
+  /\ appRwLogin' = (~(syncStandby /\ shadowHealth = "DEAD") /\ ~globalReadOnly)
+  /\ phase' =
+       IF ((syncStandby /\ shadowHealth = "DEAD") \/ globalReadOnly)
+       THEN "ROLLBACK_STUCK"
+       ELSE "STEADY"
   /\ UNCHANGED <<
        epoch, apiKeyAvailable, syncStandby, degradeTimer, globalReadOnly,
-       appRwLogin, postmasterAlive, clientBackends, detachedSetsidBackend,
+       postmasterAlive, clientBackends, detachedSetsidBackend,
        primaryLsn, committedLsn, finalLsn, shadowHealth, shadowAppliedLsn,
        shadowPromoted, shadowWritable, promotionKind, cloudArchivedOld,
-       watchdogTimer, oldDiskWritesAfterPromote, hasStandbySignal, hasResidualAutoConf
+       watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote,
+       hasStandbySignal, hasResidualAutoConf
      >>
 
 \* --- Unplanned Freeze Fault in Semi-Sync Steady State + postgres UID kill(-1, SIGKILL) ---
@@ -451,7 +478,7 @@ PrimaryFreezeInSemiSyncSteady ==
        appRwLogin, postmasterAlive, clientBackends, detachedSetsidBackend,
        primaryLsn, committedLsn, finalLsn, shadowHealth, shadowAppliedLsn,
        shadowPromoted, shadowWritable, promotionKind, cloudArchivedOld,
-       oldDiskWritesAfterPromote, syncRepDeadlocked, readOnlyTxFault,
+       oldHostQuiesceAudited, oldDiskWritesAfterPromote, syncRepDeadlocked, readOnlyTxFault,
        hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -466,7 +493,7 @@ ArchiveFrozenPrimaryWithKey ==
        globalReadOnly, appRwLogin, postmasterAlive, clientBackends,
        detachedSetsidBackend, primaryLsn, committedLsn, finalLsn,
        shadowHealth, shadowAppliedLsn, shadowPromoted, shadowWritable,
-       promotionKind, watchdogTimer, oldDiskWritesAfterPromote,
+       promotionKind, watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote,
        syncRepDeadlocked, readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -479,7 +506,7 @@ WatchdogTickToFence ==
        globalReadOnly, appRwLogin, postmasterAlive, clientBackends,
        detachedSetsidBackend, primaryLsn, committedLsn, finalLsn,
        shadowHealth, shadowAppliedLsn, shadowPromoted, shadowWritable,
-       promotionKind, cloudArchivedOld, oldDiskWritesAfterPromote,
+       promotionKind, cloudArchivedOld, oldHostQuiesceAudited, oldDiskWritesAfterPromote,
        syncRepDeadlocked, readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -491,12 +518,12 @@ WatchdogExecuteSelfFence ==
   /\ postmasterAlive
   /\ postmasterAlive' = FALSE
   /\ clientBackends' = IF MutWatchdogMissSetsid THEN clientBackends ELSE 0
-  /\ detachedSetsidBackend' = IF MutWatchdogMissSetsid THEN detachedSetsidBackend ELSE FALSE
+  /\ detachedSetsidBackend' = (MutWatchdogMissSetsid /\ detachedSetsidBackend)
   /\ UNCHANGED <<
        phase, epoch, apiKeyAvailable, syncStandby, degradeTimer,
        globalReadOnly, appRwLogin, primaryLsn, committedLsn, finalLsn,
        shadowHealth, shadowAppliedLsn, shadowPromoted, shadowWritable,
-       promotionKind, cloudArchivedOld, watchdogTimer,
+       promotionKind, cloudArchivedOld, watchdogTimer, oldHostQuiesceAudited,
        oldDiskWritesAfterPromote, syncRepDeadlocked, readOnlyTxFault,
        hasStandbySignal, hasResidualAutoConf
      >>
@@ -512,7 +539,7 @@ WatchdogCrossClockSkew ==
        globalReadOnly, appRwLogin, postmasterAlive, clientBackends,
        detachedSetsidBackend, primaryLsn, committedLsn, finalLsn,
        shadowHealth, shadowAppliedLsn, shadowPromoted, shadowWritable,
-       promotionKind, cloudArchivedOld, oldDiskWritesAfterPromote,
+       promotionKind, cloudArchivedOld, oldHostQuiesceAudited, oldDiskWritesAfterPromote,
        syncRepDeadlocked, readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
@@ -532,16 +559,18 @@ UnplannedPromoteShadow ==
        apiKeyAvailable, syncStandby, degradeTimer, globalReadOnly,
        appRwLogin, postmasterAlive, clientBackends, detachedSetsidBackend,
        primaryLsn, committedLsn, finalLsn, shadowHealth, shadowAppliedLsn,
-       cloudArchivedOld, watchdogTimer, oldDiskWritesAfterPromote,
+       cloudArchivedOld, watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote,
        syncRepDeadlocked, readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
-SurvivingDetachedBackendLateFlush ==
+\* Post-promotion quiesce audit on retiring leg: confirms zero surviving setsid() writer,
+\* or detects late split-brain flush when Mutation 2 missed setsid() backends.
+VerifyOldPrimaryQuiescedPostPromote ==
   /\ phase = "PROMOTED"
   /\ shadowWritable
-  /\ detachedSetsidBackend
-  /\ oldDiskWritesAfterPromote = 0
-  /\ oldDiskWritesAfterPromote' = 1
+  /\ ~oldHostQuiesceAudited
+  /\ oldHostQuiesceAudited' = TRUE
+  /\ oldDiskWritesAfterPromote' = IF detachedSetsidBackend THEN 1 ELSE 0
   /\ UNCHANGED <<
        phase, epoch, apiKeyAvailable, syncStandby, degradeTimer,
        globalReadOnly, appRwLogin, postmasterAlive, clientBackends,
@@ -568,7 +597,8 @@ DualLegCatastrophicLoss ==
        epoch, apiKeyAvailable, syncStandby, degradeTimer, globalReadOnly,
        primaryLsn, committedLsn, finalLsn, shadowHealth, shadowAppliedLsn,
        shadowPromoted, shadowWritable, promotionKind, cloudArchivedOld,
-       watchdogTimer, oldDiskWritesAfterPromote, syncRepDeadlocked, readOnlyTxFault
+       watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote,
+       syncRepDeadlocked, readOnlyTxFault
      >>
 
 ColdBootstrapScrubSignalsAndAutoConf ==
@@ -581,7 +611,8 @@ ColdBootstrapScrubSignalsAndAutoConf ==
        appRwLogin, postmasterAlive, clientBackends, detachedSetsidBackend,
        primaryLsn, committedLsn, finalLsn, shadowHealth, shadowAppliedLsn,
        shadowPromoted, shadowWritable, promotionKind, cloudArchivedOld,
-       watchdogTimer, oldDiskWritesAfterPromote, syncRepDeadlocked, readOnlyTxFault
+       watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote,
+       syncRepDeadlocked, readOnlyTxFault
      >>
 
 ColdBootstrapAtomicMvAndOpenLogin ==
@@ -597,13 +628,12 @@ ColdBootstrapAtomicMvAndOpenLogin ==
        apiKeyAvailable, syncStandby, degradeTimer, globalReadOnly,
        appRwLogin, postmasterAlive, clientBackends, detachedSetsidBackend,
        primaryLsn, committedLsn, finalLsn, shadowHealth, shadowAppliedLsn,
-       cloudArchivedOld, watchdogTimer, oldDiskWritesAfterPromote,
+       cloudArchivedOld, watchdogTimer, oldHostQuiesceAudited, oldDiskWritesAfterPromote,
        syncRepDeadlocked, readOnlyTxFault, hasStandbySignal, hasResidualAutoConf
      >>
 
 TerminalStutter ==
-  /\ phase \in {"PROMOTED", "ROLLBACK_STUCK"}
-  /\ ~(phase = "PROMOTED" /\ detachedSetsidBackend /\ oldDiskWritesAfterPromote = 0)
+  /\ (phase = "PROMOTED" /\ oldHostQuiesceAudited) \/ phase = "ROLLBACK_STUCK"
   /\ UNCHANGED vars
 
 Next ==
@@ -614,10 +644,12 @@ Next ==
   \/ TickSyncDegradeTimer
   \/ StandaloneDegradeSemiSyncToAsync
   \/ SteadyAsyncWrite
-  \/ ShadowReconnectAndCatchup
+  \/ ShadowReconnectStream
+  \/ ShadowCatchupAndRestoreSemiSync
   \/ ToggleApiKeyOutage
   \/ RestoreApiKey
   \/ StepDown1ClearSyncAndReloadRo
+  \/ InFlightCommitDuringStepDownRo
   \/ StepDown2LocalTxNologinAndDrain
   \/ CrashRestartIntoCutoverIntentWithResidualSync
   \/ ShadowCatchupToFinalLsn
@@ -625,14 +657,13 @@ Next ==
   \/ ShadowDieDuringCutoverIntent
   \/ Rollback1ClearSyncAndResetRo
   \/ Rollback2UnlockLoginWithSetLocal
-  \/ RollbackMutatedDirectAlterRole
   \/ PrimaryFreezeInSemiSyncSteady
   \/ ArchiveFrozenPrimaryWithKey
   \/ WatchdogTickToFence
   \/ WatchdogExecuteSelfFence
   \/ WatchdogCrossClockSkew
   \/ UnplannedPromoteShadow
-  \/ SurvivingDetachedBackendLateFlush
+  \/ VerifyOldPrimaryQuiescedPostPromote
   \/ DualLegCatastrophicLoss
   \/ ColdBootstrapScrubSignalsAndAutoConf
   \/ ColdBootstrapAtomicMvAndOpenLogin
@@ -647,13 +678,12 @@ Fairness ==
   /\ WF_vars(CutoverKeylessPromoteShadow)
   /\ WF_vars(Rollback1ClearSyncAndResetRo)
   /\ WF_vars(Rollback2UnlockLoginWithSetLocal)
-  /\ WF_vars(RollbackMutatedDirectAlterRole)
   /\ WF_vars(ArchiveFrozenPrimaryWithKey)
   /\ WF_vars(WatchdogTickToFence)
   /\ WF_vars(WatchdogExecuteSelfFence)
   /\ WF_vars(WatchdogCrossClockSkew)
   /\ WF_vars(UnplannedPromoteShadow)
-  /\ WF_vars(SurvivingDetachedBackendLateFlush)
+  /\ WF_vars(VerifyOldPrimaryQuiescedPostPromote)
   /\ WF_vars(ColdBootstrapScrubSignalsAndAutoConf)
   /\ WF_vars(ColdBootstrapAtomicMvAndOpenLogin)
 
