@@ -22,6 +22,9 @@ export interface TlcModelRunSummary {
   readonly distinctStates: number;
   readonly searchDepth: number;
   readonly statechartDotBytes: number;
+  readonly actionCoverage: Readonly<Record<string, number>>;
+  readonly zeroCoverageActions: ReadonlyArray<string>;
+  readonly zeroCoverageSublines: ReadonlyArray<string>;
   readonly violatedProperty?: string;
   readonly errorLine?: string;
 }
@@ -146,10 +149,13 @@ export function resolveTla2ToolsJar(env: NodeJS.ProcessEnv = process.env): strin
   throw new Error("Unable to locate tla2tools.jar via TLA2TOOLS_JAR or ~/.cache/tla2tools/tla2tools.jar");
 }
 
-function parseTlcMetrics(output: string): {
+function parseTlcMetrics(output: string, modelName: string): {
   readonly statesGenerated: number;
   readonly distinctStates: number;
   readonly searchDepth: number;
+  readonly actionCoverage: Readonly<Record<string, number>>;
+  readonly zeroCoverageActions: ReadonlyArray<string>;
+  readonly zeroCoverageSublines: ReadonlyArray<string>;
   readonly violatedProperty?: string;
   readonly errorLine?: string;
 } {
@@ -157,13 +163,42 @@ function parseTlcMetrics(output: string): {
   let distinctStates = 0;
   let searchDepth = 0;
 
-  for (const match of output.matchAll(/(\d+)\s+states generated,\s+(\d+)\s+distinct states found/g)) {
-    statesGenerated = Math.max(statesGenerated, Number.parseInt(match[1] ?? "0", 10));
-    distinctStates = Math.max(distinctStates, Number.parseInt(match[2] ?? "0", 10));
+  for (const match of output.matchAll(/([\d,]+)\s+states generated,\s+([\d,]+)\s+distinct states found/g)) {
+    const gen = Number.parseInt((match[1] ?? "0").replaceAll(",", ""), 10);
+    const dist = Number.parseInt((match[2] ?? "0").replaceAll(",", ""), 10);
+    statesGenerated = Math.max(statesGenerated, gen);
+    distinctStates = Math.max(distinctStates, dist);
   }
   const depthMatch = output.match(/The depth of the complete state graph search is\s+(\d+)/);
   if (depthMatch?.[1]) {
     searchDepth = Number.parseInt(depthMatch[1], 10);
+  }
+
+  const actionCoverage: Record<string, number> = {};
+  const zeroCoverageActions: string[] = [];
+  const zeroCoverageSublines: string[] = [];
+  const covRe = new RegExp(
+    `^<([A-Za-z0-9_]+)\\s+line\\s+\\d+,\\s+col\\s+\\d+\\s+to\\s+line\\s+\\d+,\\s+col\\s+\\d+\\s+of\\s+module\\s+${modelName}>:\\s+(\\d+):(\\d+)\\s*$`,
+    "gm",
+  );
+  for (const match of output.matchAll(covRe)) {
+    const actionName = match[1];
+    const totalTransitions = Number.parseInt(match[3] ?? "0", 10);
+    if (actionName) {
+      actionCoverage[actionName] = totalTransitions;
+      if (totalTransitions === 0) {
+        zeroCoverageActions.push(actionName);
+      }
+    }
+  }
+  const subCovZeroRe = new RegExp(
+    `^\\s*[|\\s]*line\\s+\\d+,\\s+col\\s+\\d+\\s+to\\s+line\\s+\\d+,\\s+col\\s+\\d+\\s+of\\s+module\\s+${modelName}:\\s+0\\s*$`,
+    "gm",
+  );
+  for (const match of output.matchAll(subCovZeroRe)) {
+    if (match[0]) {
+      zeroCoverageSublines.push(match[0].trim());
+    }
   }
 
   const invMatch = output.match(/Error:\s+Invariant\s+([A-Za-z0-9_]+)\s+is violated/);
@@ -175,6 +210,9 @@ function parseTlcMetrics(output: string): {
     statesGenerated,
     distinctStates,
     searchDepth,
+    actionCoverage,
+    zeroCoverageActions,
+    zeroCoverageSublines,
     ...(violatedProperty ? { violatedProperty } : {}),
     ...(errLineMatch?.[0] ? { errorLine: errLineMatch[0].trim() } : {}),
   };
@@ -187,6 +225,7 @@ function invokeTlc(params: {
   readonly runTag: string;
   readonly modelName: string;
   readonly cfgPath: string;
+  readonly collectCoverage?: boolean | undefined;
   readonly dumpDotPath?: string | undefined;
 }): {
   readonly exitCode: number;
@@ -194,18 +233,22 @@ function invokeTlc(params: {
   readonly output: string;
 } {
   const metaDir = join(params.workDir, `meta-${params.runTag}`);
+  const collectCoverage = params.collectCoverage ?? false;
   const args = [
     "-XX:+UseParallelGC",
     "-cp",
     params.tla2toolsJar,
     "tlc2.TLC",
     "-workers",
-    "auto",
+    collectCoverage ? "1" : "auto",
     "-cleanup",
     "-noGenerateSpecTE",
     "-metadir",
     metaDir,
   ];
+  if (collectCoverage) {
+    args.push("-coverage", "1");
+  }
   if (params.dumpDotPath) {
     args.push("-dump", "dot", params.dumpDotPath);
   }
@@ -256,15 +299,21 @@ export function runFormalVerification(options: {
         runTag: `base-${model}`,
         modelName: model,
         cfgPath: join(workDir, `${model}.cfg`),
+        collectCoverage: true,
         dumpDotPath: dotPath,
       });
-      const metrics = parseTlcMetrics(run.output);
+      const metrics = parseTlcMetrics(run.output, model);
       const dotBytes = dotPath && existsSync(dotPath) ? statSync(dotPath).size : 0;
       const dotValid = !dumpDot || (dotBytes > 256 && readFileSync(dotPath!, "utf8").includes("digraph"));
+      const coverageComplete =
+        Object.keys(metrics.actionCoverage).length > 0
+        && metrics.zeroCoverageActions.length === 0
+        && metrics.zeroCoverageSublines.length === 0;
       const ok =
         run.exitCode === 0
         && run.output.includes("Model checking completed. No error has been found.")
         && metrics.distinctStates > 0
+        && coverageComplete
         && dotValid;
 
       if (options.evidenceDir && dotPath && existsSync(dotPath)) {
@@ -282,6 +331,9 @@ export function runFormalVerification(options: {
         distinctStates: metrics.distinctStates,
         searchDepth: metrics.searchDepth,
         statechartDotBytes: dotBytes,
+        actionCoverage: metrics.actionCoverage,
+        zeroCoverageActions: metrics.zeroCoverageActions,
+        zeroCoverageSublines: metrics.zeroCoverageSublines,
         ...(metrics.violatedProperty ? { violatedProperty: metrics.violatedProperty } : {}),
         ...(metrics.errorLine ? { errorLine: metrics.errorLine } : {}),
       });
@@ -307,7 +359,7 @@ export function runFormalVerification(options: {
           modelName: spec.model,
           cfgPath: mutatedCfgPath,
         });
-        const metrics = parseTlcMetrics(run.output);
+        const metrics = parseTlcMetrics(run.output, spec.model);
         const matchesExpected =
           metrics.violatedProperty !== undefined
           && spec.expectedViolation.includes(metrics.violatedProperty);

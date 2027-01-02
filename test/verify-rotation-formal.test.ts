@@ -24,6 +24,8 @@ import {
 } from "../.agents/skills/verify-cursor-use/scripts/run-wire-twins.ts";
 import {
   DESTRUCTIVE_MUTATIONS,
+  resolveJavaBinary,
+  resolveTla2ToolsJar,
   runFormalVerification,
 } from "../.agents/skills/verify-rotation-formal/scripts/run-formal-verify.ts";
 import { driveWithTestClock } from "./helpers/virtual-clock.ts";
@@ -114,13 +116,30 @@ describe("Gate 0-F: TLA+ formal statecharts, 6/6 mutation kills, TestClock rotat
         const poolSummary = report.baseline.find((b) => b.model === "PoolRotationQuota");
         expect(storageSummary?.ok).toBe(true);
         expect(storageSummary?.exitCode).toBe(0);
-        expect(storageSummary?.distinctStates ?? 0).toBeGreaterThanOrEqual(200);
+        expect(storageSummary?.distinctStates ?? 0).toBeGreaterThanOrEqual(500);
         expect(storageSummary?.statechartDotBytes ?? 0).toBeGreaterThan(50_000);
+        expect(storageSummary?.zeroCoverageActions).toEqual([]);
+        expect(storageSummary?.zeroCoverageSublines).toEqual([]);
+        expect(storageSummary?.actionCoverage.ShadowReconnectStream ?? 0).toBeGreaterThan(0);
+        expect(storageSummary?.actionCoverage.InFlightCommitDuringStepDownRo ?? 0).toBeGreaterThan(0);
+        expect(storageSummary?.actionCoverage.ShadowCatchupToFinalLsn ?? 0).toBeGreaterThan(0);
+        expect(storageSummary?.actionCoverage.CutoverKeylessPromoteShadow ?? 0).toBeGreaterThan(0);
+        expect(storageSummary?.actionCoverage.Rollback1ClearSyncAndResetRo ?? 0).toBeGreaterThan(0);
+        expect(storageSummary?.actionCoverage.Rollback2UnlockLoginWithSetLocal ?? 0).toBeGreaterThan(0);
 
         expect(poolSummary?.ok).toBe(true);
         expect(poolSummary?.exitCode).toBe(0);
-        expect(poolSummary?.distinctStates ?? 0).toBeGreaterThanOrEqual(200);
+        expect(poolSummary?.distinctStates ?? 0).toBeGreaterThanOrEqual(700);
         expect(poolSummary?.statechartDotBytes ?? 0).toBeGreaterThan(50_000);
+        expect(poolSummary?.zeroCoverageActions).toEqual([]);
+        expect(poolSummary?.zeroCoverageSublines).toEqual([]);
+        expect(poolSummary?.actionCoverage.ReleaseQuotaLocksImmediate ?? 0).toBeGreaterThan(0);
+        expect(poolSummary?.actionCoverage.WakeFrozenStdSlotGated ?? 0).toBeGreaterThan(0);
+        expect(poolSummary?.actionCoverage.VerifyExpireHostQuotaLease ?? 0).toBeGreaterThan(0);
+        expect(poolSummary?.actionCoverage.RetryColdSpawnAfterFailedLockArchive ?? 0).toBeGreaterThan(0);
+        expect(poolSummary?.actionCoverage.BeginSlotEvictionDrain ?? 0).toBeGreaterThan(0);
+        expect(poolSummary?.actionCoverage.AcquireGuardMkdirFail ?? 0).toBeGreaterThan(0);
+        expect(poolSummary?.actionCoverage.ExitTrapAfterFailedMkdir ?? 0).toBeGreaterThan(0);
 
         for (const model of ["StorageCutoverFencing", "PoolRotationQuota"] as const) {
           const dotFile = join(evidenceDir, `${model}.dot`);
@@ -145,6 +164,107 @@ describe("Gate 0-F: TLA+ formal statecharts, 6/6 mutation kills, TestClock rotat
         expect(existsSync(join(REPO_ROOT, ".agents/skills/verify-rotation-formal/models/states"))).toBe(false);
       } finally {
         rmSync(evidenceDir, { recursive: true, force: true });
+      }
+    },
+    90_000,
+  );
+
+  test(
+    "Case 1b: Anti-vacuity adversarial probes confirm TLC non-zero kills when core LSN, tombstone, _CU_GUARD_HELD trap, or LEASE_ID Fail-Closed guards are removed",
+    () => {
+      const javaBin = resolveJavaBinary();
+      const tla2toolsJar = resolveTla2ToolsJar();
+      const modelsDir = join(REPO_ROOT, ".agents/skills/verify-rotation-formal/models");
+      const workDir = mkdtempSync(join(tmpdir(), "cu-gate0f-antivac-"));
+
+      const runAdversarialProbe = (params: {
+        readonly tag: string;
+        readonly model: "StorageCutoverFencing" | "PoolRotationQuota";
+        readonly transform: (src: string) => string;
+        readonly expectedInvariant: string;
+      }) => {
+        const probeDir = join(workDir, params.tag);
+        mkdirSync(probeDir, { recursive: true });
+        const origTla = readFileSync(join(modelsDir, `${params.model}.tla`), "utf8");
+        const mutatedTla = params.transform(origTla);
+        expect(mutatedTla).not.toBe(origTla);
+        writeFileSync(join(probeDir, `${params.model}.tla`), mutatedTla, "utf8");
+        copyFileSync(join(modelsDir, `${params.model}.cfg`), join(probeDir, `${params.model}.cfg`));
+
+        const proc = Bun.spawnSync(
+          [
+            javaBin,
+            "-XX:+UseParallelGC",
+            "-cp",
+            tla2toolsJar,
+            "tlc2.TLC",
+            "-workers",
+            "1",
+            "-cleanup",
+            "-noGenerateSpecTE",
+            "-metadir",
+            join(probeDir, "meta"),
+            "-config",
+            join(probeDir, `${params.model}.cfg`),
+            join(probeDir, `${params.model}.tla`),
+          ],
+          { cwd: probeDir, stdout: "pipe", stderr: "pipe" },
+        );
+        const out = `${new TextDecoder().decode(proc.stdout)}\n${new TextDecoder().decode(proc.stderr)}`;
+        expect(proc.exitCode).not.toBe(0);
+        expect(out).toContain(`Invariant ${params.expectedInvariant} is violated`);
+      };
+
+      try {
+        // P0-1 probe: deleting shadowAppliedLsn >= finalLsn on planned cutover must violate NoSplitBrainAndZeroCommittedLoss
+        runAdversarialProbe({
+          tag: "p0-1-cutover-lsn-guard",
+          model: "StorageCutoverFencing",
+          transform: (src) =>
+            src.replace(
+              "CutoverKeylessPromoteShadow ==\n  /\\ phase = \"CUTOVER_INTENT\"\n  /\\ shadowHealth = \"ALIVE\"\n  /\\ shadowAppliedLsn >= finalLsn",
+              "CutoverKeylessPromoteShadow ==\n  /\\ phase = \"CUTOVER_INTENT\"\n  /\\ shadowHealth = \"ALIVE\"",
+            ),
+          expectedInvariant: "NoSplitBrainAndZeroCommittedLoss",
+        });
+
+        // P0-2 probe: failing to advance attempt + 1 on 404/premature-terminal must collide with registeredAttempts tombstone
+        runAdversarialProbe({
+          tag: "p0-2-attempt-tombstone",
+          model: "PoolRotationQuota",
+          transform: (src) =>
+            src.replace(
+              "ColdAdoptBoundary1NotFound404 ==\n  /\\ scenario = \"COLD_ADOPT_AND_ARCHIVE\"\n  /\\ slotState = \"SPAWNING\"\n  /\\ coldOutcome = \"HTTP_404\"\n  /\\ attempt < MaxAttempt\n  /\\ registeredAttempts' = registeredAttempts \\cup {attempt}\n  /\\ reservationHeld' = TRUE\n  /\\ attempt' = attempt + 1",
+              "ColdAdoptBoundary1NotFound404 ==\n  /\\ scenario = \"COLD_ADOPT_AND_ARCHIVE\"\n  /\\ slotState = \"SPAWNING\"\n  /\\ coldOutcome = \"HTTP_404\"\n  /\\ attempt < MaxAttempt\n  /\\ registeredAttempts' = registeredAttempts \\cup {attempt}\n  /\\ reservationHeld' = TRUE\n  /\\ attempt' = attempt",
+            ),
+          expectedInvariant: "NoLeaseIdTombstoneAndReentrantArchive",
+        });
+
+        // P1-1 probe: ungated EXIT/INT/TERM trap after mkdir rc != 0 tearing down winner's .lock.guard must violate NoActiveLeaseOrExpiresRollback
+        runAdversarialProbe({
+          tag: "p1-1-ungated-exit-trap",
+          model: "PoolRotationQuota",
+          transform: (src) =>
+            src.replace(
+              "  /\\ guardExists' = IF guardHeld[actor] THEN FALSE ELSE guardExists\n  /\\ guardOwner' = IF guardHeld[actor] THEN \"NONE\" ELSE guardOwner",
+              "  /\\ guardExists' = FALSE\n  /\\ guardOwner' = \"NONE\"",
+            ),
+          expectedInvariant: "NoActiveLeaseOrExpiresRollback",
+        });
+
+        // P1-2 probe: omitting verifyLeaseValid Fail-Closed gate in DUAL_LANE_QUOTA must violate DualLaneQuotaConservation
+        runAdversarialProbe({
+          tag: "p1-2-verify-lease-fail-closed",
+          model: "PoolRotationQuota",
+          transform: (src) =>
+            src.replace(
+              "  ELSE /\\ verifyLeaseValid\n       /\\ VerifyStdTotal < VerifyStdCap",
+              "  ELSE /\\ TRUE\n       /\\ VerifyStdTotal < VerifyStdCap",
+            ),
+          expectedInvariant: "DualLaneQuotaConservation",
+        });
+      } finally {
+        rmSync(workDir, { recursive: true, force: true });
       }
     },
     90_000,
@@ -603,6 +723,13 @@ describe("Gate 0-F: TLA+ formal statecharts, 6/6 mutation kills, TestClock rotat
             [endMs + 60_000],
           );
           expect(() => poolReleaseArchive({ leaseId: "lease-old" }, endMs)).toThrow(/taken over/);
+
+          // Verify EVICTING slot also resists passiveDiscoveryWrite resurrection to HOT_IDLE
+          db.run(
+            "INSERT INTO pool_slots (slot_id, agent_id, state, quota_lane, updated_at_ms) VALUES ('slot-evict-1', 'bc-evict-1', 'EVICTING', 'standard', ?)",
+            [endMs],
+          );
+          expect(passiveDiscoveryWrite("slot-evict-1", endMs)).toBe("EVICTING");
 
           return {
             finalEpoch: actualPromotedEpoch,

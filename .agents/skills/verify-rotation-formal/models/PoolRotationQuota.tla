@@ -14,18 +14,20 @@ CONSTANTS
   MutReleaseExpiresOutsideGuard
 
 GuardActors == {"RENEW", "RELEASE", "ACQUIRE"}
+QuotaCallers == {"PROD_STD", "PROD_STO", "VERIFY"}
+MaxAttempt == 3
 
 VARIABLES
   scenario,
   \* --- Scenario 1: Dual-lane quota & lock hierarchy ---
-  lockOrderState,
-  lockOrderInverted,
-  lockHeldAcrossIo,
+  outerFlockOwner,
+  innerSqliteOwner,
   verifyLeaseValid,
+  expiredVerifyProbePending,
+  frozenBlockedProbeTested,
   prodStdLeased,
   prodStdWarm,
   prodStdFrozen,
-  prodStdDraining,
   prodStoActive,
   prodStoDraining,
   prodRotPhase,
@@ -45,6 +47,7 @@ VARIABLES
   registeredAttempts,
   tombstoneCollision,
   slotState,
+  leaseCommitted,
   leaseActive,
   leaseTtlPassed,
   archiveInterrupted,
@@ -58,6 +61,7 @@ VARIABLES
   guardExists,
   guardOwner,
   guardHeld,
+  actorStep,
   remoteLockPresent,
   isSprintAnchor,
   remoteExpires,
@@ -68,14 +72,14 @@ VARIABLES
 
 vars == <<
   scenario,
-  lockOrderState,
-  lockOrderInverted,
-  lockHeldAcrossIo,
+  outerFlockOwner,
+  innerSqliteOwner,
   verifyLeaseValid,
+  expiredVerifyProbePending,
+  frozenBlockedProbeTested,
   prodStdLeased,
   prodStdWarm,
   prodStdFrozen,
-  prodStdDraining,
   prodStoActive,
   prodStoDraining,
   prodRotPhase,
@@ -94,6 +98,7 @@ vars == <<
   registeredAttempts,
   tombstoneCollision,
   slotState,
+  leaseCommitted,
   leaseActive,
   leaseTtlPassed,
   archiveInterrupted,
@@ -106,6 +111,7 @@ vars == <<
   guardExists,
   guardOwner,
   guardHeld,
+  actorStep,
   remoteLockPresent,
   isSprintAnchor,
   remoteExpires,
@@ -116,8 +122,9 @@ vars == <<
 >>
 
 quotaVars == <<
-  lockOrderState, lockOrderInverted, lockHeldAcrossIo, verifyLeaseValid,
-  prodStdLeased, prodStdWarm, prodStdFrozen, prodStdDraining,
+  outerFlockOwner, innerSqliteOwner, verifyLeaseValid,
+  expiredVerifyProbePending, frozenBlockedProbeTested,
+  prodStdLeased, prodStdWarm, prodStdFrozen,
   prodStoActive, prodStoDraining, prodRotPhase, prodRotated,
   verifyStdActive, verifyStoActive, verifyStoDraining, verifyRotPhase, verifyRotated
 >>
@@ -125,18 +132,24 @@ quotaVars == <<
 adoptVars == <<
   apiKeyAvailable, testedKeylessPrecheck, attempt, reservationHeld, coldOutcome,
   prematureUnarchived, registeredAttempts, tombstoneCollision, slotState,
-  leaseActive, leaseTtlPassed, archiveInterrupted, reapDroppedArchiving,
+  leaseCommitted, leaseActive, leaseTtlPassed, archiveInterrupted, reapDroppedArchiving,
   fakeGreenZeroArchive, keylessLockDeleted, archivedCount, everDraining, cloudArchived
 >>
 
 guardVars == <<
-  guardExists, guardOwner, guardHeld, remoteLockPresent, isSprintAnchor,
+  guardExists, guardOwner, guardHeld, actorStep, remoteLockPresent, isSprintAnchor,
+  remoteExpires, highWaterExpires, activeLeaseMinExpires,
+  releaseStage, releaseKeepWarmExpires
+>>
+
+guardVarsWithoutLock == <<
+  guardExists, guardOwner, guardHeld, actorStep, isSprintAnchor,
   remoteExpires, highWaterExpires, activeLeaseMinExpires,
   releaseStage, releaseKeepWarmExpires
 >>
 
 BOther == IF verifyLeaseValid THEN BVerify ELSE 0
-ProdStdTotal == prodStdLeased + prodStdWarm + prodStdDraining
+ProdStdTotal == prodStdLeased + prodStdWarm
 ProdStoTotal == prodStoActive + prodStoDraining
 ProdActiveTotal == ProdStdTotal + ProdStoTotal
 VerifyStdTotal == verifyStdActive
@@ -147,20 +160,73 @@ ActiveCloudVms == ProdActiveTotal + VerifyActiveTotal
 Max2(a, b) == IF a >= b THEN a ELSE b
 
 ActorEligibleForGuard(actor) ==
-  /\ (actor = "RELEASE" => releaseStage \in {"IDLE", "CLEANING_WORKSPACE"})
+  /\ (actor = "RELEASE" =>
+        IF MutReleaseExpiresOutsideGuard
+        THEN releaseStage = "IDLE"
+        ELSE releaseStage \in {"IDLE", "CLEANING_WORKSPACE"})
   /\ (actor = "ACQUIRE" => (~remoteLockPresent /\ releaseStage = "CLEANING_WORKSPACE"))
   /\ (actor = "RENEW" => (releaseStage # "DONE" /\ remoteExpires < 25))
 
+TypeOK ==
+  /\ scenario \in {"DUAL_LANE_QUOTA", "COLD_ADOPT_AND_ARCHIVE", "LOCK_GUARD_CONCURRENCY"}
+  /\ outerFlockOwner \in ({"NONE"} \cup QuotaCallers)
+  /\ innerSqliteOwner \in ({"NONE"} \cup QuotaCallers)
+  /\ verifyLeaseValid \in BOOLEAN
+  /\ expiredVerifyProbePending \in BOOLEAN
+  /\ frozenBlockedProbeTested \in BOOLEAN
+  /\ prodStdLeased \in 0..ProdStdBase
+  /\ prodStdWarm \in 0..1
+  /\ prodStdFrozen \in 0..1
+  /\ prodStoActive \in 0..ProdStoCap
+  /\ prodStoDraining \in 0..1
+  /\ prodRotPhase \in {"ACTIVE", "SPAWNING_NEXT", "WARMING_UP", "CUTOVER_INTENT", "DRAINING_OLD", "ARCHIVED"}
+  /\ prodRotated \in BOOLEAN
+  /\ verifyStdActive \in 0..VerifyStdCap
+  /\ verifyStoActive \in 0..VerifyStoCap
+  /\ verifyStoDraining \in 0..1
+  /\ verifyRotPhase \in {"ACTIVE", "SPAWNING_NEXT", "WARMING_UP", "CUTOVER_INTENT", "DRAINING_OLD", "ARCHIVED"}
+  /\ verifyRotated \in BOOLEAN
+  /\ apiKeyAvailable \in BOOLEAN
+  /\ testedKeylessPrecheck \in BOOLEAN
+  /\ attempt \in 1..MaxAttempt
+  /\ reservationHeld \in BOOLEAN
+  /\ coldOutcome \in {"NONE", "HTTP_404", "PREMATURE_TERMINAL", "ACTIVE_HOLDING", "READY_FOR_LOCK"}
+  /\ prematureUnarchived \in BOOLEAN
+  /\ registeredAttempts \subseteq (1..MaxAttempt)
+  /\ tombstoneCollision \in BOOLEAN
+  /\ slotState \in {"SPAWNING", "LEASED", "HOT_IDLE", "ARCHIVING", "ARCHIVE_PENDING", "EVICTING", "ARCHIVED"}
+  /\ leaseCommitted \in BOOLEAN
+  /\ leaseActive \in BOOLEAN
+  /\ leaseTtlPassed \in BOOLEAN
+  /\ archiveInterrupted \in BOOLEAN
+  /\ reapDroppedArchiving \in BOOLEAN
+  /\ fakeGreenZeroArchive \in BOOLEAN
+  /\ keylessLockDeleted \in BOOLEAN
+  /\ archivedCount \in 0..1
+  /\ everDraining \in BOOLEAN
+  /\ cloudArchived \in BOOLEAN
+  /\ guardExists \in BOOLEAN
+  /\ guardOwner \in ({"NONE", "STALE_DEAD"} \cup GuardActors)
+  /\ guardHeld \in [GuardActors -> BOOLEAN]
+  /\ actorStep \in [GuardActors -> {"IDLE", "SAW_STALE", "READY_MKDIR", "IN_CS", "MKDIR_FAILED"}]
+  /\ remoteLockPresent \in BOOLEAN
+  /\ isSprintAnchor \in BOOLEAN
+  /\ remoteExpires \in 0..30
+  /\ highWaterExpires \in 0..30
+  /\ activeLeaseMinExpires \in 0..30
+  /\ releaseStage \in {"IDLE", "CLEANING_WORKSPACE", "DONE"}
+  /\ releaseKeepWarmExpires \in 0..30
+
 Init ==
   \/ /\ scenario = "DUAL_LANE_QUOTA"
-     /\ lockOrderState = "UNLOCKED"
-     /\ lockOrderInverted = FALSE
-     /\ lockHeldAcrossIo = FALSE
+     /\ outerFlockOwner = "NONE"
+     /\ innerSqliteOwner = "NONE"
      /\ verifyLeaseValid = TRUE
+     /\ expiredVerifyProbePending = FALSE
+     /\ frozenBlockedProbeTested = FALSE
      /\ prodStdLeased = 9
      /\ prodStdWarm = 1
      /\ prodStdFrozen = 1
-     /\ prodStdDraining = 0
      /\ prodStoActive = 2
      /\ prodStoDraining = 0
      /\ prodRotPhase = "ACTIVE"
@@ -179,6 +245,7 @@ Init ==
      /\ registeredAttempts = {}
      /\ tombstoneCollision = FALSE
      /\ slotState = "LEASED"
+     /\ leaseCommitted = TRUE
      /\ leaseActive = TRUE
      /\ leaseTtlPassed = FALSE
      /\ archiveInterrupted = FALSE
@@ -191,6 +258,7 @@ Init ==
      /\ guardExists = FALSE
      /\ guardOwner = "NONE"
      /\ guardHeld = [p \in GuardActors |-> FALSE]
+     /\ actorStep = [p \in GuardActors |-> "IDLE"]
      /\ remoteLockPresent = TRUE
      /\ isSprintAnchor = FALSE
      /\ remoteExpires = 20
@@ -199,14 +267,14 @@ Init ==
      /\ releaseStage = "IDLE"
      /\ releaseKeepWarmExpires = 0
   \/ /\ scenario = "COLD_ADOPT_AND_ARCHIVE"
-     /\ lockOrderState = "UNLOCKED"
-     /\ lockOrderInverted = FALSE
-     /\ lockHeldAcrossIo = FALSE
+     /\ outerFlockOwner = "NONE"
+     /\ innerSqliteOwner = "NONE"
      /\ verifyLeaseValid = FALSE
+     /\ expiredVerifyProbePending = FALSE
+     /\ frozenBlockedProbeTested = TRUE
      /\ prodStdLeased = 0
      /\ prodStdWarm = 0
      /\ prodStdFrozen = 0
-     /\ prodStdDraining = 0
      /\ prodStoActive = 0
      /\ prodStoDraining = 0
      /\ prodRotPhase = "ARCHIVED"
@@ -225,6 +293,7 @@ Init ==
      /\ registeredAttempts = {}
      /\ tombstoneCollision = FALSE
      /\ slotState = "SPAWNING"
+     /\ leaseCommitted = FALSE
      /\ leaseActive = FALSE
      /\ leaseTtlPassed = FALSE
      /\ archiveInterrupted = FALSE
@@ -237,6 +306,7 @@ Init ==
      /\ guardExists = FALSE
      /\ guardOwner = "NONE"
      /\ guardHeld = [p \in GuardActors |-> FALSE]
+     /\ actorStep = [p \in GuardActors |-> "IDLE"]
      /\ remoteLockPresent = FALSE
      /\ isSprintAnchor = FALSE
      /\ remoteExpires = 20
@@ -245,14 +315,14 @@ Init ==
      /\ releaseStage = "IDLE"
      /\ releaseKeepWarmExpires = 0
   \/ /\ scenario = "LOCK_GUARD_CONCURRENCY"
-     /\ lockOrderState = "UNLOCKED"
-     /\ lockOrderInverted = FALSE
-     /\ lockHeldAcrossIo = FALSE
+     /\ outerFlockOwner = "NONE"
+     /\ innerSqliteOwner = "NONE"
      /\ verifyLeaseValid = FALSE
+     /\ expiredVerifyProbePending = FALSE
+     /\ frozenBlockedProbeTested = TRUE
      /\ prodStdLeased = 0
      /\ prodStdWarm = 0
      /\ prodStdFrozen = 0
-     /\ prodStdDraining = 0
      /\ prodStoActive = 0
      /\ prodStoDraining = 0
      /\ prodRotPhase = "ARCHIVED"
@@ -271,6 +341,7 @@ Init ==
      /\ registeredAttempts = {}
      /\ tombstoneCollision = FALSE
      /\ slotState = "LEASED"
+     /\ leaseCommitted = TRUE
      /\ leaseActive = TRUE
      /\ leaseTtlPassed = FALSE
      /\ archiveInterrupted = FALSE
@@ -283,6 +354,7 @@ Init ==
      /\ guardExists \in {FALSE, TRUE}
      /\ guardOwner = IF guardExists THEN "STALE_DEAD" ELSE "NONE"
      /\ guardHeld = [p \in GuardActors |-> FALSE]
+     /\ actorStep = [p \in GuardActors |-> "IDLE"]
      /\ remoteLockPresent = TRUE
      /\ isSprintAnchor \in {FALSE, TRUE}
      /\ remoteExpires = 20
@@ -312,41 +384,66 @@ VerifyAdmitted ==
        /\ VerifyStoTotal < VerifyStoCap
        /\ VerifyActiveTotal + 2 <= BVerify
 
-AcquireOuterFlock ==
+FrozenWakeAdmitted ==
+  /\ prodStdFrozen > 0
+  /\ ProdStdTotal < ProdStdBase - BOther
+  /\ ProdActiveTotal < HostHardCap - BOther
+
+QuotaCallerHasWork(caller) ==
+  \/ (caller = "PROD_STD" /\ (
+        prodStdWarm > 0
+        \/ FrozenWakeAdmitted
+        \/ (prodStdFrozen > 0 /\ prodStdWarm = 0 /\ ~FrozenWakeAdmitted /\ ~frozenBlockedProbeTested)))
+  \/ (caller = "PROD_STO" /\ prodRotPhase = "ACTIVE")
+  \/ (caller = "VERIFY" /\ (verifyRotPhase = "ACTIVE" \/ expiredVerifyProbePending))
+
+AcquireOuterFlock(caller) ==
   /\ scenario = "DUAL_LANE_QUOTA"
-  /\ (prodStdWarm > 0 \/ prodRotPhase = "ACTIVE" \/ verifyRotPhase = "ACTIVE")
-  /\ lockOrderState = "UNLOCKED"
-  /\ lockOrderState' = "OUTER_FLOCK"
+  /\ outerFlockOwner = "NONE"
+  /\ innerSqliteOwner = "NONE"
+  /\ QuotaCallerHasWork(caller)
+  /\ outerFlockOwner' = caller
   /\ UNCHANGED <<
-       scenario, lockOrderInverted, lockHeldAcrossIo, verifyLeaseValid,
-       prodStdLeased, prodStdWarm, prodStdFrozen, prodStdDraining,
+       scenario, innerSqliteOwner, verifyLeaseValid,
+       expiredVerifyProbePending, frozenBlockedProbeTested,
+       prodStdLeased, prodStdWarm, prodStdFrozen,
        prodStoActive, prodStoDraining, prodRotPhase, prodRotated,
        verifyStdActive, verifyStoActive, verifyStoDraining, verifyRotPhase,
        verifyRotated, adoptVars, guardVars
      >>
 
-EnterInnerSqliteImmediate ==
+EnterInnerSqliteImmediate(caller) ==
   /\ scenario = "DUAL_LANE_QUOTA"
-  /\ lockOrderState = "OUTER_FLOCK"
-  /\ lockOrderState' = "OUTER_FLOCK_INNER_SQLITE"
+  /\ outerFlockOwner = caller
+  /\ innerSqliteOwner = "NONE"
+  /\ innerSqliteOwner' = caller
   /\ UNCHANGED <<
-       scenario, lockOrderInverted, lockHeldAcrossIo, verifyLeaseValid,
-       prodStdLeased, prodStdWarm, prodStdFrozen, prodStdDraining,
+       scenario, outerFlockOwner, verifyLeaseValid,
+       expiredVerifyProbePending, frozenBlockedProbeTested,
+       prodStdLeased, prodStdWarm, prodStdFrozen,
        prodStoActive, prodStoDraining, prodRotPhase, prodRotated,
        verifyStdActive, verifyStoActive, verifyStoDraining, verifyRotPhase,
        verifyRotated, adoptVars, guardVars
      >>
 
+\* Releases <1ms outer flock + inner SQLite immediately when an admission check is denied
+\* (e.g., standard FROZEN wake blocked at 10/10 cap, expired LEASE_ID Fail-Closed, or M1 deadlock).
 ReleaseQuotaLocksImmediate ==
   /\ scenario = "DUAL_LANE_QUOTA"
-  /\ lockOrderState = "OUTER_FLOCK_INNER_SQLITE"
-  /\ prodStdWarm = 0
-  /\ ~(prodRotPhase = "ACTIVE" /\ ProdStorageAdmitted)
-  /\ ~(verifyRotPhase = "ACTIVE" /\ VerifyAdmitted)
-  /\ lockOrderState' = "UNLOCKED"
+  /\ innerSqliteOwner # "NONE"
+  /\ outerFlockOwner = innerSqliteOwner
+  /\ (innerSqliteOwner = "PROD_STD" => (prodStdWarm = 0 /\ ~FrozenWakeAdmitted))
+  /\ (innerSqliteOwner = "PROD_STO" => ~(prodRotPhase = "ACTIVE" /\ ProdStorageAdmitted))
+  /\ (innerSqliteOwner = "VERIFY" => ~((verifyRotPhase = "ACTIVE" \/ expiredVerifyProbePending) /\ VerifyAdmitted))
+  /\ frozenBlockedProbeTested' =
+       IF innerSqliteOwner = "PROD_STD" THEN TRUE ELSE frozenBlockedProbeTested
+  /\ expiredVerifyProbePending' =
+       IF innerSqliteOwner = "VERIFY" THEN FALSE ELSE expiredVerifyProbePending
+  /\ innerSqliteOwner' = "NONE"
+  /\ outerFlockOwner' = "NONE"
   /\ UNCHANGED <<
-       scenario, lockOrderInverted, lockHeldAcrossIo, verifyLeaseValid,
-       prodStdLeased, prodStdWarm, prodStdFrozen, prodStdDraining,
+       scenario, verifyLeaseValid,
+       prodStdLeased, prodStdWarm, prodStdFrozen,
        prodStoActive, prodStoDraining, prodRotPhase, prodRotated,
        verifyStdActive, verifyStoActive, verifyStoDraining, verifyRotPhase,
        verifyRotated, adoptVars, guardVars
@@ -355,14 +452,16 @@ ReleaseQuotaLocksImmediate ==
 \* Stage-A online warm claim (IDLE_WARM | HOT_IDLE -> LEASED) has Delta = 0; succeeds even at full cap
 ClaimOnlineWarmStdSlotDeltaZero ==
   /\ scenario = "DUAL_LANE_QUOTA"
-  /\ lockOrderState = "OUTER_FLOCK_INNER_SQLITE"
+  /\ outerFlockOwner = "PROD_STD"
+  /\ innerSqliteOwner = "PROD_STD"
   /\ prodStdWarm > 0
   /\ prodStdWarm' = prodStdWarm - 1
   /\ prodStdLeased' = prodStdLeased + 1
-  /\ lockOrderState' = "UNLOCKED"
+  /\ innerSqliteOwner' = "NONE"
+  /\ outerFlockOwner' = "NONE"
   /\ UNCHANGED <<
-       scenario, lockOrderInverted, lockHeldAcrossIo, verifyLeaseValid,
-       prodStdFrozen, prodStdDraining, prodStoActive, prodStoDraining,
+       scenario, verifyLeaseValid, expiredVerifyProbePending, frozenBlockedProbeTested,
+       prodStdFrozen, prodStoActive, prodStoDraining,
        prodRotPhase, prodRotated, verifyStdActive, verifyStoActive,
        verifyStoDraining, verifyRotPhase, verifyRotated, adoptVars, guardVars
      >>
@@ -370,38 +469,41 @@ ClaimOnlineWarmStdSlotDeltaZero ==
 \* Stage-B FROZEN -> LEASED wake has Delta = +1 and is strictly gated by standard lane cap
 WakeFrozenStdSlotGated ==
   /\ scenario = "DUAL_LANE_QUOTA"
-  /\ lockOrderState = "OUTER_FLOCK_INNER_SQLITE"
-  /\ prodStdFrozen > 0
-  /\ ProdStdTotal < ProdStdBase - BOther
-  /\ ProdActiveTotal < HostHardCap - BOther
+  /\ outerFlockOwner = "PROD_STD"
+  /\ innerSqliteOwner = "PROD_STD"
+  /\ FrozenWakeAdmitted
   /\ prodStdFrozen' = prodStdFrozen - 1
   /\ prodStdLeased' = prodStdLeased + 1
-  /\ lockOrderState' = "UNLOCKED"
+  /\ innerSqliteOwner' = "NONE"
+  /\ outerFlockOwner' = "NONE"
   /\ UNCHANGED <<
-       scenario, lockOrderInverted, lockHeldAcrossIo, verifyLeaseValid,
-       prodStdWarm, prodStdDraining, prodStoActive, prodStoDraining,
+       scenario, verifyLeaseValid, expiredVerifyProbePending, frozenBlockedProbeTested,
+       prodStdWarm, prodStoActive, prodStoDraining,
        prodRotPhase, prodRotated, verifyStdActive, verifyStoActive,
        verifyStoDraining, verifyRotPhase, verifyRotated, adoptVars, guardVars
      >>
 
 ProdSpawnNextStorage ==
   /\ scenario = "DUAL_LANE_QUOTA"
-  /\ lockOrderState = "OUTER_FLOCK_INNER_SQLITE"
+  /\ outerFlockOwner = "PROD_STO"
+  /\ innerSqliteOwner = "PROD_STO"
   /\ prodRotPhase = "ACTIVE"
   /\ ProdStorageAdmitted
   /\ prodStoActive' = prodStoActive + 1
   /\ prodRotPhase' = "SPAWNING_NEXT"
-  /\ lockOrderState' = "UNLOCKED"
+  /\ innerSqliteOwner' = "NONE"
+  /\ outerFlockOwner' = "NONE"
   /\ UNCHANGED <<
-       scenario, lockOrderInverted, lockHeldAcrossIo, verifyLeaseValid,
-       prodStdLeased, prodStdWarm, prodStdFrozen, prodStdDraining,
+       scenario, verifyLeaseValid, expiredVerifyProbePending, frozenBlockedProbeTested,
+       prodStdLeased, prodStdWarm, prodStdFrozen,
        prodStoDraining, prodRotated, verifyStdActive, verifyStoActive,
        verifyStoDraining, verifyRotPhase, verifyRotated, adoptVars, guardVars
      >>
 
 ProdAdvanceWarmAndCutover ==
   /\ scenario = "DUAL_LANE_QUOTA"
-  /\ lockOrderState = "UNLOCKED"
+  /\ outerFlockOwner # "PROD_STO"
+  /\ innerSqliteOwner # "PROD_STO"
   /\ prodRotPhase \in {"SPAWNING_NEXT", "WARMING_UP", "CUTOVER_INTENT"}
   /\ prodRotPhase' =
        IF prodRotPhase = "SPAWNING_NEXT" THEN "WARMING_UP"
@@ -410,46 +512,53 @@ ProdAdvanceWarmAndCutover ==
   /\ prodStoActive' = IF prodRotPhase = "CUTOVER_INTENT" THEN prodStoActive - 1 ELSE prodStoActive
   /\ prodStoDraining' = IF prodRotPhase = "CUTOVER_INTENT" THEN prodStoDraining + 1 ELSE prodStoDraining
   /\ UNCHANGED <<
-       scenario, lockOrderState, lockOrderInverted, lockHeldAcrossIo,
+       scenario, outerFlockOwner, innerSqliteOwner,
+       expiredVerifyProbePending, frozenBlockedProbeTested,
        verifyLeaseValid, prodStdLeased, prodStdWarm, prodStdFrozen,
-       prodStdDraining, prodRotated, verifyStdActive, verifyStoActive,
+       prodRotated, verifyStdActive, verifyStoActive,
        verifyStoDraining, verifyRotPhase, verifyRotated, adoptVars, guardVars
      >>
 
 ProdArchiveDrainingStorage ==
   /\ scenario = "DUAL_LANE_QUOTA"
-  /\ lockOrderState = "UNLOCKED"
+  /\ outerFlockOwner # "PROD_STO"
+  /\ innerSqliteOwner # "PROD_STO"
   /\ prodRotPhase = "DRAINING_OLD"
   /\ prodStoDraining > 0
   /\ prodStoDraining' = prodStoDraining - 1
   /\ prodRotPhase' = "ARCHIVED"
   /\ prodRotated' = TRUE
   /\ UNCHANGED <<
-       scenario, lockOrderState, lockOrderInverted, lockHeldAcrossIo,
+       scenario, outerFlockOwner, innerSqliteOwner,
+       expiredVerifyProbePending, frozenBlockedProbeTested,
        verifyLeaseValid, prodStdLeased, prodStdWarm, prodStdFrozen,
-       prodStdDraining, prodStoActive, verifyStdActive, verifyStoActive,
+       prodStoActive, verifyStdActive, verifyStoActive,
        verifyStoDraining, verifyRotPhase, verifyRotated, adoptVars, guardVars
      >>
 
 VerifySpawnNextBothLanes ==
   /\ scenario = "DUAL_LANE_QUOTA"
-  /\ lockOrderState = "OUTER_FLOCK_INNER_SQLITE"
-  /\ verifyRotPhase = "ACTIVE"
+  /\ outerFlockOwner = "VERIFY"
+  /\ innerSqliteOwner = "VERIFY"
+  /\ (verifyRotPhase = "ACTIVE" \/ expiredVerifyProbePending)
   /\ VerifyAdmitted
   /\ verifyStdActive' = verifyStdActive + 1
   /\ verifyStoActive' = verifyStoActive + 1
-  /\ verifyRotPhase' = "SPAWNING_NEXT"
-  /\ lockOrderState' = "UNLOCKED"
+  /\ verifyRotPhase' = IF verifyRotPhase = "ACTIVE" THEN "SPAWNING_NEXT" ELSE verifyRotPhase
+  /\ expiredVerifyProbePending' = FALSE
+  /\ innerSqliteOwner' = "NONE"
+  /\ outerFlockOwner' = "NONE"
   /\ UNCHANGED <<
-       scenario, lockOrderInverted, lockHeldAcrossIo, verifyLeaseValid,
-       prodStdLeased, prodStdWarm, prodStdFrozen, prodStdDraining,
+       scenario, verifyLeaseValid, frozenBlockedProbeTested,
+       prodStdLeased, prodStdWarm, prodStdFrozen,
        prodStoActive, prodStoDraining, prodRotPhase, prodRotated,
        verifyStoDraining, verifyRotated, adoptVars, guardVars
      >>
 
 VerifyAdvanceAndArchive ==
   /\ scenario = "DUAL_LANE_QUOTA"
-  /\ lockOrderState = "UNLOCKED"
+  /\ outerFlockOwner # "VERIFY"
+  /\ innerSqliteOwner # "VERIFY"
   /\ verifyRotPhase \in {"SPAWNING_NEXT", "WARMING_UP", "CUTOVER_INTENT", "DRAINING_OLD"}
   /\ IF verifyRotPhase = "SPAWNING_NEXT"
      THEN /\ verifyRotPhase' = "WARMING_UP"
@@ -468,51 +577,81 @@ VerifyAdvanceAndArchive ==
           /\ verifyRotated' = TRUE
           /\ UNCHANGED <<verifyStoActive>>
   /\ UNCHANGED <<
-       scenario, lockOrderState, lockOrderInverted, lockHeldAcrossIo,
+       scenario, outerFlockOwner, innerSqliteOwner,
+       expiredVerifyProbePending, frozenBlockedProbeTested,
        verifyLeaseValid, prodStdLeased, prodStdWarm, prodStdFrozen,
-       prodStdDraining, prodStoActive, prodStoDraining, prodRotPhase,
+       prodStoActive, prodStoDraining, prodRotPhase,
        prodRotated, adoptVars, guardVars
+     >>
+
+\* Once isolated verification group finishes rotating, its host LEASE_ID closes/expires:
+\* B_other drops from 8 to 0 (unblocking WakeFrozenStdSlotGated on Prod) and arms a post-expiry
+\* Fail-Closed probe verifying ~verifyLeaseValid rejects any further Verify spawn with 0 active VMs.
+VerifyExpireHostQuotaLease ==
+  /\ scenario = "DUAL_LANE_QUOTA"
+  /\ outerFlockOwner = "NONE"
+  /\ innerSqliteOwner = "NONE"
+  /\ verifyRotated
+  /\ verifyRotPhase = "ARCHIVED"
+  /\ verifyLeaseValid
+  /\ verifyLeaseValid' = FALSE
+  /\ verifyStdActive' = 0
+  /\ verifyStoActive' = 0
+  /\ verifyStoDraining' = 0
+  /\ expiredVerifyProbePending' = TRUE
+  /\ UNCHANGED <<
+       scenario, outerFlockOwner, innerSqliteOwner, frozenBlockedProbeTested,
+       prodStdLeased, prodStdWarm, prodStdFrozen, prodStoActive, prodStoDraining,
+       prodRotPhase, prodRotated, verifyRotPhase, verifyRotated, adoptVars, guardVars
      >>
 
 QuotaStutter ==
   /\ scenario = "DUAL_LANE_QUOTA"
-  /\ (prodRotated /\ verifyRotated) \/ MutMergeLanesDoubleDeduct
-  /\ lockOrderState = "UNLOCKED"
+  /\ outerFlockOwner = "NONE"
+  /\ innerSqliteOwner = "NONE"
+  /\ (
+       (prodRotated /\ verifyRotated /\ ~verifyLeaseValid /\ ~expiredVerifyProbePending /\ prodStdFrozen = 0)
+       \/ MutMergeLanesDoubleDeduct
+     )
   /\ UNCHANGED vars
 
 \* =========================================================================
 \* Scenario 2 Actions: 4-boundary cold adoption, pre-key check & reentrant archive
 \* =========================================================================
 
-\* Boundary 1: 404 / dispatching-unknown cleans reservation and advances attempt + 1
+\* Boundary 1: 404 / dispatching-unknown tombstones consumed attempt, cleans reservation, and advances attempt + 1
 ColdAdoptBoundary1NotFound404 ==
   /\ scenario = "COLD_ADOPT_AND_ARCHIVE"
   /\ slotState = "SPAWNING"
   /\ coldOutcome = "HTTP_404"
+  /\ attempt < MaxAttempt
+  /\ registeredAttempts' = registeredAttempts \cup {attempt}
   /\ reservationHeld' = TRUE
   /\ attempt' = attempt + 1
   /\ coldOutcome' = "ACTIVE_HOLDING"
   /\ UNCHANGED <<
        scenario, quotaVars, apiKeyAvailable, testedKeylessPrecheck,
-       prematureUnarchived, registeredAttempts, tombstoneCollision,
-       slotState, leaseActive, leaseTtlPassed, archiveInterrupted,
+       prematureUnarchived, tombstoneCollision, slotState,
+       leaseCommitted, leaseActive, leaseTtlPassed, archiveInterrupted,
        reapDroppedArchiving, fakeGreenZeroArchive, keylessLockDeleted,
        archivedCount, everDraining, cloudArchived, guardVars
      >>
 
-\* Boundary 2: premature non-lock-holding terminal archives first, then advances attempt + 1
+\* Boundary 2: premature non-lock-holding terminal archives first, tombstones attempt, then advances attempt + 1
 ColdAdoptBoundary2PrematureTerminal ==
   /\ scenario = "COLD_ADOPT_AND_ARCHIVE"
   /\ slotState = "SPAWNING"
   /\ coldOutcome = "PREMATURE_TERMINAL"
   /\ apiKeyAvailable
+  /\ attempt < MaxAttempt
   /\ prematureUnarchived' = FALSE
+  /\ registeredAttempts' = registeredAttempts \cup {attempt}
   /\ reservationHeld' = TRUE
   /\ attempt' = attempt + 1
   /\ coldOutcome' = "ACTIVE_HOLDING"
   /\ UNCHANGED <<
        scenario, quotaVars, apiKeyAvailable, testedKeylessPrecheck,
-       registeredAttempts, tombstoneCollision, slotState, leaseActive,
+       tombstoneCollision, slotState, leaseCommitted, leaseActive,
        leaseTtlPassed, archiveInterrupted, reapDroppedArchiving,
        fakeGreenZeroArchive, keylessLockDeleted, archivedCount,
        everDraining, cloudArchived, guardVars
@@ -523,11 +662,12 @@ ColdAdoptBoundary3WaitReady ==
   /\ scenario = "COLD_ADOPT_AND_ARCHIVE"
   /\ slotState = "SPAWNING"
   /\ coldOutcome = "ACTIVE_HOLDING"
+  /\ tombstoneCollision' = (tombstoneCollision \/ (attempt \in registeredAttempts))
   /\ coldOutcome' = "READY_FOR_LOCK"
   /\ UNCHANGED <<
        scenario, quotaVars, apiKeyAvailable, testedKeylessPrecheck,
        attempt, reservationHeld, prematureUnarchived, registeredAttempts,
-       tombstoneCollision, slotState, leaseActive, leaseTtlPassed,
+       slotState, leaseCommitted, leaseActive, leaseTtlPassed,
        archiveInterrupted, reapDroppedArchiving, fakeGreenZeroArchive,
        keylessLockDeleted, archivedCount, everDraining, cloudArchived, guardVars
      >>
@@ -537,27 +677,29 @@ ColdAdoptBoundary4LockRemoteThenCommit ==
   /\ scenario = "COLD_ADOPT_AND_ARCHIVE"
   /\ slotState = "SPAWNING"
   /\ coldOutcome = "READY_FOR_LOCK"
-  /\ tombstoneCollision' = (attempt \in registeredAttempts)
+  /\ tombstoneCollision' = (tombstoneCollision \/ (attempt \in registeredAttempts))
   /\ registeredAttempts' = registeredAttempts \cup {attempt}
   /\ remoteLockPresent' = TRUE
   /\ reservationHeld' = FALSE
   /\ slotState' = "LEASED"
+  /\ leaseCommitted' = TRUE
   /\ leaseActive' = TRUE
   /\ coldOutcome' = "NONE"
   /\ UNCHANGED <<
        scenario, quotaVars, apiKeyAvailable, testedKeylessPrecheck,
        attempt, prematureUnarchived, leaseTtlPassed, archiveInterrupted,
        reapDroppedArchiving, fakeGreenZeroArchive, keylessLockDeleted,
-       archivedCount, everDraining, cloudArchived,
-       guardExists, guardOwner, guardHeld, isSprintAnchor, remoteExpires,
-       highWaterExpires, activeLeaseMinExpires, releaseStage, releaseKeepWarmExpires
+       archivedCount, everDraining, cloudArchived, guardVarsWithoutLock
      >>
 
-\* Boundary 4b: remote .lock write fails -> never enters HOT_IDLE, enters ARCHIVE_PENDING for archive cleanup
+\* Boundary 4b: remote .lock write fails -> tombstones attempt, never enters HOT_IDLE, enters ARCHIVE_PENDING
 ColdAdoptBoundary4RemoteLockFails ==
   /\ scenario = "COLD_ADOPT_AND_ARCHIVE"
   /\ slotState = "SPAWNING"
   /\ coldOutcome = "READY_FOR_LOCK"
+  /\ attempt < MaxAttempt
+  /\ tombstoneCollision' = (tombstoneCollision \/ (attempt \in registeredAttempts))
+  /\ registeredAttempts' = registeredAttempts \cup {attempt}
   /\ remoteLockPresent' = FALSE
   /\ reservationHeld' = FALSE
   /\ slotState' = "ARCHIVE_PENDING"
@@ -565,11 +707,30 @@ ColdAdoptBoundary4RemoteLockFails ==
   /\ coldOutcome' = "NONE"
   /\ UNCHANGED <<
        scenario, quotaVars, apiKeyAvailable, testedKeylessPrecheck,
-       attempt, prematureUnarchived, registeredAttempts, tombstoneCollision,
-       leaseActive, leaseTtlPassed, archiveInterrupted, reapDroppedArchiving,
-       fakeGreenZeroArchive, keylessLockDeleted, archivedCount, cloudArchived,
-       guardExists, guardOwner, guardHeld, isSprintAnchor, remoteExpires,
-       highWaterExpires, activeLeaseMinExpires, releaseStage, releaseKeepWarmExpires
+       attempt, prematureUnarchived, leaseCommitted, leaseActive, leaseTtlPassed,
+       archiveInterrupted, reapDroppedArchiving, fakeGreenZeroArchive,
+       keylessLockDeleted, archivedCount, cloudArchived, guardVarsWithoutLock
+     >>
+
+\* Once a Boundary-4b ARCHIVE_PENDING slot completes cloud archive teardown, spawn retry must increment attempt + 1
+RetryColdSpawnAfterFailedLockArchive ==
+  /\ scenario = "COLD_ADOPT_AND_ARCHIVE"
+  /\ slotState = "ARCHIVED"
+  /\ cloudArchived
+  /\ ~leaseCommitted
+  /\ attempt < MaxAttempt
+  /\ attempt' = attempt + 1
+  /\ slotState' = "SPAWNING"
+  /\ reservationHeld' = TRUE
+  /\ coldOutcome' = "ACTIVE_HOLDING"
+  /\ everDraining' = FALSE
+  /\ cloudArchived' = FALSE
+  /\ archivedCount' = 0
+  /\ UNCHANGED <<
+       scenario, quotaVars, apiKeyAvailable, testedKeylessPrecheck,
+       prematureUnarchived, registeredAttempts, tombstoneCollision,
+       leaseCommitted, leaseActive, leaseTtlPassed, archiveInterrupted,
+       reapDroppedArchiving, fakeGreenZeroArchive, keylessLockDeleted, guardVars
      >>
 
 DropKeyBeforeArchiveAttempt ==
@@ -582,7 +743,7 @@ DropKeyBeforeArchiveAttempt ==
   /\ UNCHANGED <<
        scenario, quotaVars, attempt, reservationHeld, coldOutcome,
        prematureUnarchived, registeredAttempts, tombstoneCollision,
-       slotState, leaseActive, leaseTtlPassed, archiveInterrupted,
+       slotState, leaseCommitted, leaseActive, leaseTtlPassed, archiveInterrupted,
        reapDroppedArchiving, fakeGreenZeroArchive, keylessLockDeleted,
        archivedCount, everDraining, cloudArchived, guardVars
      >>
@@ -592,12 +753,12 @@ PoolReleaseArchiveKeylessPrecheck ==
   /\ scenario = "COLD_ADOPT_AND_ARCHIVE"
   /\ slotState = "LEASED"
   /\ ~apiKeyAvailable
-  /\ keylessLockDeleted' = (~remoteLockPresent)
+  /\ keylessLockDeleted' = (keylessLockDeleted \/ ~remoteLockPresent)
   /\ apiKeyAvailable' = TRUE
   /\ UNCHANGED <<
        scenario, quotaVars, testedKeylessPrecheck, attempt, reservationHeld,
        coldOutcome, prematureUnarchived, registeredAttempts,
-       tombstoneCollision, slotState, leaseActive, leaseTtlPassed,
+       tombstoneCollision, slotState, leaseCommitted, leaseActive, leaseTtlPassed,
        archiveInterrupted, reapDroppedArchiving, fakeGreenZeroArchive,
        archivedCount, everDraining, cloudArchived, guardVars
      >>
@@ -609,17 +770,35 @@ PoolReleaseArchiveBeginAndInterrupt ==
   /\ apiKeyAvailable
   /\ slotState' = "ARCHIVING"
   /\ everDraining' = TRUE
+  /\ keylessLockDeleted' = (keylessLockDeleted \/ ~apiKeyAvailable)
   /\ remoteLockPresent' = FALSE
   /\ archiveInterrupted' = TRUE
   /\ leaseTtlPassed' = TRUE
   /\ UNCHANGED <<
        scenario, quotaVars, apiKeyAvailable, testedKeylessPrecheck,
        attempt, reservationHeld, coldOutcome, prematureUnarchived,
-       registeredAttempts, tombstoneCollision, leaseActive,
-       reapDroppedArchiving, fakeGreenZeroArchive, keylessLockDeleted,
-       archivedCount, cloudArchived, guardExists, guardOwner, guardHeld,
-       isSprintAnchor, remoteExpires, highWaterExpires,
-       activeLeaseMinExpires, releaseStage, releaseKeepWarmExpires
+       registeredAttempts, tombstoneCollision, leaseCommitted, leaseActive,
+       reapDroppedArchiving, fakeGreenZeroArchive,
+       archivedCount, cloudArchived, guardVarsWithoutLock
+     >>
+
+\* Slot eviction path into EVICTING draining state (verifying passive discovery immunity on EVICTING too)
+BeginSlotEvictionDrain ==
+  /\ scenario = "COLD_ADOPT_AND_ARCHIVE"
+  /\ slotState = "LEASED"
+  /\ apiKeyAvailable
+  /\ slotState' = "EVICTING"
+  /\ everDraining' = TRUE
+  /\ keylessLockDeleted' = (keylessLockDeleted \/ ~apiKeyAvailable)
+  /\ remoteLockPresent' = FALSE
+  /\ leaseActive' = FALSE
+  /\ leaseTtlPassed' = FALSE
+  /\ UNCHANGED <<
+       scenario, quotaVars, apiKeyAvailable, testedKeylessPrecheck,
+       attempt, reservationHeld, coldOutcome, prematureUnarchived,
+       registeredAttempts, tombstoneCollision, leaseCommitted,
+       archiveInterrupted, reapDroppedArchiving, fakeGreenZeroArchive,
+       archivedCount, cloudArchived, guardVarsWithoutLock
      >>
 
 \* Baseline: reapInline exempts ARCHIVING from ttl-expired; Mutation 4: marks ttl-expired and drops archive
@@ -629,16 +808,13 @@ ReapInlineOnArchivingSlot ==
   /\ archiveInterrupted
   /\ leaseTtlPassed
   /\ ~reapDroppedArchiving
-  /\ IF MutReapArchivingTtlExpired
-     THEN /\ leaseActive' = FALSE
-          /\ reapDroppedArchiving' = TRUE
-     ELSE /\ leaseActive' = leaseActive
-          /\ reapDroppedArchiving' = FALSE
+  /\ leaseActive' = (~MutReapArchivingTtlExpired /\ leaseActive)
+  /\ reapDroppedArchiving' = MutReapArchivingTtlExpired
   /\ leaseTtlPassed' = FALSE
   /\ UNCHANGED <<
        scenario, quotaVars, apiKeyAvailable, testedKeylessPrecheck,
        attempt, reservationHeld, coldOutcome, prematureUnarchived,
-       registeredAttempts, tombstoneCollision, slotState, archiveInterrupted,
+       registeredAttempts, tombstoneCollision, slotState, leaseCommitted, archiveInterrupted,
        fakeGreenZeroArchive, keylessLockDeleted, archivedCount,
        everDraining, cloudArchived, guardVars
      >>
@@ -646,77 +822,122 @@ ReapInlineOnArchivingSlot ==
 \* Baseline: passive discovery protects ARCHIVING | ARCHIVE_PENDING | EVICTING; Mutation 5: resurrects HOT_IDLE
 PassiveDiscoveryOnDrainingSlot ==
   /\ scenario = "COLD_ADOPT_AND_ARCHIVE"
-  /\ slotState \in {"ARCHIVING", "ARCHIVE_PENDING"}
+  /\ slotState \in {"ARCHIVING", "ARCHIVE_PENDING", "EVICTING"}
   /\ ~cloudArchived
   /\ slotState' = IF MutPassiveResurrectDraining THEN "HOT_IDLE" ELSE slotState
   /\ UNCHANGED <<
        scenario, quotaVars, apiKeyAvailable, testedKeylessPrecheck,
        attempt, reservationHeld, coldOutcome, prematureUnarchived,
-       registeredAttempts, tombstoneCollision, leaseActive, leaseTtlPassed,
+       registeredAttempts, tombstoneCollision, leaseCommitted, leaseActive, leaseTtlPassed,
        archiveInterrupted, reapDroppedArchiving, fakeGreenZeroArchive,
        keylessLockDeleted, archivedCount, everDraining, cloudArchived, guardVars
      >>
 
-\* Reentrant poolRelease --archive completes vmDownCore to ARCHIVED (or hits fake-green 0 under Mutation 4)
+\* Reentrant teardown completes vmDownCore to ARCHIVED across ARCHIVING | ARCHIVE_PENDING | EVICTING
 PoolReleaseArchiveReenter ==
   /\ scenario = "COLD_ADOPT_AND_ARCHIVE"
-  /\ slotState \in {"ARCHIVING", "ARCHIVE_PENDING"}
+  /\ slotState \in {"ARCHIVING", "ARCHIVE_PENDING", "EVICTING"}
   /\ ~leaseTtlPassed
   /\ apiKeyAvailable
   /\ ~cloudArchived
-  /\ IF reapDroppedArchiving
-     THEN /\ archivedCount' = 0
-          /\ fakeGreenZeroArchive' = TRUE
-          /\ slotState' = slotState
-          /\ cloudArchived' = FALSE
-          /\ leaseActive' = FALSE
-     ELSE /\ archivedCount' = 1
-          /\ fakeGreenZeroArchive' = FALSE
-          /\ slotState' = "ARCHIVED"
-          /\ cloudArchived' = TRUE
-          /\ leaseActive' = FALSE
+  /\ archivedCount' = IF reapDroppedArchiving THEN 0 ELSE 1
+  /\ fakeGreenZeroArchive' = reapDroppedArchiving
+  /\ slotState' = IF reapDroppedArchiving THEN slotState ELSE "ARCHIVED"
+  /\ cloudArchived' = ~reapDroppedArchiving
+  /\ leaseActive' = FALSE
   /\ UNCHANGED <<
        scenario, quotaVars, apiKeyAvailable, testedKeylessPrecheck,
        attempt, reservationHeld, coldOutcome, prematureUnarchived,
-       registeredAttempts, tombstoneCollision, leaseTtlPassed,
+       registeredAttempts, tombstoneCollision, leaseCommitted, leaseTtlPassed,
        archiveInterrupted, reapDroppedArchiving, keylessLockDeleted,
        everDraining, guardVars
      >>
 
 AdoptArchiveStutter ==
   /\ scenario = "COLD_ADOPT_AND_ARCHIVE"
-  /\ (slotState = "ARCHIVED" \/ fakeGreenZeroArchive \/ slotState = "HOT_IDLE")
+  /\ ((slotState = "ARCHIVED" /\ leaseCommitted) \/ fakeGreenZeroArchive \/ slotState = "HOT_IDLE")
   /\ UNCHANGED vars
 
 \* =========================================================================
 \* Scenario 3 Actions: Remote $HOME/.cursor-use/.lock.guard concurrency
 \* =========================================================================
 
-\* Safe stale-guard break (_cu_tries >= 30): clears STALE_DEAD, then only mkdir rc==0 sets _CU_GUARD_HELD=1
-BreakStaleGuardAndMkdirWin(actor) ==
+\* Step 1 of stale-guard recovery (_cu_tries >= 30): multiple contenders may concurrently observe STALE_DEAD
+DetectStaleGuardTimeout(actor) ==
   /\ scenario = "LOCK_GUARD_CONCURRENCY"
   /\ guardExists
   /\ guardOwner = "STALE_DEAD"
+  /\ actorStep[actor] = "IDLE"
+  /\ ~guardHeld[actor]
+  /\ ActorEligibleForGuard(actor)
+  /\ actorStep' = [actorStep EXCEPT ![actor] = "SAW_STALE"]
+  /\ UNCHANGED <<
+       scenario, quotaVars, adoptVars, guardExists, guardOwner, guardHeld,
+       remoteLockPresent, isSprintAnchor, remoteExpires, highWaterExpires,
+       activeLeaseMinExpires, releaseStage, releaseKeepWarmExpires
+     >>
+
+\* Step 2 of stale-guard recovery: clears STALE_DEAD directory without setting _CU_GUARD_HELD yet
+BreakStaleGuardClearDir(actor) ==
+  /\ scenario = "LOCK_GUARD_CONCURRENCY"
+  /\ actorStep[actor] = "SAW_STALE"
+  /\ ~guardHeld[actor]
+  /\ guardExists' = IF guardOwner = "STALE_DEAD" THEN FALSE ELSE guardExists
+  /\ guardOwner' = IF guardOwner = "STALE_DEAD" THEN "NONE" ELSE guardOwner
+  /\ actorStep' = [actorStep EXCEPT ![actor] = "READY_MKDIR"]
+  /\ UNCHANGED <<
+       scenario, quotaVars, adoptVars, guardHeld, remoteLockPresent, isSprintAnchor,
+       remoteExpires, highWaterExpires, activeLeaseMinExpires,
+       releaseStage, releaseKeepWarmExpires
+     >>
+
+\* Competing mkdir returns rc == 0: sole transition allowed to set _CU_GUARD_HELD = TRUE (guardHeld[actor])
+AcquireGuardMkdirWin(actor) ==
+  /\ scenario = "LOCK_GUARD_CONCURRENCY"
+  /\ ~guardExists
+  /\ guardOwner = "NONE"
+  /\ actorStep[actor] \in {"IDLE", "READY_MKDIR"}
   /\ ~guardHeld[actor]
   /\ ActorEligibleForGuard(actor)
   /\ guardExists' = TRUE
   /\ guardOwner' = actor
   /\ guardHeld' = [guardHeld EXCEPT ![actor] = TRUE]
+  /\ actorStep' = [actorStep EXCEPT ![actor] = "IN_CS"]
   /\ UNCHANGED <<
        scenario, quotaVars, adoptVars, remoteLockPresent, isSprintAnchor,
        remoteExpires, highWaterExpires, activeLeaseMinExpires,
        releaseStage, releaseKeepWarmExpires
      >>
 
-AcquireGuardMkdir(actor) ==
+\* Competing mkdir returns rc != 0 (EEXIST) while peer holds .lock.guard: _CU_GUARD_HELD stays FALSE
+AcquireGuardMkdirFail(actor) ==
   /\ scenario = "LOCK_GUARD_CONCURRENCY"
-  /\ ~guardExists
-  /\ guardOwner = "NONE"
+  /\ guardExists
+  /\ guardOwner # "STALE_DEAD"
+  /\ guardOwner # actor
+  /\ actorStep[actor] \in {"IDLE", "READY_MKDIR"}
   /\ ~guardHeld[actor]
   /\ ActorEligibleForGuard(actor)
-  /\ guardExists' = TRUE
-  /\ guardOwner' = actor
-  /\ guardHeld' = [guardHeld EXCEPT ![actor] = TRUE]
+  /\ guardHeld' = [guardHeld EXCEPT ![actor] = FALSE]
+  /\ actorStep' = [actorStep EXCEPT ![actor] = "MKDIR_FAILED"]
+  /\ UNCHANGED <<
+       scenario, quotaVars, adoptVars, guardExists, guardOwner,
+       remoteLockPresent, isSprintAnchor, remoteExpires, highWaterExpires,
+       activeLeaseMinExpires, releaseStage, releaseKeepWarmExpires
+     >>
+
+\* EXIT/INT/TERM trap on failed/aborted contender: strictly gated by guardHeld[actor] (_CU_GUARD_HELD=1)
+\* so a losing contender never rmdir's the live .lock.guard owned by the winner in IN_CS.
+ExitTrapAfterFailedMkdir(actor) ==
+  /\ scenario = "LOCK_GUARD_CONCURRENCY"
+  /\ (
+       actorStep[actor] = "MKDIR_FAILED"
+       \/ (actorStep[actor] \in {"SAW_STALE", "READY_MKDIR"} /\ ~ActorEligibleForGuard(actor))
+     )
+  /\ guardExists' = IF guardHeld[actor] THEN FALSE ELSE guardExists
+  /\ guardOwner' = IF guardHeld[actor] THEN "NONE" ELSE guardOwner
+  /\ guardHeld' = [guardHeld EXCEPT ![actor] = FALSE]
+  /\ actorStep' = [actorStep EXCEPT ![actor] = "IDLE"]
   /\ UNCHANGED <<
        scenario, quotaVars, adoptVars, remoteLockPresent, isSprintAnchor,
        remoteExpires, highWaterExpires, activeLeaseMinExpires,
@@ -729,6 +950,7 @@ RenewInsideGuard ==
   /\ guardExists
   /\ guardOwner = "RENEW"
   /\ guardHeld["RENEW"]
+  /\ actorStep["RENEW"] = "IN_CS"
   /\ IF remoteLockPresent
      THEN /\ remoteLockPresent' = TRUE
           /\ remoteExpires' = Max2(remoteExpires, 25)
@@ -746,6 +968,7 @@ RenewInsideGuard ==
   /\ guardExists' = FALSE
   /\ guardOwner' = "NONE"
   /\ guardHeld' = [guardHeld EXCEPT !["RENEW"] = FALSE]
+  /\ actorStep' = [actorStep EXCEPT !["RENEW"] = "IDLE"]
   /\ UNCHANGED <<
        scenario, quotaVars, adoptVars, isSprintAnchor,
        releaseStage, releaseKeepWarmExpires
@@ -758,6 +981,7 @@ ReleaseStep1DeleteLockUnderGuard ==
   /\ guardExists
   /\ guardOwner = "RELEASE"
   /\ guardHeld["RELEASE"]
+  /\ actorStep["RELEASE"] = "IN_CS"
   /\ remoteLockPresent
   /\ remoteLockPresent' = FALSE
   /\ activeLeaseMinExpires' = 0
@@ -766,6 +990,7 @@ ReleaseStep1DeleteLockUnderGuard ==
   /\ guardExists' = FALSE
   /\ guardOwner' = "NONE"
   /\ guardHeld' = [guardHeld EXCEPT !["RELEASE"] = FALSE]
+  /\ actorStep' = [actorStep EXCEPT !["RELEASE"] = "IDLE"]
   /\ UNCHANGED <<
        scenario, quotaVars, adoptVars, isSprintAnchor,
        remoteExpires, highWaterExpires
@@ -778,6 +1003,7 @@ ConcurrentAcquireInsideGuard ==
   /\ guardExists
   /\ guardOwner = "ACQUIRE"
   /\ guardHeld["ACQUIRE"]
+  /\ actorStep["ACQUIRE"] = "IN_CS"
   /\ ~remoteLockPresent
   /\ remoteLockPresent' = TRUE
   /\ remoteExpires' = 30
@@ -786,56 +1012,60 @@ ConcurrentAcquireInsideGuard ==
   /\ guardExists' = FALSE
   /\ guardOwner' = "NONE"
   /\ guardHeld' = [guardHeld EXCEPT !["ACQUIRE"] = FALSE]
+  /\ actorStep' = [actorStep EXCEPT !["ACQUIRE"] = "IDLE"]
   /\ UNCHANGED <<
        scenario, quotaVars, adoptVars, isSprintAnchor,
        releaseStage, releaseKeepWarmExpires
      >>
 
-\* Baseline Release step 2: re-acquires .lock.guard, re-verifies no active .lock, writes monotone .expires
-ReleaseStep2InsideGuardMonotoneExpires ==
-  /\ ~MutReleaseExpiresOutsideGuard
+\* Baseline Release step 2: re-acquires .lock.guard, re-verifies no active .lock, writes monotone .expires;
+\* Mutation 6 writes .expires outside .lock.guard without re-checking .lock.
+ReleaseStep2FinalizeExpires ==
   /\ scenario = "LOCK_GUARD_CONCURRENCY"
   /\ releaseStage = "CLEANING_WORKSPACE"
-  /\ guardExists
-  /\ guardOwner = "RELEASE"
-  /\ guardHeld["RELEASE"]
-  /\ IF remoteLockPresent
-     THEN /\ remoteExpires' = remoteExpires
-          /\ highWaterExpires' = highWaterExpires
-     ELSE /\ remoteExpires' = Max2(remoteExpires, releaseKeepWarmExpires)
-          /\ highWaterExpires' = Max2(highWaterExpires, Max2(remoteExpires, releaseKeepWarmExpires))
+  /\ IF MutReleaseExpiresOutsideGuard
+     THEN /\ ~guardHeld["RELEASE"]
+          /\ actorStep["RELEASE"] = "IDLE"
+     ELSE /\ guardExists
+          /\ guardOwner = "RELEASE"
+          /\ guardHeld["RELEASE"]
+          /\ actorStep["RELEASE"] = "IN_CS"
+  /\ remoteExpires' =
+       IF MutReleaseExpiresOutsideGuard
+       THEN releaseKeepWarmExpires
+       ELSE IF remoteLockPresent
+            THEN remoteExpires
+            ELSE Max2(remoteExpires, releaseKeepWarmExpires)
+  /\ highWaterExpires' =
+       IF MutReleaseExpiresOutsideGuard \/ remoteLockPresent
+       THEN highWaterExpires
+       ELSE Max2(highWaterExpires, Max2(remoteExpires, releaseKeepWarmExpires))
   /\ releaseStage' = "DONE"
-  /\ guardExists' = FALSE
-  /\ guardOwner' = "NONE"
-  /\ guardHeld' = [guardHeld EXCEPT !["RELEASE"] = FALSE]
+  /\ guardExists' = IF MutReleaseExpiresOutsideGuard THEN guardExists ELSE FALSE
+  /\ guardOwner' = IF MutReleaseExpiresOutsideGuard THEN guardOwner ELSE "NONE"
+  /\ guardHeld' =
+       IF MutReleaseExpiresOutsideGuard
+       THEN guardHeld
+       ELSE [guardHeld EXCEPT !["RELEASE"] = FALSE]
+  /\ actorStep' =
+       IF MutReleaseExpiresOutsideGuard
+       THEN actorStep
+       ELSE [actorStep EXCEPT !["RELEASE"] = "IDLE"]
   /\ UNCHANGED <<
        scenario, quotaVars, adoptVars, remoteLockPresent,
        isSprintAnchor, activeLeaseMinExpires, releaseKeepWarmExpires
-     >>
-
-\* Mutation 6: release writes .expires outside .lock.guard without re-checking .lock
-ReleaseStep2MutatedOutsideGuard ==
-  /\ MutReleaseExpiresOutsideGuard
-  /\ scenario = "LOCK_GUARD_CONCURRENCY"
-  /\ releaseStage = "CLEANING_WORKSPACE"
-  /\ ~guardHeld["RELEASE"]
-  /\ remoteExpires' = releaseKeepWarmExpires
-  /\ releaseStage' = "DONE"
-  /\ UNCHANGED <<
-       scenario, quotaVars, adoptVars, guardExists, guardOwner, guardHeld,
-       remoteLockPresent, isSprintAnchor, highWaterExpires,
-       activeLeaseMinExpires, releaseKeepWarmExpires
      >>
 
 GuardDoneStutter ==
   /\ scenario = "LOCK_GUARD_CONCURRENCY"
   /\ releaseStage = "DONE"
   /\ ~guardExists
+  /\ \A a \in GuardActors : actorStep[a] = "IDLE"
   /\ UNCHANGED vars
 
 Next ==
-  \/ AcquireOuterFlock
-  \/ EnterInnerSqliteImmediate
+  \/ \E c \in QuotaCallers : AcquireOuterFlock(c)
+  \/ \E c \in QuotaCallers : EnterInnerSqliteImmediate(c)
   \/ ReleaseQuotaLocksImmediate
   \/ ClaimOnlineWarmStdSlotDeltaZero
   \/ WakeFrozenStdSlotGated
@@ -844,53 +1074,63 @@ Next ==
   \/ ProdArchiveDrainingStorage
   \/ VerifySpawnNextBothLanes
   \/ VerifyAdvanceAndArchive
+  \/ VerifyExpireHostQuotaLease
   \/ QuotaStutter
   \/ ColdAdoptBoundary1NotFound404
   \/ ColdAdoptBoundary2PrematureTerminal
   \/ ColdAdoptBoundary3WaitReady
   \/ ColdAdoptBoundary4LockRemoteThenCommit
   \/ ColdAdoptBoundary4RemoteLockFails
+  \/ RetryColdSpawnAfterFailedLockArchive
   \/ DropKeyBeforeArchiveAttempt
   \/ PoolReleaseArchiveKeylessPrecheck
   \/ PoolReleaseArchiveBeginAndInterrupt
+  \/ BeginSlotEvictionDrain
   \/ ReapInlineOnArchivingSlot
   \/ PassiveDiscoveryOnDrainingSlot
   \/ PoolReleaseArchiveReenter
   \/ AdoptArchiveStutter
-  \/ \E a \in GuardActors : BreakStaleGuardAndMkdirWin(a)
-  \/ \E a \in GuardActors : AcquireGuardMkdir(a)
+  \/ \E a \in GuardActors : DetectStaleGuardTimeout(a)
+  \/ \E a \in GuardActors : BreakStaleGuardClearDir(a)
+  \/ \E a \in GuardActors : AcquireGuardMkdirWin(a)
+  \/ \E a \in GuardActors : AcquireGuardMkdirFail(a)
+  \/ \E a \in GuardActors : ExitTrapAfterFailedMkdir(a)
   \/ RenewInsideGuard
   \/ ReleaseStep1DeleteLockUnderGuard
   \/ ConcurrentAcquireInsideGuard
-  \/ ReleaseStep2InsideGuardMonotoneExpires
-  \/ ReleaseStep2MutatedOutsideGuard
+  \/ ReleaseStep2FinalizeExpires
   \/ GuardDoneStutter
 
 Fairness ==
-  /\ WF_vars(AcquireOuterFlock)
-  /\ WF_vars(EnterInnerSqliteImmediate)
+  /\ \A c \in QuotaCallers : WF_vars(AcquireOuterFlock(c))
+  /\ \A c \in QuotaCallers : WF_vars(EnterInnerSqliteImmediate(c))
   /\ WF_vars(ReleaseQuotaLocksImmediate)
   /\ SF_vars(ClaimOnlineWarmStdSlotDeltaZero)
+  /\ WF_vars(WakeFrozenStdSlotGated)
   /\ SF_vars(ProdSpawnNextStorage)
   /\ SF_vars(ProdAdvanceWarmAndCutover)
   /\ SF_vars(ProdArchiveDrainingStorage)
   /\ SF_vars(VerifySpawnNextBothLanes)
   /\ SF_vars(VerifyAdvanceAndArchive)
+  /\ WF_vars(VerifyExpireHostQuotaLease)
   /\ WF_vars(ColdAdoptBoundary1NotFound404)
   /\ WF_vars(ColdAdoptBoundary2PrematureTerminal)
   /\ WF_vars(ColdAdoptBoundary3WaitReady)
   /\ WF_vars(ColdAdoptBoundary4LockRemoteThenCommit)
+  /\ WF_vars(RetryColdSpawnAfterFailedLockArchive)
   /\ WF_vars(PoolReleaseArchiveKeylessPrecheck)
   /\ WF_vars(PoolReleaseArchiveBeginAndInterrupt)
+  /\ WF_vars(BeginSlotEvictionDrain)
   /\ WF_vars(ReapInlineOnArchivingSlot)
   /\ WF_vars(PoolReleaseArchiveReenter)
-  /\ WF_vars(BreakStaleGuardAndMkdirWin("RELEASE"))
-  /\ WF_vars(AcquireGuardMkdir("RELEASE"))
+  /\ \A a \in GuardActors : WF_vars(BreakStaleGuardClearDir(a))
+  /\ \A a \in GuardActors : WF_vars(ExitTrapAfterFailedMkdir(a))
+  /\ WF_vars(DetectStaleGuardTimeout("RELEASE"))
+  /\ WF_vars(AcquireGuardMkdirWin("RELEASE"))
   /\ WF_vars(RenewInsideGuard)
   /\ WF_vars(ConcurrentAcquireInsideGuard)
   /\ WF_vars(ReleaseStep1DeleteLockUnderGuard)
-  /\ WF_vars(ReleaseStep2InsideGuardMonotoneExpires)
-  /\ WF_vars(ReleaseStep2MutatedOutsideGuard)
+  /\ WF_vars(ReleaseStep2FinalizeExpires)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -911,9 +1151,12 @@ NoLeaseIdTombstoneAndReentrantArchive ==
   /\ (slotState = "ARCHIVED" => cloudArchived)
 
 NoCrossGroupCausalDeadlock ==
-  /\ lockOrderState \in {"UNLOCKED", "OUTER_FLOCK", "OUTER_FLOCK_INNER_SQLITE"}
-  /\ ~lockOrderInverted
-  /\ ~lockHeldAcrossIo
+  /\ TypeOK
+  /\ (innerSqliteOwner # "NONE" => outerFlockOwner = innerSqliteOwner)
+  /\ (prodRotPhase \in {"SPAWNING_NEXT", "WARMING_UP", "CUTOVER_INTENT", "DRAINING_OLD"}
+        => (outerFlockOwner # "PROD_STO" /\ innerSqliteOwner # "PROD_STO"))
+  /\ (verifyRotPhase \in {"SPAWNING_NEXT", "WARMING_UP", "CUTOVER_INTENT", "DRAINING_OLD"}
+        => (outerFlockOwner # "VERIFY" /\ innerSqliteOwner # "VERIFY"))
 
 DualLaneQuotaConservation ==
   /\ ActiveCloudVms <= HostHardCap
@@ -925,7 +1168,8 @@ DualLaneQuotaConservation ==
 
 NoActiveLeaseOrExpiresRollback ==
   /\ Cardinality({p \in GuardActors : guardHeld[p]}) <= 1
-  /\ \A p \in GuardActors : guardHeld[p] => (guardExists /\ guardOwner = p)
+  /\ \A p \in GuardActors : guardHeld[p] => (guardExists /\ guardOwner = p /\ actorStep[p] = "IN_CS")
+  /\ \A p \in GuardActors : (actorStep[p] = "MKDIR_FAILED") => ~guardHeld[p]
   /\ remoteExpires >= highWaterExpires
   /\ (remoteLockPresent => remoteExpires >= activeLeaseMinExpires)
   /\ (slotState = "ARCHIVED" => cloudArchived)
