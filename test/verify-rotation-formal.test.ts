@@ -315,10 +315,17 @@ describe("Gate 0-F: TLA+ formal statecharts, 6/6 mutation kills, TestClock rotat
         mkdirSync(homeTlaDir, { recursive: true });
         mkdirSync(isolatedShare, { recursive: true });
 
+        const sourceVerifiedJar =
+          warmedPinnedJarPath && hasPinnedTla2ToolsDigest(warmedPinnedJarPath)
+            ? warmedPinnedJarPath
+            : resolveTla2ToolsJar();
+        expect(hasPinnedTla2ToolsDigest(sourceVerifiedJar)).toBe(true);
+
         const corruptedLegacyPath = join(xdgTlaDir, "tla2tools.jar");
         const corruptedPinnedPath = join(xdgTlaDir, PINNED_TLA2TOOLS_CACHE_FILENAME);
         writeFileSync(corruptedLegacyPath, "corrupted", "utf8");
         writeFileSync(corruptedPinnedPath, "corrupted", "utf8");
+        copyFileSync(sourceVerifiedJar, join(homeTlaDir, PINNED_TLA2TOOLS_CACHE_FILENAME));
         writeFileSync(join(homeTlaDir, "tla2tools.jar"), "corrupted", "utf8");
         writeFileSync(join(isolatedShare, "tla2tools.jar"), "corrupted", "utf8");
 
@@ -337,12 +344,6 @@ describe("Gate 0-F: TLA+ formal statecharts, 6/6 mutation kills, TestClock rotat
           ),
         ).toThrow(/SHA-256 mismatch/);
         expect(readdirSync(xdgTlaDir).filter((name) => name.endsWith(".tmp.jar"))).toEqual([]);
-
-        const sourceVerifiedJar =
-          warmedPinnedJarPath && hasPinnedTla2ToolsDigest(warmedPinnedJarPath)
-            ? warmedPinnedJarPath
-            : resolveTla2ToolsJar();
-        expect(hasPinnedTla2ToolsDigest(sourceVerifiedJar)).toBe(true);
 
         const healedJarPath = resolveTla2ToolsJar(
           { HOME: isolatedHome, XDG_CACHE_HOME: isolatedXdg },
