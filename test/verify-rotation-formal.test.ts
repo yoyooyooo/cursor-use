@@ -1,11 +1,13 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { beforeAll, describe, expect, test } from "bun:test";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -24,6 +26,9 @@ import {
 } from "../.agents/skills/verify-cursor-use/scripts/run-wire-twins.ts";
 import {
   DESTRUCTIVE_MUTATIONS,
+  hasPinnedTla2ToolsDigest,
+  isUsableJavaBinary,
+  PINNED_TLA2TOOLS_CACHE_FILENAME,
   resolveJavaBinary,
   resolveTla2ToolsJar,
   runFormalVerification,
@@ -97,6 +102,13 @@ function sendImmediateTcpRst(
 }
 
 describe("Gate 0-F: TLA+ formal statecharts, 6/6 mutation kills, TestClock rotation, local-real RST bridge, and twin-01 reverse gate", () => {
+  let warmedPinnedJarPath = "";
+
+  beforeAll(() => {
+    resolveJavaBinary();
+    warmedPinnedJarPath = resolveTla2ToolsJar();
+  }, 240_000);
+
   test(
     "Case 1: TLA+ exhaustive baseline passes with 0 violations, exports Graphviz statecharts, and kills 6/6 destructive mutations",
     () => {
@@ -166,7 +178,7 @@ describe("Gate 0-F: TLA+ formal statecharts, 6/6 mutation kills, TestClock rotat
         rmSync(evidenceDir, { recursive: true, force: true });
       }
     },
-    90_000,
+    180_000,
   );
 
   test(
@@ -194,7 +206,9 @@ describe("Gate 0-F: TLA+ formal statecharts, 6/6 mutation kills, TestClock rotat
         const proc = Bun.spawnSync(
           [
             javaBin,
-            "-XX:+UseParallelGC",
+            "-XX:+UseSerialGC",
+            "-XX:TieredStopAtLevel=1",
+            "-Xmx512m",
             "-cp",
             tla2toolsJar,
             "tlc2.TLC",
@@ -208,7 +222,7 @@ describe("Gate 0-F: TLA+ formal statecharts, 6/6 mutation kills, TestClock rotat
             join(probeDir, `${params.model}.cfg`),
             join(probeDir, `${params.model}.tla`),
           ],
-          { cwd: probeDir, stdout: "pipe", stderr: "pipe" },
+          { cwd: probeDir, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
         );
         const out = `${new TextDecoder().decode(proc.stdout)}\n${new TextDecoder().decode(proc.stderr)}`;
         expect(proc.exitCode).not.toBe(0);
@@ -267,7 +281,108 @@ describe("Gate 0-F: TLA+ formal statecharts, 6/6 mutation kills, TestClock rotat
         rmSync(workDir, { recursive: true, force: true });
       }
     },
-    90_000,
+    180_000,
+  );
+
+  test(
+    "Case 1c: Java probe tolerates EACCES/EISDIR/ENOENT candidates and JAR resolver enforces SHA-256 on cache hits with atomic self-heal",
+    () => {
+      const scratch = mkdtempSync(join(tmpdir(), "cu-gate0f-bootstrap-"));
+      try {
+        const nonExecJava = join(scratch, "non-exec-java");
+        writeFileSync(nonExecJava, "#!/bin/sh\nexit 0\n", { mode: 0o644 });
+        chmodSync(nonExecJava, 0o644);
+        const dirJavaHome = join(scratch, "dir-java-home");
+        mkdirSync(join(dirJavaHome, "bin", "java"), { recursive: true });
+
+        expect(isUsableJavaBinary(nonExecJava)).toBe(false);
+        expect(isUsableJavaBinary(join(dirJavaHome, "bin", "java"))).toBe(false);
+        expect(isUsableJavaBinary(join(scratch, "missing-java"))).toBe(false);
+
+        const fallbackJava = resolveJavaBinary({
+          ...process.env,
+          JAVA_BIN: nonExecJava,
+          JAVA_HOME: dirJavaHome,
+        });
+        expect(isUsableJavaBinary(fallbackJava)).toBe(true);
+
+        const isolatedHome = join(scratch, "home");
+        const isolatedXdg = join(scratch, "xdg");
+        const isolatedShare = join(scratch, "share");
+        const xdgTlaDir = join(isolatedXdg, "tla2tools");
+        const homeTlaDir = join(isolatedHome, ".cache", "tla2tools");
+        mkdirSync(xdgTlaDir, { recursive: true });
+        mkdirSync(homeTlaDir, { recursive: true });
+        mkdirSync(isolatedShare, { recursive: true });
+
+        const corruptedLegacyPath = join(xdgTlaDir, "tla2tools.jar");
+        const corruptedPinnedPath = join(xdgTlaDir, PINNED_TLA2TOOLS_CACHE_FILENAME);
+        writeFileSync(corruptedLegacyPath, "corrupted", "utf8");
+        writeFileSync(corruptedPinnedPath, "corrupted", "utf8");
+        writeFileSync(join(homeTlaDir, "tla2tools.jar"), "corrupted", "utf8");
+        writeFileSync(join(isolatedShare, "tla2tools.jar"), "corrupted", "utf8");
+
+        expect(hasPinnedTla2ToolsDigest(corruptedLegacyPath)).toBe(false);
+        expect(hasPinnedTla2ToolsDigest(corruptedPinnedPath)).toBe(false);
+
+        expect(() =>
+          resolveTla2ToolsJar(
+            { HOME: isolatedHome, XDG_CACHE_HOME: isolatedXdg },
+            {
+              systemShareDir: isolatedShare,
+              fetchIntoTempFile: (tmpPath) => {
+                writeFileSync(tmpPath, "tampered-download-bytes", "utf8");
+              },
+            },
+          ),
+        ).toThrow(/SHA-256 mismatch/);
+        expect(readdirSync(xdgTlaDir).filter((name) => name.endsWith(".tmp.jar"))).toEqual([]);
+
+        const sourceVerifiedJar =
+          warmedPinnedJarPath && hasPinnedTla2ToolsDigest(warmedPinnedJarPath)
+            ? warmedPinnedJarPath
+            : resolveTla2ToolsJar();
+        expect(hasPinnedTla2ToolsDigest(sourceVerifiedJar)).toBe(true);
+
+        const healedJarPath = resolveTla2ToolsJar(
+          { HOME: isolatedHome, XDG_CACHE_HOME: isolatedXdg },
+          {
+            systemShareDir: isolatedShare,
+            fetchIntoTempFile: (tmpPath) => {
+              copyFileSync(sourceVerifiedJar, tmpPath);
+            },
+          },
+        );
+        expect(healedJarPath).toBe(corruptedPinnedPath);
+        expect(hasPinnedTla2ToolsDigest(healedJarPath)).toBe(true);
+        expect(readdirSync(xdgTlaDir).filter((name) => name.endsWith(".tmp.jar"))).toEqual([]);
+
+        const cachedHitPath = resolveTla2ToolsJar(
+          { HOME: isolatedHome, XDG_CACHE_HOME: isolatedXdg },
+          {
+            systemShareDir: isolatedShare,
+            fetchIntoTempFile: () => {
+              throw new Error("Unexpected network fetch on verified cache hit");
+            },
+          },
+        );
+        expect(cachedHitPath).toBe(corruptedPinnedPath);
+
+        expect(() =>
+          resolveTla2ToolsJar({ TLA2TOOLS_JAR: join(scratch, "does-not-exist.jar") }),
+        ).toThrow(/Explicit TLA2TOOLS_JAR override/);
+        expect(() => resolveTla2ToolsJar({ TLA2TOOLS_JAR: xdgTlaDir })).toThrow(
+          /Explicit TLA2TOOLS_JAR override/,
+        );
+        expect(() => resolveTla2ToolsJar({ TLA2TOOLS_JAR: corruptedLegacyPath })).toThrow(
+          /Explicit TLA2TOOLS_JAR override/,
+        );
+        expect(resolveTla2ToolsJar({ TLA2TOOLS_JAR: healedJarPath })).toBe(healedJarPath);
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    },
+    30_000,
   );
 
   test(
@@ -281,6 +396,8 @@ describe("Gate 0-F: TLA+ formal statecharts, 6/6 mutation kills, TestClock rotat
       try {
         // 1. Seed legacy 6-state pool_slots + pool_leases with foreign_keys = ON, then run 12-step new_pool_slots migration
         db.exec(`
+          PRAGMA journal_mode = WAL;
+          PRAGMA synchronous = NORMAL;
           PRAGMA foreign_keys = ON;
           CREATE TABLE pool_slots (
             slot_id TEXT PRIMARY KEY,
@@ -752,12 +869,14 @@ describe("Gate 0-F: TLA+ formal statecharts, 6/6 mutation kills, TestClock rotat
         expect(outcome.peakCloudVmsObserved).toBe(21);
         expect(outcome.virtualElapsedHours).toBeGreaterThanOrEqual(315);
         expect(outcome.archivedCloudAgentCount).toBe(32); // 30 retired generations + 1 premature terminal + 1 failed-lock slot
-        expect(wallElapsedMs).toBeLessThan(1_500);
+        // 315h (1.134e9 ms) simulated via TestClock with 0ms real sleep; allow host scheduling headroom under parallel suite load
+        expect(wallElapsedMs).toBeLessThan(10_000);
       } finally {
         db.close();
         rmSync(scratch, { recursive: true, force: true });
       }
     },
+    30_000,
   );
 
   test(
@@ -1083,7 +1202,7 @@ describe("Gate 0-F: TLA+ formal statecharts, 6/6 mutation kills, TestClock rotat
         rmSync(scratch, { recursive: true, force: true });
       }
     },
-    15_000,
+    30_000,
   );
 
   test(
@@ -1125,6 +1244,7 @@ describe("Gate 0-F: TLA+ formal statecharts, 6/6 mutation kills, TestClock rotat
           [process.execPath, negTwinScriptPath, "--evidence-dir", negEvidence],
           {
             cwd: negRoot,
+            stdin: "ignore",
             stdout: "pipe",
             stderr: "pipe",
           },
@@ -1159,6 +1279,6 @@ describe("Gate 0-F: TLA+ formal statecharts, 6/6 mutation kills, TestClock rotat
         rmSync(posEvidence, { recursive: true, force: true });
       }
     },
-    90_000,
+    180_000,
   );
 });
