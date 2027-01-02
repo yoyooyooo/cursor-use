@@ -12,10 +12,26 @@ export const POOL_SLOT_STATES = [
   "IDLE_WARM",
   "LEASED",
   "FROZEN",
+  "ARCHIVING",
+  "ARCHIVE_PENDING",
+  "EVICTING",
   "ARCHIVED",
   "DEAD",
 ] as const;
 export type PoolSlotState = (typeof POOL_SLOT_STATES)[number];
+
+export const POOL_QUOTA_LANES = ["standard", "storage"] as const;
+export type PoolQuotaLane = (typeof POOL_QUOTA_LANES)[number];
+
+export const ROTATION_STATES = [
+  "ACTIVE",
+  "SPAWNING_NEXT",
+  "WARMING_UP",
+  "CUTOVER_INTENT",
+  "DRAINING_OLD",
+  "ARCHIVED",
+] as const;
+export type RotationState = (typeof ROTATION_STATES)[number];
 
 export const POOL_PRIORITIES = ["high", "normal", "eco"] as const;
 export type PoolPriority = (typeof POOL_PRIORITIES)[number];
@@ -24,6 +40,7 @@ export const DEFAULT_POOL_MAX_ACTIVE_VMS = 24;
 export const MAX_POOL_ACTIVE_VMS = 120;
 export const DEFAULT_POOL_KEEP_WARM_SECONDS = 900; // 15m
 export const DEFAULT_POOL_LEASE_TTL_SECONDS = 1800; // 30m
+export const DEFAULT_ROTATE_AFTER_SECONDS = 75_600; // 21h
 
 export const PoolSlotDescriptorSchema = Schema.Struct({
   schema: Schema.Literal("cursor-use.pool.descriptor.v1"),
@@ -32,6 +49,7 @@ export const PoolSlotDescriptorSchema = Schema.Struct({
   requestId: Schema.String,
   leaseId: Schema.optional(Schema.String),
   envName: Schema.String,
+  quotaLane: Schema.optional(Schema.Literals(POOL_QUOTA_LANES)),
   platform: Schema.Literals(POOL_PLATFORMS),
   hibernateSemantics: Schema.Literals(POOL_HIBERNATE_MODES),
   sshUser: Schema.String,
@@ -68,6 +86,7 @@ export type PoolSlotRecord = {
   readonly agentId: string;
   readonly vmName?: string | undefined;
   readonly envName: string;
+  readonly quotaLane?: PoolQuotaLane | undefined;
   readonly platform: PoolPlatform;
   readonly hibernateSemantics: PoolHibernateSemantics;
   readonly state: PoolSlotState;
@@ -106,6 +125,38 @@ export type PoolLeaseRecord = {
   readonly descriptor?: PoolSlotDescriptor | undefined;
 };
 
+export type PoolRotationGroupRecord = {
+  readonly groupId: string;
+  readonly envName: string;
+  readonly quotaLane: PoolQuotaLane;
+  readonly state: RotationState;
+  readonly generationEpoch: number;
+  readonly attempt: number;
+  readonly rotateAfterSeconds: number;
+  readonly activeSlotId?: string | undefined;
+  readonly activeAgentId?: string | undefined;
+  readonly activeLeaseId?: string | undefined;
+  readonly activeEpochStartedAtMs?: number | undefined;
+  readonly nextSlotId?: string | undefined;
+  readonly nextAgentId?: string | undefined;
+  readonly nextLeaseId?: string | undefined;
+  readonly nextRequestId?: string | undefined;
+  readonly drainingSlotId?: string | undefined;
+  readonly drainingAgentId?: string | undefined;
+  readonly drainingLeaseId?: string | undefined;
+  readonly drainingEpoch?: number | undefined;
+  readonly lastError?: string | undefined;
+  readonly updatedAt: string;
+};
+
+export type PoolArchiveTargetInspection =
+  | { readonly status: "active"; readonly slot: PoolSlotRecord; readonly lease: PoolLeaseRecord }
+  | { readonly status: "reentrant"; readonly slot: PoolSlotRecord; readonly lease?: PoolLeaseRecord | undefined }
+  | { readonly status: "already_archived"; readonly slot: PoolSlotRecord; readonly lease?: PoolLeaseRecord | undefined }
+  | { readonly status: "self_protected"; readonly slot: PoolSlotRecord; readonly lease?: PoolLeaseRecord | undefined }
+  | { readonly status: "conflict"; readonly slot: PoolSlotRecord; readonly activeLeaseId: string }
+  | { readonly status: "not_found" };
+
 export type ClaimedWarmSlotItem = {
   readonly slot: PoolSlotRecord;
   readonly lease: PoolLeaseRecord;
@@ -123,12 +174,17 @@ export class PoolStore extends Context.Service<PoolStore, {
   readonly listSlots: (filter?: {
     readonly envName?: string | undefined;
     readonly state?: PoolSlotState | undefined;
+    readonly quotaLane?: PoolQuotaLane | undefined;
     readonly nowMs?: number | undefined;
   }) => Effect.Effect<ReadonlyArray<PoolSlotRecord>, Fault>;
   readonly listActiveLeases: (ownerId?: string, nowMs?: number) => Effect.Effect<ReadonlyArray<PoolLeaseRecord>, Fault>;
   readonly findLeaseById: (leaseId: string) => Effect.Effect<PoolLeaseRecord | undefined, Fault>;
   readonly claimWarmSlots: (input: {
     readonly envName: string;
+    readonly quotaLane?: PoolQuotaLane | undefined;
+    readonly warmOnly?: boolean | undefined;
+    readonly freshColdOnly?: boolean | undefined;
+    readonly hostQuotaEnv?: Readonly<Record<string, string | undefined>> | undefined;
     readonly count?: number | undefined;
     readonly requestIdPrefix?: string | undefined;
     readonly requestIds?: ReadonlyArray<string> | undefined;
@@ -151,6 +207,8 @@ export class PoolStore extends Context.Service<PoolStore, {
     readonly requestId: string;
     readonly ownerId: string;
     readonly envName: string;
+    readonly quotaLane?: PoolQuotaLane | undefined;
+    readonly hostQuotaEnv?: Readonly<Record<string, string | undefined>> | undefined;
     readonly maxActiveVms: number;
     readonly reservationTtlMs?: number | undefined;
     readonly nowMs?: number | undefined;
@@ -164,6 +222,8 @@ export class PoolStore extends Context.Service<PoolStore, {
   readonly registerColdSlotLease: (input: {
     readonly slot: PoolSlotRecord;
     readonly requestId: string;
+    readonly leaseId?: string | undefined;
+    readonly quotaLane?: PoolQuotaLane | undefined;
     readonly ownerId: string;
     readonly priority: PoolPriority;
     readonly ttlSeconds: number;
@@ -193,14 +253,23 @@ export class PoolStore extends Context.Service<PoolStore, {
     readonly protectArchiveForSelf?: boolean | undefined;
     readonly nowMs?: number | undefined;
   }) => Effect.Effect<ReadonlyArray<{ readonly lease: PoolLeaseRecord; readonly slot: PoolSlotRecord }>, Fault>;
+  readonly inspectArchiveReleaseTarget: (input: {
+    readonly slotId?: string | undefined;
+    readonly agentId?: string | undefined;
+    readonly leaseId?: string | undefined;
+    readonly excludeSelfAgentId?: string | undefined;
+    readonly nowMs?: number | undefined;
+  }) => Effect.Effect<PoolArchiveTargetInspection, Fault>;
   readonly beginLeaseTeardown: (input: {
     readonly leaseId: string;
+    readonly archive?: boolean | undefined;
     readonly holdDurationMs?: number | undefined;
     readonly nowMs?: number | undefined;
   }) => Effect.Effect<{ readonly claimed: boolean; readonly previousExpiresAtMs?: number | undefined }, Fault>;
   readonly abortLeaseTeardown: (input: {
     readonly leaseId: string;
     readonly restoreExpiresAtMs: number;
+    readonly nowMs?: number | undefined;
   }) => Effect.Effect<void, Fault>;
   readonly finalizeLeaseRelease: (input: {
     readonly leaseId: string;
@@ -236,4 +305,13 @@ export class PoolStore extends Context.Service<PoolStore, {
     readonly enforceDelegatedOwner?: boolean | undefined;
     readonly nowMs?: number | undefined;
   }) => Effect.Effect<{ readonly lease: PoolLeaseRecord; readonly slot: PoolSlotRecord }, Fault>;
+  readonly getRotationGroup: (groupId: string) => Effect.Effect<PoolRotationGroupRecord | undefined, Fault>;
+  readonly listRotationGroups: (envName?: string) => Effect.Effect<ReadonlyArray<PoolRotationGroupRecord>, Fault>;
+  readonly upsertRotationGroup: (group: PoolRotationGroupRecord) => Effect.Effect<PoolRotationGroupRecord, Fault>;
+  readonly advanceRotationAttemptAndClearReservation: (input: {
+    readonly groupId: string;
+    readonly clearRequestId?: string | undefined;
+    readonly lastError?: string | undefined;
+    readonly nowMs?: number | undefined;
+  }) => Effect.Effect<PoolRotationGroupRecord, Fault>;
 }>()("cursor-use/PoolStore") {}

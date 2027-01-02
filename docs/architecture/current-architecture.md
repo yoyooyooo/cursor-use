@@ -43,6 +43,7 @@ cursor-use/
       remote-host.ts
     workflows/
       job.ts
+      rotation.ts
       run-task.ts
       vm-cluster.ts
       vm-lifecycle.ts
@@ -71,6 +72,7 @@ cursor-use/
       cursor-api.ts
       cursor-events.ts
       env-config.ts
+      host-quota.ts
       http-boundary.ts
       id-gen.ts
       quota.ts

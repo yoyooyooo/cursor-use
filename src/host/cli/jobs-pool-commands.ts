@@ -10,15 +10,17 @@ import {
   DEFAULT_BUNDLE_PULL_TIMEOUT_SECONDS,
 } from "../../modules/artifacts/bundle.ts";
 import {
-  DEFAULT_POOL_MAX_ACTIVE_VMS,
+  DEFAULT_ROTATE_AFTER_SECONDS,
   MAX_POOL_ACTIVE_VMS,
   POOL_PRIORITIES,
+  POOL_QUOTA_LANES,
   POOL_SLOT_STATES,
 } from "../../modules/pool/ports.ts";
 import * as poolOps from "../../modules/pool/service.ts";
 import { MAX_ARTIFACT_DOWNLOAD_BYTES } from "../../platform/artifact-downloader.ts";
 import { inferCallerPoolContext } from "../../platform/caller-context.ts";
 import * as jobOps from "../../workflows/job.ts";
+import * as rotationOps from "../../workflows/rotation.ts";
 import { respond, writeJson } from "../output.ts";
 import {
   booleanFlag,
@@ -256,7 +258,9 @@ const poolStatusCommand = Command.make(
     env: optionalString("env"),
     state: Flag.Literals("state", POOL_SLOT_STATES).pipe(
       Flag.optional,
-      Flag.withDescription("Filter by slot state (HOT_IDLE | IDLE_WARM | LEASED | FROZEN | ARCHIVED | DEAD)."),
+      Flag.withDescription(
+        "Filter by slot state (HOT_IDLE | IDLE_WARM | LEASED | FROZEN | ARCHIVING | ARCHIVE_PENDING | EVICTING | ARCHIVED | DEAD).",
+      ),
     ),
     ownerId: optionalString("owner-id"),
     noSync: booleanFlag("no-sync").pipe(
@@ -285,6 +289,10 @@ export const poolCommand = Command.make("pool").pipe(
       {
         env: Flag.String("env").pipe(
           Flag.withDescription("Target saved Cloud Agent environment name (e.g. my-linux-env, my-macos-env, my-windows-env)."),
+        ),
+        quotaLane: Flag.Literals("quota-lane", POOL_QUOTA_LANES).pipe(
+          Flag.optional,
+          Flag.withDescription("Dual-lane host quota accounting bucket: standard | storage (default: standard)."),
         ),
         min: boundedIntFlag("min", 1, MAX_POOL_ACTIVE_VMS).pipe(
           Flag.withDefault(1),
@@ -321,8 +329,16 @@ export const poolCommand = Command.make("pool").pipe(
           Flag.withDescription("Lease priority: high | normal | eco (default: normal)."),
         ),
         maxActiveVms: boundedIntFlag("max-active-vms", 1, MAX_POOL_ACTIVE_VMS).pipe(
-          Flag.withDefault(DEFAULT_POOL_MAX_ACTIVE_VMS),
-          Flag.withDescription(`Global active pool VM ceiling (1-${MAX_POOL_ACTIVE_VMS}; default 24).`),
+          Flag.optional,
+          Flag.withDescription(
+            `Active standard-lane pool VM ceiling (1-${MAX_POOL_ACTIVE_VMS}; defaults to 18 under host-quota mode, 24 standalone).`,
+          ),
+        ),
+        warmOnly: booleanFlag("warm-only").pipe(
+          Flag.withDescription("Claim only already-warm pool slots without waking FROZEN slots or cold-launching new VMs."),
+        ),
+        freshCold: booleanFlag("fresh-cold").pipe(
+          Flag.withDescription("Bypass warm/frozen slot reuse and cold-launch fresh generation VM(s) directly."),
         ),
         keepSimulator: booleanFlag("keep-simulator").pipe(
           Flag.withDescription("Pass MACOS_KEEP_SIMULATOR=1 during macOS wake self-healing."),
@@ -372,6 +388,7 @@ export const poolCommand = Command.make("pool").pipe(
           const inferred = inferCallerPoolContext();
           const res = yield* poolOps.poolAcquire({
             env: args.env,
+            quotaLane: optional(args.quotaLane),
             min: args.min,
             max: optional(args.max),
             keepWarm: optional(args.keepWarm),
@@ -383,7 +400,9 @@ export const poolCommand = Command.make("pool").pipe(
             affinity: optional(args.affinity) ?? inferred.affinity,
             purpose: optional(args.purpose) ?? inferred.purpose,
             priority: optional(args.priority),
-            maxActiveVms: args.maxActiveVms,
+            maxActiveVms: optional(args.maxActiveVms),
+            warmOnly: args.warmOnly,
+            freshColdOnly: args.freshCold,
             keepSimulator: args.keepSimulator,
             requestId: optional(args.requestId),
             exportDescriptor: args.exportDescriptor,
@@ -439,6 +458,19 @@ export const poolCommand = Command.make("pool").pipe(
           allowDirty: booleanFlag("allow-dirty").pipe(
             Flag.withDescription("Proceed with VM teardown even if dirty/unpushed git worktrees are detected."),
           ),
+          waitArtifactsTimeout: durationFlag("wait-artifacts-timeout", { minSeconds: 5, maxSeconds: 1800 }).pipe(
+            Flag.withAlias("wait-timeout"),
+            Flag.optional,
+            Flag.withDescription(
+              "Duration to wait for terminal run status and finalized S3 artifacts before archiving (5-1800s; default 35s, --wait-timeout alias).",
+            ),
+          ),
+          requireFinishedArtifacts: Flag.String("require-finished-artifacts").pipe(
+            Flag.atLeast(0),
+            Flag.withDescription(
+              "Require finalized non-zero `/opt/cursor/artifacts/<path>` S3 upload(s) before archiving (repeatable or comma-separated).",
+            ),
+          ),
         },
         (args) =>
           respond(
@@ -448,12 +480,17 @@ export const poolCommand = Command.make("pool").pipe(
               const expAgentId = optional(args.agentId);
               const expLeaseId = optional(args.leaseId);
               const expOwnerId = optional(args.ownerId);
+              const isLeasePositional = Boolean(pos && (pos.startsWith("lease_") || pos.startsWith("sys-rot:")));
               const slotId = expSlotId ?? (pos?.startsWith("slot-") ? pos : undefined);
               const agentId = expAgentId ?? (pos?.startsWith("bc-") ? pos : undefined);
-              const leaseId = expLeaseId ?? (pos?.startsWith("lease_") ? pos : undefined);
+              const leaseId = expLeaseId ?? (isLeasePositional ? pos : undefined);
               const ownerId =
                 expOwnerId
-                ?? (pos && !pos.startsWith("slot-") && !pos.startsWith("bc-") && !pos.startsWith("lease_") ? pos : undefined);
+                ?? (pos && !pos.startsWith("slot-") && !pos.startsWith("bc-") && !isLeasePositional ? pos : undefined);
+              const requiredArtifacts = args.requireFinishedArtifacts
+                .flatMap((entry) => entry.split(","))
+                .map((s) => s.trim())
+                .filter(Boolean);
               return yield* poolOps.poolRelease({
                 slotId,
                 agentId,
@@ -461,6 +498,8 @@ export const poolCommand = Command.make("pool").pipe(
                 ownerId,
                 keepWarm: optional(args.keepWarm),
                 archive: args.archive,
+                waitArtifactsTimeoutSeconds: optional(args.waitArtifactsTimeout),
+                ...(requiredArtifacts.length > 0 ? { requireFinishedArtifacts: requiredArtifacts } : {}),
                 saveBundleDir: optional(args.saveBundle),
                 savePatchDir: optional(args.savePatch),
                 allowDirty: args.allowDirty,
@@ -515,6 +554,33 @@ export const poolCommand = Command.make("pool").pipe(
         ),
     ).pipe(
       Command.withDescription("Renew a child pool lease at 0 LLM tokens and report whether a 22h rollover is recommended."),
+    ),
+    Command.make(
+      "reconcile",
+      {
+        env: optionalString("env").pipe(
+          Flag.withDescription("Restrict reconciliation to a single Cloud Agent environment name."),
+        ),
+        keylessOnly: booleanFlag("keyless-only").pipe(
+          Flag.withDescription("Run SSH hold maintenance and SQLite lease reaping only without calling Cursor Cloud API."),
+        ),
+        rotateAfter: durationFlag("rotate-after", { minSeconds: 60, maxSeconds: 85_800 }).pipe(
+          Flag.withDefault(DEFAULT_ROTATE_AFTER_SECONDS),
+          Flag.withDescription("Managed rotation age threshold in seconds or duration (60-85800s; default 75600s / 21h)."),
+        ),
+        dryRun: booleanFlag("dry-run"),
+      },
+      (args) =>
+        respond(
+          rotationOps.poolReconcile({
+            env: optional(args.env),
+            keylessOnly: args.keylessOnly,
+            rotateAfterSeconds: args.rotateAfter,
+            dryRun: args.dryRun,
+          }),
+        ),
+    ).pipe(
+      Command.withDescription("Reconcile pool leases, dual-branch SSH holds, and ARCHIVE_PENDING Cloud VM retirements."),
     ),
     Command.make(
       "heartbeat",

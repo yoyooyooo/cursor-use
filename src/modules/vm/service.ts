@@ -2066,6 +2066,7 @@ export type VmUpLaunchOptions = {
   readonly skipReviewerRequest?: boolean | undefined;
   readonly agentId?: string | undefined;
   readonly requestId?: string | undefined;
+  readonly exactFingerprint?: string | undefined;
   readonly ttlSeconds?: number | undefined;
   readonly sshUser?: string | undefined;
   readonly tailscaleTag?: string | undefined;
@@ -2168,7 +2169,7 @@ export function previewVmUp(options: VmUpLaunchOptions, config: UserConfig) {
   };
 }
 
-const deriveRequestNonce = (requestId?: string): string | undefined => {
+export const deriveRequestNonce = (requestId?: string): string | undefined => {
   if (!requestId) return undefined;
   const h = createHash("sha256").update(`vm-lease:${requestId}`).digest("hex");
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
@@ -2337,6 +2338,7 @@ export const vmUp = Effect.fn("vm.up")(
         pushToRef: options.pushToRef,
         skipReviewerRequest: options.skipReviewerRequest,
         requestId: options.requestId,
+        exactFingerprint: options.exactFingerprint,
       });
       const receipt = launched.receipt;
       const agentId = receipt.agentId;
@@ -3887,6 +3889,7 @@ export type VmDownOptions = {
   readonly agentId?: string | undefined;
   readonly requestId?: string | undefined;
   readonly pullArtifactsDir?: string | undefined;
+  readonly requireFinishedArtifacts?: ReadonlyArray<string> | undefined;
   readonly artifactOptions?: DownloadOptions | undefined;
   readonly archive?: boolean | undefined;
   readonly saveBundleDir?: string | undefined;
@@ -3897,6 +3900,17 @@ export type VmDownOptions = {
   readonly waitTimeoutSeconds?: number | undefined;
   readonly preResolvedTarget?: ResolvedVmTarget | undefined;
 };
+
+export function normalizeRequiredArtifactRelPath(raw: string): string {
+  let cleaned = raw.trim().replace(/^\/+/, "");
+  if (cleaned.startsWith("opt/cursor/artifacts/")) {
+    cleaned = cleaned.slice("opt/cursor/artifacts/".length).replace(/^\/+/, "");
+  }
+  if (cleaned.startsWith("artifacts/")) {
+    cleaned = cleaned.slice("artifacts/".length).replace(/^\/+/, "");
+  }
+  return cleaned.replace(/^\/+/, "");
+}
 
 export type VmDownLifecycleHooks<RHook = never> = {
   readonly cascadeRevokeParent: (input: {
@@ -3927,12 +3941,29 @@ export const vmDownCore = Effect.fn("vm.down")(function* <RHook = never>(
       resolveVmDefaults(config, { sshUser: options.sshUser, tailscaleTag: options.tailscaleTag }),
     );
     const waitTimeoutSeconds = options.waitTimeoutSeconds ?? 35;
+    const requiredArtifactPaths = yield* operations.validate(() => {
+      assertInput(
+        Number.isInteger(waitTimeoutSeconds) && waitTimeoutSeconds >= 5 && waitTimeoutSeconds <= 1800,
+        "--wait-timeout must be between 5 and 1800 seconds.",
+      );
+      if (!options.requireFinishedArtifacts || options.requireFinishedArtifacts.length === 0) {
+        return [] as ReadonlyArray<string>;
+      }
+      const normalized: string[] = [];
+      for (const raw of options.requireFinishedArtifacts) {
+        const rel = normalizeRequiredArtifactRelPath(raw);
+        assertInput(
+          rel.length > 0 && !rel.split("/").some((part) => part === ".." || part === "." || part === ""),
+          `Invalid --require-finished-artifacts path "${raw}".`,
+        );
+        if (!normalized.includes(rel)) normalized.push(rel);
+      }
+      return normalized;
+    });
+    const hasRequiredFinishedArtifacts = requiredArtifactPaths.length > 0;
     const artifactsRoot = options.pullArtifactsDir !== undefined
       ? yield* operations.validate(() => prepareArtifactsRoot(options.pullArtifactsDir!))
       : undefined;
-    yield* operations.validate(() => {
-      assertInput(Number.isInteger(waitTimeoutSeconds) && waitTimeoutSeconds >= 5 && waitTimeoutSeconds <= 300, "--wait-timeout must be between 5 and 300 seconds.");
-    });
 
     const target = options.preResolvedTarget ?? (yield* resolveTargetVm({
       name: options.name,
@@ -3951,6 +3982,12 @@ export const vmDownCore = Effect.fn("vm.down")(function* <RHook = never>(
       return yield* Effect.fail(new Fault({
         code: "INVALID_INPUT",
         message: "--pull-artifacts on `vm down` requires a known agentId and CURSOR_API_KEY.",
+      }));
+    }
+    if (hasRequiredFinishedArtifacts && (!target.agentId || !hasApiKey)) {
+      return yield* Effect.fail(new Fault({
+        code: "INVALID_INPUT",
+        message: "--require-finished-artifacts on `vm down` requires a known agentId and CURSOR_API_KEY.",
       }));
     }
     if (options.archive && (!target.agentId || !hasApiKey)) {
@@ -3977,7 +4014,7 @@ export const vmDownCore = Effect.fn("vm.down")(function* <RHook = never>(
       savedBundles = gate.savedBundles;
     }
 
-    let releaseMethod: "ssh-lease-file" | "api-cancel" | "already-idle" | undefined;
+    let releaseMethod: "ssh-lease-file" | "api-cancel" | "already-idle" | "observed_finished" | undefined;
     if (target.host) {
       const rmRes = yield* Effect.result(transport.sshExec({
         host: target.host,
@@ -3993,18 +4030,59 @@ export const vmDownCore = Effect.fn("vm.down")(function* <RHook = never>(
 
     let terminalStatus: string | undefined;
     let usageSummary: unknown;
-    const leaseRunId = target.runId;
+    let leaseRunId = target.runId;
     const downloadedArtifacts: Array<{ artifactPath: string } & DownloadReceipt> = [];
 
+    const verifyRequiredFinishedArtifacts = (
+      agentId: string,
+      runId: string | undefined,
+      observedTerminalStatus: string | undefined,
+      listedItems: ReadonlyArray<{ readonly path: string; readonly sizeBytes?: number | undefined }>,
+    ) =>
+      Effect.gen(function* () {
+        if (!hasRequiredFinishedArtifacts) return;
+        if (observedTerminalStatus !== "FINISHED") {
+          return yield* Effect.fail(new Fault({
+            code: "RUN_UNSUCCESSFUL",
+            message: `Refusing to archive VM "${agentId}" with --require-finished-artifacts because run ended with ${observedTerminalStatus ?? "unknown"} (expected FINISHED).`,
+            details: { agentId, runId, terminalStatus: observedTerminalStatus, requiredArtifacts: requiredArtifactPaths },
+          }));
+        }
+        const byNormalizedPath = new Map<string, { readonly path: string; readonly sizeBytes: number }>();
+        for (const item of listedItems) {
+          const norm = normalizeRequiredArtifactRelPath(item.path);
+          if (norm.length > 0) {
+            byNormalizedPath.set(norm, { path: item.path, sizeBytes: item.sizeBytes ?? 0 });
+          }
+        }
+        const missingOrEmpty: string[] = [];
+        for (const reqRel of requiredArtifactPaths) {
+          const found = byNormalizedPath.get(reqRel);
+          if (!found || found.sizeBytes <= 0) {
+            missingOrEmpty.push(reqRel);
+          }
+        }
+        if (missingOrEmpty.length > 0) {
+          return yield* Effect.fail(new Fault({
+            code: "ARTIFACT_MISSING",
+            message: `Refusing to archive VM "${agentId}": required finished S3 artifact(s) missing or empty (sizeBytes <= 0): ${missingOrEmpty.join(", ")}.`,
+            details: { agentId, runId, missingOrEmpty, requiredArtifacts: requiredArtifactPaths },
+          }));
+        }
+      });
+
     if (target.agentId && hasApiKey) {
-      yield* operations.getAgent(target.agentId);
+      const agent = yield* operations.getAgent(target.agentId);
+      if (!leaseRunId && hasRequiredFinishedArtifacts) {
+        leaseRunId = agent.latestRunId;
+      }
       if (leaseRunId) {
         const initialRun = yield* operations.getRun(target.agentId, leaseRunId);
         if (operations.terminalRunStatuses.has(initialRun.status)) {
           terminalStatus = initialRun.status;
-          releaseMethod = releaseMethod ?? "already-idle";
+          releaseMethod = releaseMethod ?? (hasRequiredFinishedArtifacts ? "observed_finished" : "already-idle");
         } else {
-          if (releaseMethod !== "ssh-lease-file") {
+          if (releaseMethod !== "ssh-lease-file" && !hasRequiredFinishedArtifacts) {
             yield* operations.cancelRun(target.agentId, leaseRunId);
             releaseMethod = "api-cancel";
           }
@@ -4013,11 +4091,12 @@ export const vmDownCore = Effect.fn("vm.down")(function* <RHook = never>(
             const run = yield* operations.getRun(target.agentId, leaseRunId);
             if (operations.terminalRunStatuses.has(run.status)) {
               terminalStatus = run.status;
+              releaseMethod ??= "observed_finished";
               break;
             }
             yield* Effect.sleep(2_000);
           }
-          if (!terminalStatus) {
+          if (!terminalStatus && !hasRequiredFinishedArtifacts) {
             yield* Effect.ignore(operations.cancelRun(target.agentId, leaseRunId));
             releaseMethod = "api-cancel";
             const cancelDeadline = (yield* Clock.currentTimeMillis) + 12_000;
@@ -4033,7 +4112,9 @@ export const vmDownCore = Effect.fn("vm.down")(function* <RHook = never>(
           if (!terminalStatus) {
             return yield* Effect.fail(new Fault({
               code: "WAIT_TIMEOUT",
-              message: "Requested VM release/cancellation, but the cloud run did not reach a terminal status before deadline.",
+              message: hasRequiredFinishedArtifacts
+                ? "Cloud run did not reach FINISHED before --wait-timeout deadline (cancelRun suppressed by --require-finished-artifacts)."
+                : "Requested VM release/cancellation, but the cloud run did not reach a terminal status before deadline.",
               details: { agentId: target.agentId, runId: leaseRunId, releaseMethod },
             }));
           }
@@ -4041,9 +4122,11 @@ export const vmDownCore = Effect.fn("vm.down")(function* <RHook = never>(
         const summaryRes = artifactsRoot !== undefined
           ? { _tag: "Success" as const, success: yield* operations.agentResult(target.agentId, leaseRunId) }
           : yield* Effect.result(operations.agentResult(target.agentId, leaseRunId));
+        let observedArtifactItems: ReadonlyArray<{ readonly path: string; readonly sizeBytes?: number | undefined }> | undefined;
         if (summaryRes._tag === "Success") {
           usageSummary = summaryRes.success.usage;
           terminalStatus = terminalStatus ?? summaryRes.success.run.status;
+          observedArtifactItems = summaryRes.success.artifacts.items;
           if (artifactsRoot !== undefined) {
             for (const item of summaryRes.success.artifacts.items) {
               const outputPath = yield* operations.validate(() => resolveSafeArtifactOutput(artifactsRoot, item.path));
@@ -4057,7 +4140,19 @@ export const vmDownCore = Effect.fn("vm.down")(function* <RHook = never>(
             }
           }
         }
+        if (hasRequiredFinishedArtifacts) {
+          releaseMethod ??= "observed_finished";
+          const itemsToVerify = observedArtifactItems ?? (yield* operations.listArtifacts(target.agentId)).items;
+          yield* verifyRequiredFinishedArtifacts(target.agentId, leaseRunId, terminalStatus, itemsToVerify);
+        }
       } else {
+        if (hasRequiredFinishedArtifacts) {
+          return yield* Effect.fail(new Fault({
+            code: "RUN_UNSUCCESSFUL",
+            message: `Cannot verify --require-finished-artifacts on VM "${target.agentId}" because no runId / latestRunId was found.`,
+            details: { agentId: target.agentId, requiredArtifacts: requiredArtifactPaths },
+          }));
+        }
         if (artifactsRoot !== undefined) {
           const listed = yield* operations.listArtifacts(target.agentId);
           for (const item of listed.items) {
@@ -4141,12 +4236,96 @@ export const vmDownCore = Effect.fn("vm.down")(function* <RHook = never>(
     };
 });
 
+export const adoptLaunchedVmReady = Effect.fn("vm.adoptLaunchedVmReady")(function* (input: {
+  readonly agentId: string;
+  readonly runId: string;
+  readonly requestId: string;
+  readonly createdAt: string;
+  readonly envName: string;
+  readonly vmName?: string | undefined;
+  readonly ttlSeconds?: number | undefined;
+  readonly timeoutSeconds?: number | undefined;
+}) {
+  const config = yield* loadUserConfig();
+  const { ttlSeconds, sshUser, sshUsers, explicitSshUser, tailscaleTag, connectTimeoutSeconds } = yield* operations.validate(() =>
+    resolveVmDefaults(config, { ttlSeconds: input.ttlSeconds }),
+  );
+  const timeoutSeconds = input.timeoutSeconds ?? DEFAULT_VM_UP_TIMEOUT_SECONDS;
+  const createdMs = Date.parse(input.createdAt);
+  const minStartedAtEpoch = Number.isFinite(createdMs)
+    ? Math.floor(createdMs / 1000) - 5
+    : Math.floor((yield* Clock.currentTimeMillis) / 1000) - 5;
+  const expectedNonce = deriveRequestNonce(input.requestId) ?? input.requestId;
+
+  const ready = yield* waitForVmReady({
+    agentId: input.agentId,
+    runId: input.runId,
+    expectedNonce,
+    requestId: input.requestId,
+    sshUser,
+    sshUsers,
+    explicitSshUser,
+    tailscaleTag,
+    connectTimeoutSeconds,
+    timeoutSeconds,
+    preExistingHosts: new Set<string>(),
+    minStartedAtEpoch,
+  });
+
+  const launchedSshUser = explicitSshUser
+    ? sshUser
+    : (ready.sshUser ?? (isSafeCandidateSshUser(ready.readyMeta?.user) ? ready.readyMeta!.user : sshUser));
+
+  const transport = yield* VmTransport;
+  const latestPeers = yield* transport.tailscalePeers();
+  const verifiedHost = ready.host && isVerifiedTailscalePeerHost(latestPeers, ready.host, tailscaleTag)
+    ? ready.host
+    : undefined;
+
+  if (!verifiedHost) {
+    return yield* Effect.fail(new Fault({
+      code: "POOL_WAKE_FAILED",
+      message: `Adopted VM "${input.agentId}" did not establish a verified Tailscale SSH address.`,
+    }));
+  }
+
+  const stamped = yield* stampAndRecordVmLease({
+    host: verifiedHost,
+    sshUser: launchedSshUser,
+    connectTimeoutSeconds,
+    ttlSeconds,
+    agentId: input.agentId,
+    expectedNonce,
+    runId: input.runId,
+    requestId: input.requestId,
+    environmentName: input.envName,
+    target: input.envName,
+    vmName: input.vmName,
+  });
+
+  const nowEpoch = yield* currentEpochSeconds;
+  const expiresAtEpoch = stamped.reachable
+    ? stamped.expiresAtEpoch
+    : (ready.readyMeta?.expiresAtEpoch ?? (nowEpoch + ttlSeconds));
+  return {
+    agentId: input.agentId,
+    runId: input.runId,
+    requestId: input.requestId,
+    host: verifiedHost,
+    ...(stamped.reachable && stamped.remoteHostname ? { hostname: stamped.remoteHostname } : {}),
+    sshUser: launchedSshUser,
+    syncDriver: stamped.reachable ? stamped.syncDriver : ("rsync" as const),
+    expiresAtEpoch,
+  };
+});
+
 function stampAndRecordVmLease(options: {
   readonly host: string;
   readonly sshUser: string;
   readonly connectTimeoutSeconds: number;
   readonly ttlSeconds: number;
   readonly agentId: string;
+  readonly expectedNonce?: string | undefined;
   readonly runId?: string | undefined;
   readonly requestId?: string | undefined;
   readonly environmentName?: string | undefined;

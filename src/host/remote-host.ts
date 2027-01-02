@@ -90,6 +90,7 @@ function isLocalOnlyCommand(args: ReadonlyArray<string>, subPath: ReadonlyArray<
       || key2 === "job resume"
       || key2 === "vm up"
       || key2 === "vm reconcile"
+      || key2 === "pool reconcile"
       || key2 === "pool acquire"
       || key3 === "vm cluster up"
     ) {
@@ -264,7 +265,7 @@ export function stripBenignSshMuxFallbackWarnings(stderr: string): string {
 }
 
 export function resolveForwardedCommandTimeoutMs(args: ReadonlyArray<string>): number {
-  const timeoutFlags = new Set(["--timeout", "--wait-timeout", "--ttl"]);
+  const timeoutFlags = new Set(["--timeout", "--wait-timeout", "--wait-artifacts-timeout", "--ttl"]);
   let maxRequestedSeconds = 0;
   for (let i = 0; i < args.length; i += 1) {
     const tok = args[i]!;

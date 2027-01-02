@@ -388,4 +388,55 @@ describe("five-layer unidirectional architecture & zero-cycle DAG", () => {
     );
     expect(forbiddenSrcWallClockPatterns[0]!.re.test(executableInterpolation)).toBe(true);
   });
+
+  test("segmented-morpheme private-domain blacklist scan passes across src/, skills/, docs/, .agents/, and README*", () => {
+    const ls = Bun.spawnSync(["git", "ls-files"], { cwd: repoRoot, stdout: "pipe", stderr: "pipe" });
+    expect(ls.exitCode).toBe(0);
+    const tracked = new TextDecoder().decode(ls.stdout).split("\n").map((s) => s.trim()).filter(Boolean);
+    const scoped = tracked.filter((rel) =>
+      rel.startsWith("src/")
+      || rel.startsWith("skills/")
+      || rel.startsWith("docs/")
+      || rel.startsWith(".agents/")
+      || /^README/i.test(rel),
+    );
+    expect(scoped.length).toBeGreaterThan(25);
+
+    const exactBoundaryTokens = [
+      ["p", "om"].join(""),
+      ["agent", "-kit"].join(""),
+      ["cursor", "-ephemeral"].join(""),
+      ["O", "MP"].join(""),
+      ["Da", "gu"].join(""),
+      ["CURSOR_USE_", "REMOTE_HUB"].join(""),
+    ];
+    const substringTokens = [
+      ["ops", "/hosts"].join(""),
+      ["mag", "pie"].join(""),
+      ["tail", "9146e0"].join(""),
+      ["dev", "Space"].join(""),
+      ["ntn", "-skills"].join(""),
+      ["phy", "jjy"].join(""),
+      ["imi", "le"].join(""),
+      ["100.126", ".6.125"].join(""),
+      ["gdrive", ":fleet-us"].join(""),
+    ];
+    const boundaryRe = new RegExp(`\\b(?:${exactBoundaryTokens.join("|")})\\b`, "i");
+    const violations: string[] = [];
+
+    for (const rel of scoped) {
+      const text = readFileSync(join(repoRoot, rel), "utf8");
+      const bMatch = text.match(boundaryRe);
+      if (bMatch) {
+        violations.push(`${rel}: ${bMatch[0]}`);
+      }
+      const lower = text.toLowerCase();
+      for (const sub of substringTokens) {
+        if (lower.includes(sub.toLowerCase())) {
+          violations.push(`${rel}: ${sub}`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
 });

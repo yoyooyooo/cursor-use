@@ -233,6 +233,8 @@ export function vmDown(options: VmDownWorkflowOptions) {
         leaseId: options.leaseId,
         keepWarm: options.keepWarm,
         archive: options.archive,
+        waitArtifactsTimeoutSeconds: options.waitTimeoutSeconds,
+        requireFinishedArtifacts: options.requireFinishedArtifacts,
         saveBundleDir: options.saveBundleDir,
         savePatchDir: options.savePatchDir,
         allowDirty: options.allowDirty,

@@ -963,7 +963,7 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
       }));
 
       const after24hReap = await Effect.runPromise(poolStore.listSlots({ envName: "env-linux", nowMs: baseNow }));
-      expect(after24hReap.find(s => s.slotId === "slot-000-ancient-frozen")?.state).toBe("ARCHIVED");
+      expect(after24hReap.find(s => s.slotId === "slot-000-ancient-frozen")?.state).toBe("ARCHIVE_PENDING");
 
       const claimedRecent = await Effect.runPromise(
         poolStore.claimWarmSlots({
@@ -1068,7 +1068,7 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
       expect(peakConcurrentProbes).toBeGreaterThanOrEqual(2);
 
       const postSlots = await Effect.runPromise(poolStore.listSlots({ envName: "env-linux" }));
-      expect(postSlots.find(s => s.slotId === "slot-f3-dead")?.state).toBe("ARCHIVED");
+      expect(postSlots.find(s => s.slotId === "slot-f3-dead")?.state).toBe("ARCHIVE_PENDING");
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }
