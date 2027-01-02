@@ -169,7 +169,7 @@ function downloadPinnedTla2ToolsJar(
           "--retry-delay",
           "2",
           "--retry-max-time",
-          "150",
+          "120",
           "--connect-timeout",
           "10",
           "--speed-time",
@@ -347,11 +347,14 @@ export function resolveTla2ToolsJar(
   const activeCacheRoot = xdgCache || join(homeDir, ".cache");
   const systemShareDir = options.systemShareDir ?? "/usr/local/share/tla2tools";
   const userPinnedCacheJar = join(activeCacheRoot, "tla2tools", PINNED_TLA2TOOLS_CACHE_FILENAME);
+  if (existsSync(userPinnedCacheJar)) {
+    if (hasPinnedTla2ToolsDigest(userPinnedCacheJar)) {
+      return userPinnedCacheJar;
+    }
+    return downloadPinnedTla2ToolsJar(userPinnedCacheJar, options.fetchIntoTempFile);
+  }
   const candidates = [
-    userPinnedCacheJar,
     join(activeCacheRoot, "tla2tools", "tla2tools.jar"),
-    join(homeDir, ".cache", "tla2tools", PINNED_TLA2TOOLS_CACHE_FILENAME),
-    join(homeDir, ".cache", "tla2tools", "tla2tools.jar"),
     join(systemShareDir, PINNED_TLA2TOOLS_CACHE_FILENAME),
     join(systemShareDir, "tla2tools.jar"),
   ];
