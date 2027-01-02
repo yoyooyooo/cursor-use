@@ -131,6 +131,8 @@ function makeSimulatedCloudHarness(stateDir: string, sharedStateDb?: StateDbServ
   const remoteLocks = new Map<string, { leaseId: string; ownerId: string; expiresAtEpoch: number }>();
   const remoteHolds = new Map<string, number>();
   const rejectRemoteLockExit17Hosts = new Set<string>();
+  const customHealExitByHost = new Map<string, { exitCode: number; stdout?: string; stderr?: string }>();
+  const failArchiveAgentIds = new Set<string>();
   const taintedReleaseHosts = new Set<string>();
   const unreachableSshHosts = new Set<string>();
 
@@ -246,6 +248,9 @@ function makeSimulatedCloudHarness(stateDir: string, sharedStateDb?: StateDbServ
         if (method === "POST" && path.endsWith("/archive") && path.startsWith("/v1/agents/")) {
           const id = decodeURIComponent(path.slice("/v1/agents/".length, -"/archive".length));
           archiveCalls += 1;
+          if (failArchiveAgentIds.has(id)) {
+            return yield* Effect.fail(new Fault({ code: "UPSTREAM_UNAVAILABLE", status: 503, message: "archive temporarily unavailable" }));
+          }
           const rec = agents.get(id);
           if (rec) {
             rec.archived = true;
@@ -372,6 +377,14 @@ function makeSimulatedCloudHarness(stateDir: string, sharedStateDb?: StateDbServ
 
         // 1. buildPoolSlotHealScript
         if (req.remoteCommand.includes("POOL_SLOT_READY")) {
+          const customExit = customHealExitByHost.get(req.host);
+          if (customExit) {
+            return {
+              exitCode: customExit.exitCode,
+              stdout: customExit.stdout ?? "",
+              stderr: customExit.stderr ?? "",
+            };
+          }
           if (rejectRemoteLockExit17Hosts.has(req.host)) {
             return { exitCode: 17, stdout: "", stderr: "" };
           }
@@ -389,7 +402,10 @@ function makeSimulatedCloudHarness(stateDir: string, sharedStateDb?: StateDbServ
         }
 
         // 2. buildFencedTeardownPrecheckScript
-        if (req.remoteCommand.includes("LOCK_CLEAR")) {
+        if (
+          req.remoteCommand.includes("LOCK_CLEAR")
+          || (req.remoteCommand.includes('rm -f "$HOME/.cursor-use/lock"') && !req.remoteCommand.includes("SLOT_TAINTED"))
+        ) {
           const existing = remoteLocks.get(req.host);
           if (existing && existing.expiresAtEpoch > nowEpoch && !req.remoteCommand.includes(existing.leaseId)) {
             return { exitCode: 0, stdout: "LOCK_OWNED_BY_OTHER\n", stderr: "" };
@@ -497,6 +513,8 @@ function makeSimulatedCloudHarness(stateDir: string, sharedStateDb?: StateDbServ
     remoteLocks,
     remoteHolds,
     rejectRemoteLockExit17Hosts,
+    customHealExitByHost,
+    failArchiveAgentIds,
     taintedReleaseHosts,
     unreachableSshHosts,
     apiCalls,
@@ -1799,4 +1817,190 @@ describe("AH-1967 cross-slot make-before-break rotation kernel, 12-step schema m
       rmSync(sandbox, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("AH-1967 R1 regressions: [P2-1] upgrades 4-col idx_pool_slots_pickup to 5-col, [P0-1] evicts SSH exit 1/16/19 & DB failures without HOT_IDLE leaks, and [P1-1] expands colliding 72h tombstone slot_id prefixes", async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "cu-ah1967-r1-rot-"));
+    try {
+      await withIsolatedHome(join(sandbox, "home"), async () => {
+        // 1. [P2-1]: 23-column `pool_slots` DB with legacy 4-column `idx_pool_slots_pickup` (missing `quota_lane`) upgrades to 5-column index
+        const idxDbPath = join(sandbox, "idx-upgrade.sqlite");
+        const idxDb = new Database(idxDbPath, { create: true });
+        try {
+          ensurePoolSchema(idxDb);
+          idxDb.exec(`
+            DROP INDEX idx_pool_slots_pickup;
+            CREATE INDEX idx_pool_slots_pickup
+              ON pool_slots(state, env_name, platform, vm_lease_expires_at_ms);
+          `);
+          const beforeSql = idxDb
+            .query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_pool_slots_pickup'")
+            .get()?.sql ?? "";
+          expect(beforeSql.includes("quota_lane")).toBe(false);
+
+          ensurePoolSchema(idxDb);
+          const afterSql = idxDb
+            .query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_pool_slots_pickup'")
+            .get()?.sql ?? "";
+          expect(afterSql.includes("quota_lane")).toBe(true);
+
+          // Subsequent hot-path call is idempotent
+          ensurePoolSchema(idxDb);
+          const afterSecondSql = idxDb
+            .query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_pool_slots_pickup'")
+            .get()?.sql ?? "";
+          expect(afterSecondSql).toBe(afterSql);
+        } finally {
+          idxDb.close();
+        }
+
+        // 2. [P1-1] + [P0-1]: 72h ARCHIVED tombstone colliding on 8-char prefix + SSH exit 1 / 16 / 19 (LOCK_GUARD_CONTENDED) eviction
+        const stateDir = join(sandbox, "state");
+        const harness = makeSimulatedCloudHarness(stateDir);
+        const keyedLayer = harness.makeLayer("crsr_r1_rot_key");
+        const nowMs = await Effect.runPromise(Clock.currentTimeMillis);
+        const nowIso = new Date(nowMs).toISOString();
+        const groupId = "r1-guard-grp";
+        const envName = "env-linux";
+
+        // Seed a 72h ARCHIVED tombstone row with `slot-samepref`
+        const tombstoneAgentId = "bc-samepref-0000-1111-2222-333333333333";
+        await Effect.runPromise(
+          harness.poolStore.upsertSlot({
+            slotId: "slot-samepref",
+            agentId: tombstoneAgentId,
+            vmName: "pool-env-linux-tomb",
+            envName,
+            quotaLane: "standard",
+            platform: "linux",
+            hibernateSemantics: "ram_and_disk",
+            state: "ARCHIVED",
+            host: "100.64.40.1",
+            sshUser: "ubuntu",
+            ephemeralRoot: "/dev/shm/cursor-slot",
+            reposRoot: "/workspace",
+            syncDriver: "rsync",
+            updatedAt: nowIso,
+          }),
+        );
+
+        // Pre-seed attempts a0 (SSH exit 1 tmpfs check), a1 (SSH exit 16 expired hold), a2 (SSH exit 19 LOCK_GUARD_CONTENDED with archive API 503 -> stays ARCHIVE_PENDING),
+        // and a3 (healthy VM whose agentId ALSO starts with `bc-samepref-...` to test [P1-1] prefix expansion!)
+        const seedAdoptedAttempt = async (
+          attempt: number,
+          agentId: string,
+          hostIp: string,
+          healFailure?: { exitCode: number; stdout?: string; stderr?: string },
+        ) => {
+          const reqId = buildRotationLaunchRequestId(groupId, 1, attempt);
+          harness.agents.set(agentId, {
+            id: agentId,
+            name: `pool-a${attempt}`,
+            envName,
+            status: "RUNNING",
+            archived: false,
+            latestRunId: `run-a${attempt}`,
+            runStatus: "RUNNING",
+            hostIp,
+            nonce: deriveRequestNonce(reqId)!,
+            artifacts: [],
+          });
+          harness.onlinePeerIps.add(hostIp);
+          if (healFailure) {
+            harness.customHealExitByHost.set(hostIp, healFailure);
+          }
+          await Effect.runPromise(
+            harness.receiptStore.prepare({
+              requestId: reqId,
+              operation: "launch",
+              account: "u-test",
+              fingerprint: `fp-${attempt}`,
+              agentId,
+              runId: `run-a${attempt}`,
+              state: "submitted",
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              target: envName,
+              environmentName: envName,
+            }),
+          );
+        };
+
+        const agExit1 = "bc-exit0001-1111-2222-3333-444444444444";
+        const agExit16 = "bc-exit0016-1111-2222-3333-444444444444";
+        const agExit19 = "bc-exit0019-1111-2222-3333-444444444444";
+        const agDbFail = "bc-dbfail03-1111-2222-3333-444444444444";
+        const agCollidingHealthy = "bc-samepref-9999-8888-7777-666666666666";
+
+        await seedAdoptedAttempt(0, agExit1, "100.64.41.1", { exitCode: 1, stdout: "", stderr: "" });
+        await seedAdoptedAttempt(1, agExit16, "100.64.41.2", { exitCode: 16, stdout: "", stderr: "" });
+        await seedAdoptedAttempt(2, agExit19, "100.64.41.3", { exitCode: 19, stdout: "", stderr: "LOCK_GUARD_CONTENDED" });
+        harness.failArchiveAgentIds.add(agExit19);
+        await seedAdoptedAttempt(3, agDbFail, "100.64.41.4");
+        await seedAdoptedAttempt(4, agCollidingHealthy, "100.64.41.5");
+
+        // Inject a targeted SQLite constraint failure on attempt 3's leaseId after remote `.lock` has been written!
+        const dbTrig = new Database(join(stateDir, "state.sqlite"));
+        dbTrig.exec(`
+          CREATE TRIGGER fail_a3_lease_insert
+          BEFORE INSERT ON pool_leases
+          WHEN NEW.lease_id = '${buildRotationDeterministicLeaseId(groupId, 1, 3)}'
+          BEGIN
+            SELECT RAISE(ABORT, 'SQLITE_CONSTRAINT: simulated pool_leases failure on a3');
+          END;
+        `);
+        dbTrig.close();
+
+        const rotated = await Effect.runPromise(
+          stepRotationGroup({
+            groupId,
+            envName,
+            maxSpawnAttempts: 7,
+          }).pipe(Effect.provide(keyedLayer)),
+        );
+
+        expect(rotated.generationEpoch).toBe(1);
+        expect(rotated.activeSlot?.agentId).toBe(agCollidingHealthy);
+        // [P1-1]: colliding prefix expanded past `slot-samepref` without touching tombstone row!
+        expect(rotated.activeSlot?.slotId).not.toBe("slot-samepref");
+        expect(rotated.activeSlot?.slotId.startsWith("slot-samepref")).toBe(true);
+
+        const slotsAfter = await Effect.runPromise(harness.poolStore.listSlots({ nowMs }));
+        expect(slotsAfter.find((s) => s.agentId === tombstoneAgentId)?.slotId).toBe("slot-samepref");
+        expect(slotsAfter.find((s) => s.agentId === agExit1)?.state).toBe("ARCHIVED");
+        expect(slotsAfter.find((s) => s.agentId === agExit16)?.state).toBe("ARCHIVED");
+        // agExit19 failed archive API (503) so it stays tracked in ARCHIVE_PENDING (never untracked orphan!)
+        expect(slotsAfter.find((s) => s.agentId === agExit19)?.state).toBe("ARCHIVE_PENDING");
+        // agDbFail failed SQLite registration after SSH lock -> remote lock cleared, slot archived (`ARCHIVED`), and attempt advanced to a4!
+        expect(slotsAfter.find((s) => s.agentId === agDbFail)?.state).toBe("ARCHIVED");
+        expect(harness.remoteLocks.has("100.64.41.4")).toBe(false);
+
+        // Passive discovery must NEVER draft an `ARCHIVE_PENDING` slot into `HOT_IDLE`!
+        await Effect.runPromise(
+          harness.poolStore.discoverSlot({
+            externallyLeased: false,
+            slot: {
+              slotId: slotsAfter.find((s) => s.agentId === agExit19)!.slotId,
+              agentId: agExit19,
+              vmName: "pool-a2",
+              envName,
+              platform: "linux",
+              hibernateSemantics: "ram_and_disk",
+              state: "HOT_IDLE",
+              host: "100.64.41.3",
+              sshUser: "ubuntu",
+              ephemeralRoot: "/dev/shm/cursor-slot",
+              reposRoot: "/workspace",
+              syncDriver: "rsync",
+              updatedAt: nowIso,
+            },
+          }),
+        );
+        const afterPassiveDiscover = await Effect.runPromise(harness.poolStore.listSlots({ nowMs }));
+        expect(afterPassiveDiscover.find((s) => s.agentId === agExit19)?.state).toBe("ARCHIVE_PENDING");
+        expect(afterPassiveDiscover.filter((s) => s.state === "HOT_IDLE")).toHaveLength(0);
+      });
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
 });

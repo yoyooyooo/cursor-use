@@ -1,6 +1,15 @@
 import { dlopen, FFIType } from "bun:ffi";
 import type { Database } from "bun:sqlite";
-import { closeSync, constants, lstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+} from "node:fs";
 import { dirname, resolve } from "node:path";
 import { Fault } from "../kernel/errors.ts";
 
@@ -12,6 +21,7 @@ export const HOST_QUOTA_DEFAULT_TOTAL_CAP = 21;
 export const HOST_QUOTA_ISOLATED_DEFAULT_STANDARD_CAP = 5;
 export const HOST_QUOTA_ISOLATED_DEFAULT_STORAGE_CAP = 3;
 export const HOST_QUOTA_ISOLATED_DEFAULT_SLOTS = 8;
+export const MAX_HOST_QUOTA_LEASES_BYTES = 262_144;
 
 const CB_HOT_IDLE_GRACE_SECONDS = 900;
 
@@ -118,7 +128,33 @@ export function resolveEffectiveMaxActiveVms(
 
 function ensureParentDirectory(filePath: string): string {
   const resolved = resolve(filePath);
-  mkdirSync(dirname(resolved), { recursive: true, mode: 0o755 });
+  const parentDir = dirname(resolved);
+  try {
+    const parentStat = lstatSync(parentDir);
+    if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+      throw new Fault({
+        code: "LOCAL_FILE_ERROR",
+        message: `Refusing host quota path whose parent "${parentDir}" is a symlink or non-directory.`,
+      });
+    }
+  } catch (error) {
+    if (error instanceof Fault) throw error;
+    const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
+    if (code !== "ENOENT") {
+      throw new Fault({
+        code: "LOCAL_FILE_ERROR",
+        message: `Unable to stat host quota parent directory "${parentDir}": ${String(error)}`,
+      });
+    }
+    mkdirSync(parentDir, { recursive: true, mode: 0o755 });
+    const createdStat = lstatSync(parentDir);
+    if (createdStat.isSymbolicLink() || !createdStat.isDirectory()) {
+      throw new Fault({
+        code: "LOCAL_FILE_ERROR",
+        message: `Refusing host quota path whose created parent "${parentDir}" is a symlink or non-directory.`,
+      });
+    }
+  }
   return resolved;
 }
 
@@ -158,7 +194,7 @@ export function withHostQuotaLock<A>(
   const openFlags = constants.O_CREAT | constants.O_RDWR | (constants.O_NOFOLLOW ?? 0);
   let fd: number;
   try {
-    fd = openSync(resolvedLockPath, openFlags, 0o644);
+    fd = openSync(resolvedLockPath, openFlags, 0o600);
   } catch (error) {
     throw new Fault({
       code: "LOCAL_FILE_ERROR",
@@ -168,6 +204,11 @@ export function withHostQuotaLock<A>(
 
   let locked = false;
   try {
+    try {
+      fchmodSync(fd, 0o600);
+    } catch {
+      // Best-effort permission tightening when lock file is owned by another user.
+    }
     let attempts = 0;
     while (true) {
       const rc = flockFn(fd, FLOCK_LOCK_EX);
@@ -225,7 +266,7 @@ function parseLeaseExpiryMs(record: Record<string, unknown>): {
     if (typeof raw === "string") {
       const trimmed = raw.trim();
       if (!trimmed) continue;
-      if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
         const num = Number(trimmed);
         if (!Number.isFinite(num) || num <= 0) {
           return { hasExpiry: true, expiresAtMs: 0, invalid: !Number.isFinite(num) };
@@ -254,21 +295,236 @@ function toNonNegativeInt(raw: unknown, fallback: number): number {
   return fallback;
 }
 
+function isLeaseScalarField(value: unknown): boolean {
+  return typeof value === "number" || typeof value === "string";
+}
+
+function hasLeasePayloadFields(rec: Record<string, unknown>): boolean {
+  return (
+    "slots" in rec
+    || "reservedSlots" in rec
+    || "reserved_slots" in rec
+    || "standardCap" in rec
+    || "standard_cap" in rec
+    || "storageCap" in rec
+    || "storage_cap" in rec
+    || "expiresAtMs" in rec
+    || "expires_at_ms" in rec
+    || "expiresAtEpoch" in rec
+    || "expires_at_epoch" in rec
+    || "expiresAt" in rec
+    || "expires_at" in rec
+  );
+}
+
+function isSingleLeaseRootObject(obj: Record<string, unknown>): boolean {
+  if (typeof obj.leaseId === "string" || typeof obj.lease_id === "string" || typeof obj.id === "string") {
+    return true;
+  }
+  return (
+    isLeaseScalarField(obj.slots)
+    || isLeaseScalarField(obj.reservedSlots)
+    || isLeaseScalarField(obj.reserved_slots)
+    || isLeaseScalarField(obj.standardCap)
+    || isLeaseScalarField(obj.standard_cap)
+    || isLeaseScalarField(obj.storageCap)
+    || isLeaseScalarField(obj.storage_cap)
+  );
+}
+
+function readHostQuotaLeasesTextSafe(
+  rawLeasesPath: string,
+  leaseId: string,
+): string | undefined {
+  const resolvedPath = resolve(rawLeasesPath);
+  const parentDir = dirname(resolvedPath);
+  try {
+    const parentStat = lstatSync(parentDir);
+    if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+      throw new Fault({
+        code: "POOL_CAPACITY_EXHAUSTED",
+        message: `Refusing CURSOR_USE_HOST_QUOTA_LEASES whose parent "${parentDir}" is a symlink or non-directory (fail-closed).`,
+        details: { leaseId, reason: "leases_parent_symlink" },
+      });
+    }
+  } catch (error) {
+    if (error instanceof Fault) throw error;
+    const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
+    if (code === "ENOENT") {
+      try {
+        mkdirSync(parentDir, { recursive: true, mode: 0o755 });
+        const createdParent = lstatSync(parentDir);
+        if (createdParent.isSymbolicLink() || !createdParent.isDirectory()) {
+          throw new Fault({
+            code: "POOL_CAPACITY_EXHAUSTED",
+            message: `Refusing CURSOR_USE_HOST_QUOTA_LEASES whose parent "${parentDir}" is a symlink or non-directory (fail-closed).`,
+            details: { leaseId, reason: "leases_parent_symlink" },
+          });
+        }
+      } catch (mkErr) {
+        if (mkErr instanceof Fault) throw mkErr;
+        throw new Fault({
+          code: "POOL_CAPACITY_EXHAUSTED",
+          message: `Unable to prepare parent directory for CURSOR_USE_HOST_QUOTA_LEASES at "${resolvedPath}" (fail-closed): ${String(mkErr)}`,
+          details: { leaseId, reason: "leases_parent_prepare_error" },
+        });
+      }
+    } else {
+      throw new Fault({
+        code: "POOL_CAPACITY_EXHAUSTED",
+        message: `Unable to stat parent directory of CURSOR_USE_HOST_QUOTA_LEASES at "${resolvedPath}" (fail-closed): ${String(error)}`,
+        details: { leaseId, reason: "leases_parent_stat_error" },
+      });
+    }
+  }
+
+  try {
+    const preStat = lstatSync(resolvedPath);
+    if (preStat.isSymbolicLink()) {
+      throw new Fault({
+        code: "POOL_CAPACITY_EXHAUSTED",
+        message: `Refusing symlink CURSOR_USE_HOST_QUOTA_LEASES at "${resolvedPath}" (fail-closed).`,
+        details: { leaseId, reason: "leases_file_symlink" },
+      });
+    }
+    if (!preStat.isFile()) {
+      throw new Fault({
+        code: "POOL_CAPACITY_EXHAUSTED",
+        message: `Refusing non-regular CURSOR_USE_HOST_QUOTA_LEASES at "${resolvedPath}" (fail-closed).`,
+        details: { leaseId, reason: "leases_file_not_regular" },
+      });
+    }
+    if (preStat.size < 0 || preStat.size >= MAX_HOST_QUOTA_LEASES_BYTES) {
+      throw new Fault({
+        code: "POOL_CAPACITY_EXHAUSTED",
+        message: `CURSOR_USE_HOST_QUOTA_LEASES at "${resolvedPath}" exceeds ${MAX_HOST_QUOTA_LEASES_BYTES - 1} bytes (${preStat.size} bytes, fail-closed).`,
+        details: { leaseId, reason: "leases_file_too_large", size: preStat.size },
+      });
+    }
+  } catch (error) {
+    if (error instanceof Fault) throw error;
+    const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
+    if (code === "ENOENT") {
+      if (leaseId.length > 0) {
+        throw new Fault({
+          code: "POOL_CAPACITY_EXHAUSTED",
+          message: `Host quota pre-lease "${leaseId}" not found because "${resolvedPath}" does not exist (fail-closed).`,
+          details: { leaseId, reason: "leases_file_enoent" },
+        });
+      }
+      return undefined;
+    }
+    throw new Fault({
+      code: "POOL_CAPACITY_EXHAUSTED",
+      message: `Unable to stat CURSOR_USE_HOST_QUOTA_LEASES at "${resolvedPath}" (fail-closed): ${String(error)}`,
+      details: { leaseId, reason: "leases_file_read_error" },
+    });
+  }
+
+  const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(resolvedPath, openFlags);
+  } catch (error) {
+    const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
+    if (code === "ENOENT") {
+      if (leaseId.length > 0) {
+        throw new Fault({
+          code: "POOL_CAPACITY_EXHAUSTED",
+          message: `Host quota pre-lease "${leaseId}" not found because "${resolvedPath}" does not exist (fail-closed).`,
+          details: { leaseId, reason: "leases_file_enoent" },
+        });
+      }
+      return undefined;
+    }
+    throw new Fault({
+      code: "POOL_CAPACITY_EXHAUSTED",
+      message: `Unable to open CURSOR_USE_HOST_QUOTA_LEASES at "${resolvedPath}" with O_NOFOLLOW (fail-closed): ${String(error)}`,
+      details: { leaseId, reason: code === "ELOOP" ? "leases_file_symlink" : "leases_file_read_error" },
+    });
+  }
+
+  try {
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile()) {
+      throw new Fault({
+        code: "POOL_CAPACITY_EXHAUSTED",
+        message: `Refusing non-regular CURSOR_USE_HOST_QUOTA_LEASES descriptor at "${resolvedPath}" (fail-closed).`,
+        details: { leaseId, reason: "leases_file_not_regular" },
+      });
+    }
+    if (fdStat.size < 0 || fdStat.size >= MAX_HOST_QUOTA_LEASES_BYTES) {
+      throw new Fault({
+        code: "POOL_CAPACITY_EXHAUSTED",
+        message: `CURSOR_USE_HOST_QUOTA_LEASES at "${resolvedPath}" exceeds ${MAX_HOST_QUOTA_LEASES_BYTES - 1} bytes (${fdStat.size} bytes, fail-closed).`,
+        details: { leaseId, reason: "leases_file_too_large", size: fdStat.size },
+      });
+    }
+
+    const buffer = Buffer.allocUnsafe(MAX_HOST_QUOTA_LEASES_BYTES);
+    let offset = 0;
+    while (offset < MAX_HOST_QUOTA_LEASES_BYTES) {
+      const bytesRead = readSync(fd, buffer, offset, MAX_HOST_QUOTA_LEASES_BYTES - offset, null);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset >= MAX_HOST_QUOTA_LEASES_BYTES) {
+      throw new Fault({
+        code: "POOL_CAPACITY_EXHAUSTED",
+        message: `CURSOR_USE_HOST_QUOTA_LEASES at "${resolvedPath}" reached >= ${MAX_HOST_QUOTA_LEASES_BYTES} bytes while reading (fail-closed).`,
+        details: { leaseId, reason: "leases_file_too_large", size: offset },
+      });
+    }
+    return buffer.subarray(0, offset).toString("utf8");
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // ignore close failure
+    }
+  }
+}
+
 function normalizeLeaseEntry(
   rawEntry: unknown,
   fallbackId?: string,
-): { readonly entry?: HostQuotaLeaseEntry | undefined; readonly invalidExpiry: boolean } {
+  anonymousId?: string,
+): {
+  readonly entry?: HostQuotaLeaseEntry | undefined;
+  readonly released: boolean;
+  readonly releasedLeaseId?: string | undefined;
+  readonly invalidExpiry: boolean;
+} {
   if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
-    return { invalidExpiry: false };
+    return { released: false, invalidExpiry: false };
   }
   const rec = rawEntry as Record<string, unknown>;
   const idRaw = rec.leaseId ?? rec.lease_id ?? rec.id ?? fallbackId;
-  const leaseId = typeof idRaw === "string" ? idRaw.trim() : "";
-  if (!leaseId) return { invalidExpiry: false };
+  let leaseId = typeof idRaw === "string" ? idRaw.trim() : "";
+  if (!leaseId) {
+    if (anonymousId && hasLeasePayloadFields(rec)) {
+      leaseId = anonymousId;
+    } else {
+      return { released: false, invalidExpiry: false };
+    }
+  }
+
+  const isReleased =
+    rec.released === true
+    || rec.revoked === true
+    || (rec.releasedAtMs !== undefined && rec.releasedAtMs !== null)
+    || (rec.released_at_ms !== undefined && rec.released_at_ms !== null);
+  if (isReleased) {
+    return {
+      released: true,
+      releasedLeaseId: leaseId,
+      invalidExpiry: false,
+    };
+  }
 
   const expiry = parseLeaseExpiryMs(rec);
   if (expiry.invalid) {
-    return { invalidExpiry: true };
+    return { released: false, invalidExpiry: true };
   }
   const standardCap = toNonNegativeInt(
     rec.standardCap ?? rec.standard_cap,
@@ -291,6 +547,7 @@ function normalizeLeaseEntry(
       storageCap,
       ...(expiry.hasExpiry && expiry.expiresAtMs !== undefined ? { expiresAtMs: expiry.expiresAtMs } : {}),
     },
+    released: false,
     invalidExpiry: false,
   };
 }
@@ -311,27 +568,9 @@ export function parseHostQuotaLeases(
     return { leases: [], otherReservedSlots: 0 };
   }
 
-  const resolvedPath = ensureParentDirectory(quotaEnv.leasesPath);
-  let rawText: string;
-  try {
-    rawText = readFileSync(resolvedPath, "utf8");
-  } catch (error) {
-    const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
-    if (code === "ENOENT") {
-      if (leaseId.length > 0) {
-        throw new Fault({
-          code: "POOL_CAPACITY_EXHAUSTED",
-          message: `Host quota pre-lease "${leaseId}" not found because "${resolvedPath}" does not exist (fail-closed).`,
-          details: { leaseId, reason: "leases_file_enoent" },
-        });
-      }
-      return { leases: [], otherReservedSlots: 0 };
-    }
-    throw new Fault({
-      code: "POOL_CAPACITY_EXHAUSTED",
-      message: `Unable to read CURSOR_USE_HOST_QUOTA_LEASES at "${resolvedPath}" (fail-closed): ${String(error)}`,
-      details: { leaseId, reason: "leases_file_read_error" },
-    });
+  const rawText = readHostQuotaLeasesTextSafe(quotaEnv.leasesPath, leaseId);
+  if (rawText === undefined) {
+    return { leases: [], otherReservedSlots: 0 };
   }
 
   const trimmed = rawText.trim();
@@ -357,19 +596,31 @@ export function parseHostQuotaLeases(
     });
   }
 
-  const rawEntries: Array<{ readonly value: unknown; readonly key?: string | undefined }> = [];
+  const rawEntries: Array<{
+    readonly value: unknown;
+    readonly key?: string | undefined;
+    readonly anonymousId?: string | undefined;
+  }> = [];
   if (Array.isArray(parsed)) {
-    for (const item of parsed) rawEntries.push({ value: item });
+    for (const [idx, item] of parsed.entries()) {
+      rawEntries.push({ value: item, anonymousId: `__lease_idx_${idx}__` });
+    }
   } else if (parsed && typeof parsed === "object") {
     const obj = parsed as Record<string, unknown>;
     if (Array.isArray(obj.leases)) {
-      for (const item of obj.leases) rawEntries.push({ value: item });
+      for (const [idx, item] of obj.leases.entries()) {
+        rawEntries.push({ value: item, anonymousId: `__lease_idx_${idx}__` });
+      }
     } else if (obj.leases && typeof obj.leases === "object" && !Array.isArray(obj.leases)) {
       for (const [k, v] of Object.entries(obj.leases as Record<string, unknown>)) {
         rawEntries.push({ key: k, value: v });
       }
-    } else if (typeof obj.leaseId === "string" || typeof obj.lease_id === "string") {
-      rawEntries.push({ value: obj });
+    } else if (Array.isArray(obj.items)) {
+      for (const [idx, item] of obj.items.entries()) {
+        rawEntries.push({ value: item, anonymousId: `__lease_idx_${idx}__` });
+      }
+    } else if (isSingleLeaseRootObject(obj)) {
+      rawEntries.push({ value: obj, anonymousId: "__single_root_lease__" });
     } else {
       for (const [k, v] of Object.entries(obj)) {
         if (v && typeof v === "object" && !Array.isArray(v)) {
@@ -386,15 +637,19 @@ export function parseHostQuotaLeases(
   }
 
   const activeLeases: HostQuotaLeaseEntry[] = [];
+  const releasedLeaseIds = new Set<string>();
   for (const item of rawEntries) {
-    const normalized = normalizeLeaseEntry(item.value, item.key);
+    const normalized = normalizeLeaseEntry(item.value, item.key, item.anonymousId);
     if (normalized.invalidExpiry) {
-      if (leaseId.length > 0) {
-        throw new Fault({
-          code: "POOL_CAPACITY_EXHAUSTED",
-          message: `CURSOR_USE_HOST_QUOTA_LEASES contains an invalid expiry timestamp (fail-closed).`,
-          details: { leaseId, reason: "lease_invalid_expiry" },
-        });
+      throw new Fault({
+        code: "POOL_CAPACITY_EXHAUSTED",
+        message: "CURSOR_USE_HOST_QUOTA_LEASES contains an invalid expiry timestamp (fail-closed).",
+        details: { leaseId, reason: "lease_invalid_expiry" },
+      });
+    }
+    if (normalized.released) {
+      if (normalized.releasedLeaseId) {
+        releasedLeaseIds.add(normalized.releasedLeaseId);
       }
       continue;
     }
@@ -410,6 +665,13 @@ export function parseHostQuotaLeases(
     ? activeLeases.find((entry) => entry.leaseId === leaseId)
     : undefined;
   if (leaseId.length > 0 && !myLease) {
+    if (releasedLeaseIds.has(leaseId)) {
+      throw new Fault({
+        code: "POOL_CAPACITY_EXHAUSTED",
+        message: `Host quota pre-lease "${leaseId}" is released or revoked (missing or expired active pre-lease) in CURSOR_USE_HOST_QUOTA_LEASES (fail-closed).`,
+        details: { leaseId, reason: "lease_released_or_revoked" },
+      });
+    }
     throw new Fault({
       code: "POOL_CAPACITY_EXHAUSTED",
       message: `Host quota pre-lease "${leaseId}" is missing or expired in CURSOR_USE_HOST_QUOTA_LEASES (fail-closed).`,

@@ -157,6 +157,13 @@ export type PoolArchiveTargetInspection =
   | { readonly status: "conflict"; readonly slot: PoolSlotRecord; readonly activeLeaseId: string }
   | { readonly status: "not_found" };
 
+export type PoolOwnerArchiveTargetsResult = {
+  readonly active: ReadonlyArray<{ readonly slot: PoolSlotRecord; readonly lease: PoolLeaseRecord }>;
+  readonly reentrant: ReadonlyArray<{ readonly slot: PoolSlotRecord; readonly lease: PoolLeaseRecord }>;
+  readonly alreadyArchived: ReadonlyArray<{ readonly slot: PoolSlotRecord; readonly lease: PoolLeaseRecord }>;
+  readonly selfProtected: ReadonlyArray<{ readonly slot: PoolSlotRecord; readonly lease: PoolLeaseRecord }>;
+};
+
 export type ClaimedWarmSlotItem = {
   readonly slot: PoolSlotRecord;
   readonly lease: PoolLeaseRecord;
@@ -166,6 +173,7 @@ export type ClaimedWarmSlotItem = {
 
 export class PoolStore extends Context.Service<PoolStore, {
   readonly stateDir?: string | undefined;
+  readonly allocateSlotId: (agentId: string, preferredSlotId?: string) => Effect.Effect<string, Fault>;
   readonly upsertSlot: (slot: PoolSlotRecord) => Effect.Effect<PoolSlotRecord, Fault>;
   readonly discoverSlot: (input: {
     readonly slot: PoolSlotRecord;
@@ -257,9 +265,15 @@ export class PoolStore extends Context.Service<PoolStore, {
     readonly slotId?: string | undefined;
     readonly agentId?: string | undefined;
     readonly leaseId?: string | undefined;
+    readonly ownerId?: string | undefined;
     readonly excludeSelfAgentId?: string | undefined;
     readonly nowMs?: number | undefined;
   }) => Effect.Effect<PoolArchiveTargetInspection, Fault>;
+  readonly selectOwnerArchiveTargets: (input: {
+    readonly ownerId: string;
+    readonly excludeSelfAgentId?: string | undefined;
+    readonly nowMs?: number | undefined;
+  }) => Effect.Effect<PoolOwnerArchiveTargetsResult, Fault>;
   readonly beginLeaseTeardown: (input: {
     readonly leaseId: string;
     readonly archive?: boolean | undefined;

@@ -21,6 +21,7 @@ import type { CursorApi } from "../../platform/cursor-api.ts";
 import { hasConfiguredCursorApiKey, readCursorUseEnvSync } from "../../platform/env-config.ts";
 import {
   evaluateHostQuotaAdmission,
+  HOST_QUOTA_DEFAULT_STANDARD_CAP,
   HOST_QUOTA_DEFAULT_STORAGE_CAP,
   HOST_QUOTA_DEFAULT_TOTAL_CAP,
   parseHostQuotaLeases,
@@ -85,6 +86,7 @@ import {
   type PoolHibernateSemantics,
   type PoolLeaseRecord,
   type PoolLifecycleEvent,
+  type PoolOwnerArchiveTargetsResult,
   type PoolPlatform,
   type PoolPriority,
   type PoolQuotaLane,
@@ -520,6 +522,8 @@ ${POOL_AUX_TABLES_DDL}`);
     && slotsDdl.includes("'ARCHIVE_PENDING'")
     && slotsDdl.includes("'EVICTING'");
   const hasSlotsQuotaLane = slotCols.has("quota_lane");
+  const pickupIdxDdl = byName.get("idx_pool_slots_pickup")?.sql ?? "";
+  const has5ColPickupIdx = byName.has("idx_pool_slots_pickup") && pickupIdxDdl.includes("quota_lane");
   const needsSlotsRebuild = !has9StateCheck || !hasSlotsQuotaLane;
 
   if (!needsSlotsRebuild) {
@@ -527,13 +531,16 @@ ${POOL_AUX_TABLES_DDL}`);
       byName.has("pool_leases")
       && byName.has("pool_reservations")
       && byName.has("pool_rotation_groups")
-      && byName.has("idx_pool_slots_pickup");
+      && has5ColPickupIdx;
     if (hasAllTables) {
       const leaseCols = new Set(db.query<{ name: string }, []>("PRAGMA table_info(pool_leases)").all().map((c) => c.name));
       const resCols = new Set(db.query<{ name: string }, []>("PRAGMA table_info(pool_reservations)").all().map((c) => c.name));
       if (leaseCols.has("affinity_key") && leaseCols.has("purpose") && resCols.has("quota_lane")) {
         return; // Zero write statements on already-migrated hot path!
       }
+    }
+    if (byName.has("idx_pool_slots_pickup") && !has5ColPickupIdx) {
+      db.exec("DROP INDEX IF EXISTS idx_pool_slots_pickup;");
     }
     db.exec(POOL_AUX_TABLES_DDL);
     ensureAuxColumnsInPlace(db);
@@ -790,8 +797,53 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
     return leaseCount + resCount;
   };
 
+  const resolveCollisionFreeSlotId = (
+    db: Database,
+    agentId: string,
+    preferredSlotId?: string,
+  ): string => {
+    const existingByAgent = db.query<{ slot_id: string }, [string]>(
+      "SELECT slot_id FROM pool_slots WHERE agent_id = ?",
+    ).get(agentId);
+    if (existingByAgent) {
+      return existingByAgent.slot_id;
+    }
+    const isSlotIdTakenByOther = (candidateSlotId: string): boolean => {
+      const row = db.query<{ agent_id: string }, [string]>(
+        "SELECT agent_id FROM pool_slots WHERE slot_id = ?",
+      ).get(candidateSlotId);
+      return row !== null && row !== undefined && row.agent_id !== agentId;
+    };
+    const trimmedPreferred = preferredSlotId?.trim();
+    if (trimmedPreferred && !isSlotIdTakenByOther(trimmedPreferred)) {
+      return trimmedPreferred;
+    }
+    const rawBody = agentId.startsWith("bc-") ? agentId.slice(3) : agentId;
+    const cleanBody = rawBody.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-._]+|[-._]+$/g, "") || "vm";
+    const startLen = Math.min(8, cleanBody.length);
+    for (let len = startLen; len <= cleanBody.length; len += 1) {
+      const prefix = cleanBody.slice(0, len);
+      if (len < cleanBody.length && /[-._]$/.test(prefix)) {
+        continue;
+      }
+      const candidate = `slot-${prefix}`;
+      if (!isSlotIdTakenByOther(candidate)) {
+        return candidate;
+      }
+    }
+    const digest = createHash("sha256").update(agentId).digest("hex");
+    for (let hLen = 6; hLen <= digest.length; hLen += 2) {
+      const candidate = `slot-${cleanBody}-${digest.slice(0, hLen)}`;
+      if (!isSlotIdTakenByOther(candidate)) {
+        return candidate;
+      }
+    }
+    return `slot-${digest}`;
+  };
+
   const writeSlotRow = (db: Database, slot: PoolSlotRecord, options?: { readonly passiveDiscovery?: boolean }) => {
     const existing = db.query<SlotRow, [string]>("SELECT * FROM pool_slots WHERE agent_id = ?").get(slot.agentId);
+    const effectiveSlotId = existing?.slot_id ?? resolveCollisionFreeSlotId(db, slot.agentId, slot.slotId);
     let effectiveState = slot.state;
     if (options?.passiveDiscovery && existing) {
       if (
@@ -843,7 +895,7 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
         quota_lane = COALESCE(excluded.quota_lane, pool_slots.quota_lane),
         updated_at = excluded.updated_at
     `).run(
-      existing?.slot_id ?? slot.slotId,
+      effectiveSlotId,
       slot.agentId,
       slot.vmName ?? null,
       slot.envName,
@@ -884,6 +936,8 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
 
   return {
     stateDir: stateDb.stateDir,
+    allocateSlotId: (agentId, preferredSlotId) =>
+      using((db) => resolveCollisionFreeSlotId(db, agentId, preferredSlotId)),
     upsertSlot: (slot) => using((db) => db.transaction(() => writeSlotRow(db, slot)).immediate()),
 
     discoverSlot: ({ slot, externallyLeased }) => using((db) => db.transaction(() => {
@@ -1025,12 +1079,29 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
           return input.maxActiveVms;
         })();
 
+        const preemptLaneLeaseCap = (() => {
+          if (quotaEnv.enabled && parsedHostLeases && quotaEnv.leaseId.length === 0) {
+            const bOther = parsedHostLeases.otherReservedSlots;
+            return quotaLane === "storage"
+              ? HOST_QUOTA_DEFAULT_STORAGE_CAP
+              : Math.min(input.maxActiveVms, Math.max(0, HOST_QUOTA_DEFAULT_STANDARD_CAP - bOther));
+          }
+          return stageALaneLeaseCap;
+        })();
+
+        const preemptTotalLeaseCap = (() => {
+          if (quotaEnv.enabled && parsedHostLeases && quotaEnv.leaseId.length === 0) {
+            return Math.max(0, HOST_QUOTA_DEFAULT_TOTAL_CAP - parsedHostLeases.otherReservedSlots);
+          }
+          return stageATotalLeaseCap;
+        })();
+
         // 2. Cooperative micro-lease preemption scoped strictly to matching quota_lane (standard ⊥ storage)
         const preemptedLeaseIds: string[] = [];
         if (needed > 0 && input.priority === "high") {
-          const activeLaneInitial = countActiveLaneLeases();
-          const laneDeficit = Math.max(0, activeLaneInitial + needed - stageALaneLeaseCap);
-          const totalDeficit = Math.max(0, activeCloudLeases + needed - stageATotalLeaseCap);
+          const activeLaneInitial = countActiveLaneCapacity(db, nowMs, quotaLane);
+          const laneDeficit = Math.max(0, activeLaneInitial + needed - preemptLaneLeaseCap);
+          const totalDeficit = Math.max(0, activeCloudLeases + needed - preemptTotalLeaseCap);
           const deficit = Math.max(laneDeficit, totalDeficit);
           if (deficit > 0) {
             const ecoLeases = db.query<LeaseRow, [string, number]>(
@@ -1438,6 +1509,9 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
         if (!leaseRow) {
           return { status: "not_found" };
         }
+        if (input.ownerId && leaseRow.owner_id !== input.ownerId) {
+          return { status: "not_found" };
+        }
         const slotRow = db.query<SlotRow, [string]>("SELECT * FROM pool_slots WHERE slot_id = ?").get(leaseRow.slot_id);
         if (!slotRow) {
           return { status: "not_found" };
@@ -1487,18 +1561,48 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
       if (!slotRow) {
         return { status: "not_found" };
       }
-      if (input.excludeSelfAgentId && slotRow.agent_id === input.excludeSelfAgentId) {
-        return { status: "self_protected", slot: rowToSlot(slotRow) };
-      }
       const activeOnSlot = db.query<LeaseRow, [string]>(
         "SELECT * FROM pool_leases WHERE slot_id = ? AND released_at_ms IS NULL",
       ).get(slotRow.slot_id);
       if (activeOnSlot) {
+        if (input.ownerId && activeOnSlot.owner_id !== input.ownerId) {
+          const hadOwnerHistory = db.query<{ lease_id: string }, [string, string]>(
+            "SELECT lease_id FROM pool_leases WHERE slot_id = ? AND owner_id = ? LIMIT 1",
+          ).get(slotRow.slot_id, input.ownerId);
+          if (hadOwnerHistory) {
+            return { status: "conflict", slot: rowToSlot(slotRow), activeLeaseId: activeOnSlot.lease_id };
+          }
+          return { status: "not_found" };
+        }
+        if (input.excludeSelfAgentId && slotRow.agent_id === input.excludeSelfAgentId) {
+          return { status: "self_protected", slot: rowToSlot(slotRow), lease: rowToLease(activeOnSlot) };
+        }
         return { status: "active", slot: rowToSlot(slotRow), lease: rowToLease(activeOnSlot) };
       }
       const latestLease = db.query<LeaseRow, [string]>(
         "SELECT * FROM pool_leases WHERE slot_id = ? ORDER BY acquired_at_ms DESC, rowid DESC LIMIT 1",
       ).get(slotRow.slot_id);
+      if (input.ownerId) {
+        if (!latestLease) {
+          return { status: "not_found" };
+        }
+        if (latestLease.owner_id !== input.ownerId) {
+          const hadOwnerHistory = db.query<{ lease_id: string }, [string, string]>(
+            "SELECT lease_id FROM pool_leases WHERE slot_id = ? AND owner_id = ? LIMIT 1",
+          ).get(slotRow.slot_id, input.ownerId);
+          if (hadOwnerHistory) {
+            return { status: "conflict", slot: rowToSlot(slotRow), activeLeaseId: latestLease.lease_id };
+          }
+          return { status: "not_found" };
+        }
+      }
+      if (input.excludeSelfAgentId && slotRow.agent_id === input.excludeSelfAgentId) {
+        return {
+          status: "self_protected",
+          slot: rowToSlot(slotRow),
+          ...(latestLease ? { lease: rowToLease(latestLease) } : {}),
+        };
+      }
       if (slotRow.state === "ARCHIVED") {
         return {
           status: "already_archived",
@@ -1514,6 +1618,57 @@ export function makePoolStore(target: string | StateDbService = defaultStateDir(
         };
       }
       return { status: "not_found" };
+    }).immediate()),
+
+    selectOwnerArchiveTargets: (input) => withNow(input.nowMs, (db, nowMs) => db.transaction((): PoolOwnerArchiveTargetsResult => {
+      reapInline(db, nowMs);
+
+      const active: Array<{ slot: PoolSlotRecord; lease: PoolLeaseRecord }> = [];
+      const reentrant: Array<{ slot: PoolSlotRecord; lease: PoolLeaseRecord }> = [];
+      const alreadyArchived: Array<{ slot: PoolSlotRecord; lease: PoolLeaseRecord }> = [];
+      const selfProtected: Array<{ slot: PoolSlotRecord; lease: PoolLeaseRecord }> = [];
+      const seenSlotIds = new Set<string>();
+
+      const activeLeases = db.query<LeaseRow, [string]>(
+        "SELECT * FROM pool_leases WHERE owner_id = ? AND released_at_ms IS NULL ORDER BY acquired_at_ms ASC",
+      ).all(input.ownerId);
+      for (const leaseRow of activeLeases) {
+        const slotRow = db.query<SlotRow, [string]>("SELECT * FROM pool_slots WHERE slot_id = ?").get(leaseRow.slot_id);
+        if (!slotRow) continue;
+        seenSlotIds.add(slotRow.slot_id);
+        if (input.excludeSelfAgentId && slotRow.agent_id === input.excludeSelfAgentId) {
+          selfProtected.push({ slot: rowToSlot(slotRow), lease: rowToLease(leaseRow) });
+          continue;
+        }
+        active.push({ slot: rowToSlot(slotRow), lease: rowToLease(leaseRow) });
+      }
+
+      const historicalSlots = db.query<{ slot_id: string }, [string]>(
+        "SELECT DISTINCT slot_id FROM pool_leases WHERE owner_id = ? ORDER BY slot_id ASC",
+      ).all(input.ownerId);
+      for (const { slot_id } of historicalSlots) {
+        if (seenSlotIds.has(slot_id)) continue;
+        const activeOnSlot = db.query<{ lease_id: string }, [string]>(
+          "SELECT lease_id FROM pool_leases WHERE slot_id = ? AND released_at_ms IS NULL LIMIT 1",
+        ).get(slot_id);
+        if (activeOnSlot) continue;
+        const latestLease = db.query<LeaseRow, [string]>(
+          "SELECT * FROM pool_leases WHERE slot_id = ? ORDER BY acquired_at_ms DESC, rowid DESC LIMIT 1",
+        ).get(slot_id);
+        if (!latestLease || latestLease.owner_id !== input.ownerId) continue;
+        const slotRow = db.query<SlotRow, [string]>("SELECT * FROM pool_slots WHERE slot_id = ?").get(slot_id);
+        if (!slotRow) continue;
+        seenSlotIds.add(slot_id);
+        if (input.excludeSelfAgentId && slotRow.agent_id === input.excludeSelfAgentId) {
+          selfProtected.push({ slot: rowToSlot(slotRow), lease: rowToLease(latestLease) });
+        } else if (PROTECTED_DRAINING_SLOT_STATES.has(slotRow.state)) {
+          reentrant.push({ slot: rowToSlot(slotRow), lease: rowToLease(latestLease) });
+        } else if (slotRow.state === "ARCHIVED") {
+          alreadyArchived.push({ slot: rowToSlot(slotRow), lease: rowToLease(latestLease) });
+        }
+      }
+
+      return { active, reentrant, alreadyArchived, selfProtected };
     }).immediate()),
 
     beginLeaseTeardown: (input) => withNow(input.nowMs, (db, nowMs) => db.transaction(() => {
@@ -1953,10 +2108,11 @@ function syncDiscoveredVmsToPool(envFilter?: string) {
           : item.online && !item.leased
             ? (item.idleSinceEpoch ? item.idleSinceEpoch * 1000 : nowMs)
             : undefined;
+      const discoveredSlotId = yield* poolStore.allocateSlotId(item.agentId);
       yield* poolStore.discoverSlot({
         externallyLeased: item.leased,
         slot: {
-          slotId: `slot-${item.agentId.slice(3, 11)}`,
+          slotId: discoveredSlotId,
           agentId: item.agentId,
           ...(item.vmName ? { vmName: item.vmName } : {}),
           envName,
@@ -2799,9 +2955,61 @@ export const poolAcquire: (
     type RollbackLeaseItem = {
       readonly leaseId: string;
       readonly restoreState: PoolSlotState;
+      readonly agentId?: string | undefined;
       readonly host?: string | undefined;
       readonly sshUser?: string | undefined;
     };
+    const retireRolledBackColdSlots = (items: ReadonlyArray<RollbackLeaseItem>) =>
+      Effect.gen(function* () {
+        const coldArchiveTargets = items.filter(
+          (item): item is RollbackLeaseItem & { readonly agentId: string } =>
+            item.restoreState === "ARCHIVE_PENDING" && Boolean(item.agentId),
+        );
+        if (coldArchiveTargets.length === 0) return;
+        const canArchive = yield* hasConfiguredCursorApiKey;
+        if (!canArchive) return;
+        const archiveNowMs = yield* Clock.currentTimeMillis;
+        yield* Effect.forEach(
+          coldArchiveTargets,
+          (item) =>
+            Effect.result(operations.archiveAgent(item.agentId)).pipe(
+              Effect.flatMap((res) =>
+                res._tag === "Success"
+                  ? Effect.ignore(poolStore.markArchivedByAgent(item.agentId, archiveNowMs))
+                  : Effect.void,
+              ),
+            ),
+          { concurrency: 4, discard: true },
+        );
+      });
+    const quarantineAndTryArchiveColdSlot = (
+      candidateSlot: PoolSlotRecord,
+      clearReservationReqId?: string,
+    ) =>
+      Effect.uninterruptible(
+        Effect.gen(function* () {
+          const quarantineNowMs = yield* Clock.currentTimeMillis;
+          yield* Effect.ignore(
+            poolStore.upsertSlot({
+              ...candidateSlot,
+              state: "ARCHIVE_PENDING",
+              updatedAt: formatIsoTimestamp(quarantineNowMs),
+            }),
+          );
+          if (clearReservationReqId) {
+            yield* Effect.ignore(poolStore.clearColdReservation(clearReservationReqId, false));
+          }
+          const canArchive = yield* hasConfiguredCursorApiKey;
+          if (canArchive) {
+            const archRes = yield* Effect.result(operations.archiveAgent(candidateSlot.agentId));
+            if (archRes._tag === "Success") {
+              yield* Effect.ignore(
+                poolStore.markArchivedByAgent(candidateSlot.agentId, yield* Clock.currentTimeMillis),
+              );
+            }
+          }
+        }),
+      );
     const cleanupRemoteLeaseLocks = (items: ReadonlyArray<RollbackLeaseItem>) =>
       Effect.gen(function* () {
         const transportOpt = yield* Effect.serviceOption(VmTransport);
@@ -3039,7 +3247,33 @@ export const poolAcquire: (
               ...cur,
               pendingColdReservations: cur.pendingColdReservations.filter((id) => id !== coldReqId),
             }));
-            yield* poolStore.clearColdReservation(coldReqId, true);
+            if (up.agentId) {
+              const missingHostMeta = inferPlatformFromEnvOrUser(options.env, up.sshUser, resolvedPoolPlatform);
+              const missingHostSlotId = yield* poolStore.allocateSlotId(up.agentId);
+              const missingHostNowMs = yield* Clock.currentTimeMillis;
+              yield* quarantineAndTryArchiveColdSlot(
+                {
+                  slotId: missingHostSlotId,
+                  agentId: up.agentId,
+                  vmName,
+                  envName: options.env,
+                  quotaLane: validated.quotaLane,
+                  platform: missingHostMeta.platform,
+                  hibernateSemantics: missingHostMeta.hibernateSemantics,
+                  state: "ARCHIVE_PENDING",
+                  sshUser: up.sshUser === "lume" ? "lume" : missingHostMeta.sshUser,
+                  ephemeralRoot: missingHostMeta.ephemeralRoot,
+                  reposRoot: missingHostMeta.reposRoot,
+                  syncDriver: up.syncDriver ?? "rsync",
+                  epochStartedAtMs: missingHostNowMs,
+                  lastError: "Cold-launched pool VM did not establish a Tailscale SSH address.",
+                  updatedAt: formatIsoTimestamp(missingHostNowMs),
+                },
+                coldReqId,
+              );
+            } else {
+              yield* poolStore.clearColdReservation(coldReqId, true);
+            }
             return yield* Effect.fail(new Fault({
               code: "POOL_WAKE_FAILED",
               message: `Cold-launched pool VM "${up.agentId ?? "unknown"}" did not establish a Tailscale SSH address.`,
@@ -3047,7 +3281,7 @@ export const poolAcquire: (
           }
           const meta = inferPlatformFromEnvOrUser(options.env, up.sshUser, resolvedPoolPlatform);
           const confirmedSyncDriver = up.syncDriver ?? "rsync";
-          const slotId = `slot-${up.agentId.slice(3, 11)}`;
+          const slotId = yield* poolStore.allocateSlotId(up.agentId);
           const regNowMs = yield* Clock.currentTimeMillis;
           const expIso = formatIsoTimestamp(regNowMs + validated.ttlSeconds * 1000);
           const coldSshUser = up.sshUser === "lume" ? "lume" : meta.sshUser;
@@ -3073,27 +3307,29 @@ export const poolAcquire: (
             selfCompute: false,
             preempted: false,
           });
+          const coldCandidateSlot: PoolSlotRecord = {
+            slotId,
+            agentId: up.agentId,
+            vmName,
+            envName: options.env,
+            quotaLane: validated.quotaLane,
+            platform: meta.platform,
+            hibernateSemantics: meta.hibernateSemantics,
+            state: "LEASED",
+            host: up.host,
+            ...(up.hostname ? { dnsName: up.hostname } : {}),
+            sshUser: rawDesc.sshUser,
+            ephemeralRoot: meta.ephemeralRoot,
+            reposRoot: meta.reposRoot,
+            syncDriver: confirmedSyncDriver,
+            vmLeaseExpiresAtMs: regNowMs + validated.ttlSeconds * 1000,
+            epochStartedAtMs: regNowMs,
+            lastProbedAtMs: regNowMs,
+            updatedAt: formatIsoTimestamp(regNowMs),
+          };
+          let remoteLockTarget: { readonly leaseId: string; readonly host: string; readonly sshUser: string } | undefined;
           const committedCold = yield* acquireRemoteLockAndRegisterColdSlotLease({
-            slot: {
-              slotId,
-              agentId: up.agentId,
-              vmName,
-              envName: options.env,
-              quotaLane: validated.quotaLane,
-              platform: meta.platform,
-              hibernateSemantics: meta.hibernateSemantics,
-              state: "LEASED",
-              host: up.host,
-              ...(up.hostname ? { dnsName: up.hostname } : {}),
-              sshUser: rawDesc.sshUser,
-              ephemeralRoot: meta.ephemeralRoot,
-              reposRoot: meta.reposRoot,
-              syncDriver: confirmedSyncDriver,
-              vmLeaseExpiresAtMs: regNowMs + validated.ttlSeconds * 1000,
-              epochStartedAtMs: regNowMs,
-              lastProbedAtMs: regNowMs,
-              updatedAt: formatIsoTimestamp(regNowMs),
-            },
+            slot: coldCandidateSlot,
             requestId: coldReqId,
             quotaLane: validated.quotaLane,
             ownerId: validated.ownerId,
@@ -3104,7 +3340,52 @@ export const poolAcquire: (
             affinityKey: validated.affinityKey,
             purpose: validated.purpose,
             keepSimulator: options.keepSimulator,
-          });
+            onRemoteLockWritten: (target) =>
+              Effect.sync(() => {
+                remoteLockTarget = target;
+              }),
+          }).pipe(
+            Effect.onExit((regExit) => {
+              if (Exit.isSuccess(regExit)) return Effect.void;
+              const failErr = Cause.findErrorOption(regExit.cause);
+              const errMsg = Option.isSome(failErr) && failErr.value instanceof Fault
+                ? failErr.value.message
+                : "cold-slot-registration-aborted";
+              return Effect.uninterruptible(
+                Effect.gen(function* () {
+                  yield* SynchronizedRef.update(rollbackStateRef, (cur) => ({
+                    ...cur,
+                    pendingColdReservations: cur.pendingColdReservations.filter((id) => id !== coldReqId),
+                  }));
+                  if (remoteLockTarget) {
+                    yield* cleanupRemoteLeaseLocks([
+                      {
+                        leaseId: remoteLockTarget.leaseId,
+                        restoreState: "ARCHIVE_PENDING",
+                        agentId: up.agentId,
+                        host: remoteLockTarget.host,
+                        sshUser: remoteLockTarget.sshUser,
+                      },
+                    ]);
+                  }
+                  yield* Effect.ignore(
+                    poolStore.releaseLeases({
+                      agentId: up.agentId,
+                      nextSlotState: "ARCHIVE_PENDING",
+                      reason: "acquire-rollback",
+                    }),
+                  );
+                  yield* quarantineAndTryArchiveColdSlot(
+                    {
+                      ...coldCandidateSlot,
+                      lastError: errMsg,
+                    },
+                    coldReqId,
+                  );
+                }),
+              );
+            }),
+          );
           yield* SynchronizedRef.update(rollbackStateRef, (cur) => ({
             ...cur,
             pendingColdReservations: cur.pendingColdReservations.filter((id) => id !== coldReqId),
@@ -3113,6 +3394,7 @@ export const poolAcquire: (
               {
                 leaseId: committedCold.lease.leaseId,
                 restoreState: "ARCHIVE_PENDING" as const,
+                agentId: committedCold.slot.agentId,
                 host: committedCold.slot.host,
                 sshUser: committedCold.slot.sshUser,
               },
@@ -3187,6 +3469,9 @@ export const poolAcquire: (
                 ),
               );
             }
+            if (st.newlyCreatedLeases.length > 0) {
+              yield* retireRolledBackColdSlots(st.newlyCreatedLeases);
+            }
           }),
         );
       }),
@@ -3226,6 +3511,9 @@ export const poolAcquire: (
               yield* Effect.ignore(
                 poolStore.rollbackFailedAcquireLeases(st.newlyCreatedLeases, undefined, st.preemptedLeaseIds),
               );
+            }
+            if (st.newlyCreatedLeases.length > 0) {
+              yield* retireRolledBackColdSlots(st.newlyCreatedLeases);
             }
           });
           let effectiveEndpoint = delegationSpec.endpoint;
@@ -3566,11 +3854,12 @@ export const poolRelease: (options: {
     const archiveHoldMs = Math.max(300_000, ((options.waitArtifactsTimeoutSeconds ?? 35) + 120) * 1000);
     const nowMs = yield* Clock.currentTimeMillis;
 
-    if (options.archive && (options.leaseId || options.slotId || options.agentId) && !options.ownerId) {
+    if (options.archive && (options.leaseId || options.slotId || options.agentId)) {
       const inspected = yield* poolStore.inspectArchiveReleaseTarget({
         slotId: options.slotId,
         agentId: options.agentId,
         leaseId: options.leaseId,
+        ownerId: options.ownerId,
         excludeSelfAgentId: selfInfo.inCloudSandbox ? selfInfo.agentId : undefined,
         nowMs,
       });
@@ -3583,6 +3872,7 @@ export const poolRelease: (options: {
             ...(options.leaseId ? { leaseId: options.leaseId } : {}),
             ...(options.slotId ? { slotId: options.slotId } : {}),
             ...(options.agentId ? { agentId: options.agentId } : {}),
+            ...(options.ownerId ? { ownerId: options.ownerId } : {}),
           },
         }));
       }
@@ -3777,6 +4067,263 @@ export const poolRelease: (options: {
           alreadyArchived: false,
           keepWarmSeconds: 0,
         }],
+      };
+    }
+
+    if (options.archive && options.ownerId) {
+      const ownerTargets = yield* poolStore.selectOwnerArchiveTargets({
+        ownerId: options.ownerId,
+        excludeSelfAgentId: selfInfo.inCloudSandbox ? selfInfo.agentId : undefined,
+        nowMs,
+      });
+
+      if (ownerTargets.active.length === 0 && ownerTargets.reentrant.length === 0) {
+        if (ownerTargets.selfProtected.length > 0) {
+          return {
+            schema: "v1" as const,
+            releasedCount: 0,
+            selfProtected: true,
+            archivedCount: 0,
+            alreadyArchived: false,
+            keepWarmSeconds: 0,
+            items: ownerTargets.selfProtected.map(({ slot, lease }) => ({
+              slotId: slot.slotId,
+              agentId: slot.agentId,
+              leaseId: lease.leaseId,
+              action: "noop-self-protected",
+              archived: false,
+              keepWarmSeconds: 0,
+            })),
+          };
+        }
+        if (ownerTargets.alreadyArchived.length > 0) {
+          return {
+            schema: "v1" as const,
+            releasedCount: 0,
+            selfProtected: false,
+            archivedCount: 0,
+            alreadyArchived: true,
+            keepWarmSeconds: 0,
+            items: ownerTargets.alreadyArchived.map(({ slot, lease }) => ({
+              slotId: slot.slotId,
+              agentId: slot.agentId,
+              leaseId: lease.leaseId,
+              action: "already-archived",
+              archived: true,
+              alreadyArchived: true,
+              keepWarmSeconds: 0,
+            })),
+          };
+        }
+        return yield* Effect.fail(new Fault({
+          code: "POOL_LEASE_NOT_FOUND",
+          message: `No matching pool lease or pending-archive slot found for owner "${options.ownerId}" on \`pool release --archive\`.`,
+          details: { ownerId: options.ownerId },
+        }));
+      }
+
+      const ownerItems: Array<{
+        readonly slotId: string;
+        readonly agentId: string;
+        readonly leaseId: string;
+        readonly action: string;
+        readonly archived: boolean;
+        readonly alreadyArchived: boolean;
+        readonly keepWarmSeconds: number;
+      }> = [];
+      const ownerFailures: Array<{
+        readonly slotId: string;
+        readonly agentId: string;
+        readonly error: string;
+        readonly fault: Fault;
+      }> = [];
+      const cascadedPairs: Array<{ readonly parentAgentId: string; readonly parentLeaseId: string }> = [];
+
+      for (const { slot, lease } of ownerTargets.active) {
+        const claim = yield* poolStore.beginLeaseTeardown({
+          leaseId: lease.leaseId,
+          archive: true,
+          holdDurationMs: archiveHoldMs,
+          nowMs,
+        });
+        if (!claim.claimed) {
+          ownerFailures.push({
+            slotId: slot.slotId,
+            agentId: slot.agentId,
+            error: `Failed to claim active lease "${lease.leaseId}" on slot "${slot.slotId}" for archiving.`,
+            fault: new Fault({
+              code: "POOL_LEASE_CONFLICT",
+              message: `Failed to claim active lease "${lease.leaseId}" on slot "${slot.slotId}" for archiving.`,
+            }),
+          });
+          continue;
+        }
+        if (slot.host) {
+          const precheck = yield* Effect.result(transport.sshExec({
+            host: slot.host,
+            user: slot.sshUser,
+            remoteCommand: buildFencedTeardownPrecheckScript(lease.leaseId),
+            connectTimeoutSeconds: 4,
+            timeoutSeconds: 8,
+          }));
+          if (precheck._tag === "Success" && precheck.success.stdout.includes("LOCK_OWNED_BY_OTHER")) {
+            yield* poolStore.abortLeaseTeardown({
+              leaseId: lease.leaseId,
+              restoreExpiresAtMs: claim.previousExpiresAtMs!,
+            });
+            const conflictFault = new Fault({
+              code: "POOL_LEASE_CONFLICT",
+              message: "Remote slot lock is owned by a newer active lease; refusing to archive replacement owner.",
+              details: { slotId: slot.slotId, agentId: slot.agentId, leaseId: lease.leaseId },
+            });
+            ownerFailures.push({
+              slotId: slot.slotId,
+              agentId: slot.agentId,
+              error: conflictFault.message,
+              fault: conflictFault,
+            });
+            continue;
+          }
+        }
+        const downRes = yield* Effect.result(vmDownCore({
+          agentId: slot.agentId,
+          archive: true,
+          waitTimeoutSeconds: options.waitArtifactsTimeoutSeconds,
+          requireFinishedArtifacts: options.requireFinishedArtifacts,
+          saveBundleDir: options.saveBundleDir,
+          savePatchDir: options.savePatchDir,
+          allowDirty: options.allowDirty ?? (!options.saveBundleDir && !options.savePatchDir),
+        }, downHooks));
+        if (downRes._tag === "Failure") {
+          yield* poolStore.abortLeaseTeardown({
+            leaseId: lease.leaseId,
+            restoreExpiresAtMs: claim.previousExpiresAtMs!,
+          });
+          ownerFailures.push({
+            slotId: slot.slotId,
+            agentId: slot.agentId,
+            error: downRes.failure.message,
+            fault: downRes.failure,
+          });
+          continue;
+        }
+        yield* poolStore.finalizeLeaseRelease({
+          leaseId: lease.leaseId,
+          nextSlotState: "ARCHIVED",
+          reason: "archived",
+        });
+        cascadedPairs.push({ parentAgentId: slot.agentId, parentLeaseId: lease.leaseId });
+        ownerItems.push({
+          slotId: slot.slotId,
+          agentId: slot.agentId,
+          leaseId: lease.leaseId,
+          action: "archived",
+          archived: true,
+          alreadyArchived: false,
+          keepWarmSeconds: 0,
+        });
+      }
+
+      for (const { slot, lease } of ownerTargets.reentrant) {
+        if (slot.state !== "ARCHIVING") {
+          yield* poolStore.upsertSlot({
+            ...slot,
+            state: "ARCHIVING",
+            updatedAt: formatIsoTimestamp(nowMs),
+          });
+        }
+        if (slot.host && lease.leaseId) {
+          const precheck = yield* Effect.result(transport.sshExec({
+            host: slot.host,
+            user: slot.sshUser,
+            remoteCommand: buildFencedTeardownPrecheckScript(lease.leaseId),
+            connectTimeoutSeconds: 4,
+            timeoutSeconds: 8,
+          }));
+          if (precheck._tag === "Success" && precheck.success.stdout.includes("LOCK_OWNED_BY_OTHER")) {
+            const conflictFault = new Fault({
+              code: "POOL_LEASE_CONFLICT",
+              message: "Remote slot lock is owned by a newer active lease; refusing re-entrant archive.",
+              details: { slotId: slot.slotId, agentId: slot.agentId, leaseId: lease.leaseId },
+            });
+            ownerFailures.push({
+              slotId: slot.slotId,
+              agentId: slot.agentId,
+              error: conflictFault.message,
+              fault: conflictFault,
+            });
+            continue;
+          }
+        }
+        const downRes = yield* Effect.result(vmDownCore({
+          agentId: slot.agentId,
+          archive: true,
+          waitTimeoutSeconds: options.waitArtifactsTimeoutSeconds,
+          requireFinishedArtifacts: options.requireFinishedArtifacts,
+          saveBundleDir: options.saveBundleDir,
+          savePatchDir: options.savePatchDir,
+          allowDirty: options.allowDirty ?? (!options.saveBundleDir && !options.savePatchDir),
+        }, downHooks));
+        if (downRes._tag === "Failure") {
+          ownerFailures.push({
+            slotId: slot.slotId,
+            agentId: slot.agentId,
+            error: downRes.failure.message,
+            fault: downRes.failure,
+          });
+          continue;
+        }
+        yield* poolStore.markArchivedByAgent(slot.agentId);
+        cascadedPairs.push({ parentAgentId: slot.agentId, parentLeaseId: lease.leaseId });
+        ownerItems.push({
+          slotId: slot.slotId,
+          agentId: slot.agentId,
+          leaseId: lease.leaseId,
+          action: "archived-reentrant",
+          archived: true,
+          alreadyArchived: false,
+          keepWarmSeconds: 0,
+        });
+      }
+
+      const ownerRevokedDelegationIds: string[] = [];
+      let ownerCascadeReleasedChildCount = 0;
+      for (const pair of cascadedPairs) {
+        const cascaded = yield* cascadeRevokeDelegationsForParent({
+          parentAgentId: pair.parentAgentId,
+          parentLeaseId: pair.parentLeaseId,
+          stateDir: poolStore.stateDir ?? defaultStateDir(),
+        });
+        ownerRevokedDelegationIds.push(...cascaded.revokedDelegationIds);
+        ownerCascadeReleasedChildCount += cascaded.releasedChildCount;
+      }
+
+      if (ownerFailures.length > 0) {
+        if (ownerItems.length === 0 && ownerFailures.length === 1) {
+          return yield* Effect.fail(ownerFailures[0]!.fault);
+        }
+        return yield* Effect.fail(new Fault({
+          code: "POOL_RELEASE_FAILED",
+          message: `Failed to archive ${ownerFailures.length} pool slot(s) for owner "${options.ownerId}".`,
+          details: {
+            releasedCount: ownerItems.length,
+            archivedCount: ownerItems.length,
+            items: ownerItems,
+            failures: ownerFailures.map(({ slotId, agentId, error }) => ({ slotId, agentId, error })),
+          },
+        }));
+      }
+
+      return {
+        schema: "v1" as const,
+        releasedCount: ownerItems.length,
+        selfProtected: Boolean(selfInfo.inCloudSandbox) || ownerTargets.selfProtected.length > 0,
+        archivedCount: ownerItems.length,
+        alreadyArchived: false,
+        keepWarmSeconds: 0,
+        ...(ownerRevokedDelegationIds.length > 0 ? { revokedDelegationIds: ownerRevokedDelegationIds } : {}),
+        ...(ownerCascadeReleasedChildCount > 0 ? { cascadeReleasedChildCount: ownerCascadeReleasedChildCount } : {}),
+        items: ownerItems,
       };
     }
 

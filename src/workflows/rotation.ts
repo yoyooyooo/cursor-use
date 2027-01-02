@@ -1,4 +1,4 @@
-import { Clock, Effect, Option } from "effect";
+import { Cause, Clock, Effect, Exit, Option } from "effect";
 import { formatIsoTimestamp } from "../kernel/clock.ts";
 import { assertInput, Fault } from "../kernel/errors.ts";
 import * as operations from "../modules/agents/operations.ts";
@@ -6,6 +6,7 @@ import {
   acquireRemoteLockAndRegisterColdSlotLease,
   assertZeroKeyDescriptor,
   buildDeterministicPoolVmName,
+  buildFencedLeaseLockClearScript,
   DEFAULT_POOL_KEEP_WARM_SECONDS,
   DEFAULT_POOL_LEASE_TTL_SECONDS,
   DEFAULT_POOL_MAX_ACTIVE_VMS,
@@ -226,10 +227,13 @@ function isPermanentRemoteLockRejection(fault: Fault): boolean {
     || msg.includes("HOLD_EXPIRED")
     || msg.includes("LOCK_HELD_BY_OTHER")
     || msg.includes("LOCK_OWNED_BY_OTHER")
-    || msg.includes("SSH exit 17")
-    || msg.includes("SSH exit 18")
+    || msg.includes("LOCK_GUARD_CONTENDED")
+    || /\bSSH exit (?:1|2|16|17|18|19)\b/.test(msg)
     || msg.includes("DISK_FULL")
     || msg.includes("SHM_FULL")
+    || fault.code === "LOCAL_STORE_ERROR"
+    || fault.code === "POOL_LEASE_CONFLICT"
+    || /SQLITE_CONSTRAINT|UNIQUE constraint|PRIMARY KEY|FOREIGN KEY/i.test(msg)
   );
 }
 
@@ -257,6 +261,57 @@ function spawnOrAdoptNextGenerationSlot(input: {
     const poolStore = yield* PoolStore;
     const receiptStore = yield* ReceiptStore;
     let curGroup = input.group;
+    const quarantineAndAdvanceFailedSlot = (params: {
+      readonly groupId: string;
+      readonly requestId: string;
+      readonly candidateSlot: PoolSlotRecord;
+      readonly errorMessage: string;
+      readonly lastErrorTag: string;
+      readonly remoteLockTarget?: { readonly leaseId: string; readonly host: string; readonly sshUser: string } | undefined;
+    }) =>
+      Effect.uninterruptible(
+        Effect.gen(function* () {
+          if (params.remoteLockTarget) {
+            const transportOpt = yield* Effect.serviceOption(VmTransport);
+            if (transportOpt._tag === "Some") {
+              yield* Effect.ignore(
+                transportOpt.value.sshExec({
+                  host: params.remoteLockTarget.host,
+                  user: params.remoteLockTarget.sshUser,
+                  remoteCommand: buildFencedLeaseLockClearScript(params.remoteLockTarget.leaseId),
+                  connectTimeoutSeconds: 2,
+                  timeoutSeconds: 4,
+                }),
+              );
+            }
+          }
+          yield* Effect.ignore(
+            poolStore.releaseLeases({
+              agentId: params.candidateSlot.agentId,
+              nextSlotState: "ARCHIVE_PENDING",
+              reason: "rotation-spawn-rollback",
+            }),
+          );
+          const quarantineNowMs = yield* Clock.currentTimeMillis;
+          yield* poolStore.upsertSlot({
+            ...params.candidateSlot,
+            state: "ARCHIVE_PENDING",
+            lastError: params.errorMessage,
+            updatedAt: formatIsoTimestamp(quarantineNowMs),
+          });
+          const archRes = yield* Effect.result(operations.archiveAgent(params.candidateSlot.agentId));
+          if (archRes._tag === "Success") {
+            yield* Effect.ignore(
+              poolStore.markArchivedByAgent(params.candidateSlot.agentId, yield* Clock.currentTimeMillis),
+            );
+          }
+          return yield* poolStore.advanceRotationAttemptAndClearReservation({
+            groupId: params.groupId,
+            clearRequestId: params.requestId,
+            lastError: params.lastErrorTag,
+          });
+        }),
+      );
 
     for (let tries = 0; tries < input.maxSpawnAttempts; tries += 1) {
       const attempt = curGroup.attempt;
@@ -305,6 +360,33 @@ function spawnOrAdoptNextGenerationSlot(input: {
             groupId: curGroup.groupId,
             clearRequestId: requestId,
             lastError: "crash-recovery:prepared-without-dispatch",
+          });
+          continue;
+        }
+
+        const trackedSlots = yield* poolStore.listSlots({ nowMs: stepNowMs });
+        const trackedForReceipt = trackedSlots.find((s) => s.agentId === existingReceipt.agentId);
+        if (
+          trackedForReceipt
+          && (
+            trackedForReceipt.state === "ARCHIVE_PENDING"
+            || trackedForReceipt.state === "ARCHIVED"
+            || trackedForReceipt.state === "DEAD"
+            || trackedForReceipt.state === "EVICTING"
+          )
+        ) {
+          if (trackedForReceipt.state !== "ARCHIVED" && trackedForReceipt.state !== "DEAD") {
+            const archRes = yield* Effect.result(operations.archiveAgent(existingReceipt.agentId));
+            if (archRes._tag === "Success") {
+              yield* Effect.ignore(
+                poolStore.markArchivedByAgent(existingReceipt.agentId, yield* Clock.currentTimeMillis),
+              );
+            }
+          }
+          curGroup = yield* poolStore.advanceRotationAttemptAndClearReservation({
+            groupId: curGroup.groupId,
+            clearRequestId: requestId,
+            lastError: `crash-recovery:quarantined-slot:${existingReceipt.agentId}`,
           });
           continue;
         }
@@ -410,32 +492,9 @@ function spawnOrAdoptNextGenerationSlot(input: {
 
         const adoptNowMs = yield* Clock.currentTimeMillis;
         const meta = inferPlatformFromEnvOrUser(curGroup.envName, adopted.sshUser);
-        const slotId = `slot-${adopted.agentId.slice(3, 11)}`;
+        const slotId = yield* poolStore.allocateSlotId(adopted.agentId);
         const coldSshUser = adopted.sshUser === "lume" ? "lume" : meta.sshUser;
         const expIso = formatIsoTimestamp(adoptNowMs + input.ttlSeconds * 1000);
-        const rawDesc = assertZeroKeyDescriptor({
-          schema: "cursor-use.pool.descriptor.v1",
-          slotId,
-          agentId: adopted.agentId,
-          requestId,
-          leaseId: deterministicLeaseId,
-          envName: curGroup.envName,
-          quotaLane: curGroup.quotaLane,
-          platform: meta.platform,
-          hibernateSemantics: meta.hibernateSemantics,
-          sshUser: coldSshUser,
-          tailscaleHost: adopted.host,
-          host: adopted.host,
-          ...(adopted.hostname ? { dnsName: adopted.hostname } : {}),
-          ephemeralRoot: meta.ephemeralRoot,
-          reposRoot: meta.reposRoot,
-          workDir: resolvePoolRemoteWorkDir(meta.platform, coldSshUser, input.affinity),
-          expiresAt: expIso,
-          leaseExpiresAt: expIso,
-          syncDriver: adopted.syncDriver,
-          selfCompute: false,
-          preempted: false,
-        });
 
         // Crash Boundary 3: deterministic leaseId writes remote .lock FIRST, then commits pool_leases (never HOT_IDLE on failure)
         const candidateSlot: PoolSlotRecord = {
@@ -458,38 +517,85 @@ function spawnOrAdoptNextGenerationSlot(input: {
           lastProbedAtMs: adoptNowMs,
           updatedAt: formatIsoTimestamp(adoptNowMs),
         };
+        let adoptRemoteLockTarget: { readonly leaseId: string; readonly host: string; readonly sshUser: string } | undefined;
         const regRes = yield* Effect.result(
-          acquireRemoteLockAndRegisterColdSlotLease({
-            slot: candidateSlot,
-            requestId,
-            leaseId: deterministicLeaseId,
-            quotaLane: curGroup.quotaLane,
-            ownerId: input.ownerId,
-            priority: input.priority,
-            ttlSeconds: input.ttlSeconds,
-            keepWarmSeconds: input.keepWarmSeconds,
-            descriptor: rawDesc,
-            affinityKey: input.affinity,
-            purpose: input.purpose,
-            keepSimulator: input.keepSimulator,
-          }),
+          Effect.gen(function* () {
+            const rawDesc = yield* operations.validate(() =>
+              assertZeroKeyDescriptor({
+                schema: "cursor-use.pool.descriptor.v1",
+                slotId,
+                agentId: adopted.agentId,
+                requestId,
+                leaseId: deterministicLeaseId,
+                envName: curGroup.envName,
+                quotaLane: curGroup.quotaLane,
+                platform: meta.platform,
+                hibernateSemantics: meta.hibernateSemantics,
+                sshUser: coldSshUser,
+                tailscaleHost: adopted.host,
+                host: adopted.host,
+                ...(adopted.hostname ? { dnsName: adopted.hostname } : {}),
+                ephemeralRoot: meta.ephemeralRoot,
+                reposRoot: meta.reposRoot,
+                workDir: resolvePoolRemoteWorkDir(meta.platform, coldSshUser, input.affinity),
+                expiresAt: expIso,
+                leaseExpiresAt: expIso,
+                syncDriver: adopted.syncDriver,
+                selfCompute: false,
+                preempted: false,
+              }),
+            );
+            return yield* acquireRemoteLockAndRegisterColdSlotLease({
+              slot: candidateSlot,
+              requestId,
+              leaseId: deterministicLeaseId,
+              quotaLane: curGroup.quotaLane,
+              ownerId: input.ownerId,
+              priority: input.priority,
+              ttlSeconds: input.ttlSeconds,
+              keepWarmSeconds: input.keepWarmSeconds,
+              descriptor: rawDesc,
+              affinityKey: input.affinity,
+              purpose: input.purpose,
+              keepSimulator: input.keepSimulator,
+              onRemoteLockWritten: (target) =>
+                Effect.sync(() => {
+                  adoptRemoteLockTarget = target;
+                }),
+            });
+          }).pipe(
+            Effect.onExit((exit) => {
+              if (Exit.isSuccess(exit) || !Exit.hasInterrupts(exit)) return Effect.void;
+              const errOpt = Cause.findErrorOption(exit.cause);
+              const errMsg = Option.isSome(errOpt) && errOpt.value instanceof Fault
+                ? errOpt.value.message
+                : "rotation-adoption-registration-interrupted";
+              return Effect.ignore(
+                quarantineAndAdvanceFailedSlot({
+                  groupId: curGroup.groupId,
+                  requestId,
+                  candidateSlot,
+                  errorMessage: errMsg,
+                  lastErrorTag: `crash-recovery:adopt-interrupted:${adopted.agentId}`,
+                  remoteLockTarget: adoptRemoteLockTarget,
+                }),
+              );
+            }),
+          ),
         );
         if (regRes._tag === "Failure") {
-          if (isPermanentRemoteLockRejection(regRes.failure)) {
-            yield* poolStore.upsertSlot({
-              ...candidateSlot,
-              state: "ARCHIVE_PENDING",
-              lastError: regRes.failure.message,
-            });
-            const archRes = yield* Effect.result(operations.archiveAgent(adopted.agentId));
-            if (archRes._tag === "Success") {
-              yield* poolStore.markArchivedByAgent(adopted.agentId, yield* Clock.currentTimeMillis);
-            }
-            curGroup = yield* poolStore.advanceRotationAttemptAndClearReservation({
-              groupId: curGroup.groupId,
-              clearRequestId: requestId,
-              lastError: `crash-recovery:permanent-lock-reject:${adopted.agentId}`,
-            });
+          const retryableReject = isPermanentRemoteLockRejection(regRes.failure);
+          curGroup = yield* quarantineAndAdvanceFailedSlot({
+            groupId: curGroup.groupId,
+            requestId,
+            candidateSlot,
+            errorMessage: regRes.failure.message,
+            lastErrorTag: retryableReject
+              ? `crash-recovery:permanent-lock-reject:${adopted.agentId}`
+              : `crash-recovery:adopt-registration-failed:${adopted.agentId}`,
+            remoteLockTarget: adoptRemoteLockTarget,
+          });
+          if (retryableReject) {
             continue;
           }
           return yield* Effect.fail(regRes.failure);
@@ -583,53 +689,62 @@ function spawnOrAdoptNextGenerationSlot(input: {
 
       const up = upRes.success;
       if (!up.host || !up.agentId) {
+        if (up.agentId) {
+          const missingHostNowMs = yield* Clock.currentTimeMillis;
+          const missingHostMeta = inferPlatformFromEnvOrUser(curGroup.envName, up.sshUser);
+          const missingHostSlotId = yield* poolStore.allocateSlotId(up.agentId);
+          const missingMsg = `Cold-launched rotation VM "${up.agentId}" did not establish a Tailscale SSH address.`;
+          curGroup = yield* quarantineAndAdvanceFailedSlot({
+            groupId: curGroup.groupId,
+            requestId,
+            candidateSlot: {
+              slotId: missingHostSlotId,
+              agentId: up.agentId,
+              vmName: reservedVmName,
+              envName: curGroup.envName,
+              quotaLane: curGroup.quotaLane,
+              platform: missingHostMeta.platform,
+              hibernateSemantics: missingHostMeta.hibernateSemantics,
+              state: "ARCHIVE_PENDING",
+              sshUser: up.sshUser === "lume" ? "lume" : missingHostMeta.sshUser,
+              ephemeralRoot: missingHostMeta.ephemeralRoot,
+              reposRoot: missingHostMeta.reposRoot,
+              syncDriver: up.syncDriver ?? "rsync",
+              epochStartedAtMs: missingHostNowMs,
+              updatedAt: formatIsoTimestamp(missingHostNowMs),
+            },
+            errorMessage: missingMsg,
+            lastErrorTag: `crash-recovery:missing-host:${up.agentId}`,
+          });
+        } else {
+          yield* poolStore.clearColdReservation(requestId, true);
+        }
         return yield* Effect.fail(new Fault({
           code: "POOL_WAKE_FAILED",
           message: `Cold-launched rotation VM "${up.agentId ?? "unknown"}" did not establish a Tailscale SSH address.`,
         }));
       }
+      const coldAgentId = up.agentId;
+      const coldHost = up.host;
 
       const regNowMs = yield* Clock.currentTimeMillis;
       const meta = inferPlatformFromEnvOrUser(curGroup.envName, up.sshUser);
       const confirmedSyncDriver = up.syncDriver ?? "rsync";
-      const slotId = `slot-${up.agentId.slice(3, 11)}`;
+      const slotId = yield* poolStore.allocateSlotId(coldAgentId);
       const coldSshUser = up.sshUser === "lume" ? "lume" : meta.sshUser;
       const expIso = formatIsoTimestamp(regNowMs + input.ttlSeconds * 1000);
-      const rawDesc = assertZeroKeyDescriptor({
-        schema: "cursor-use.pool.descriptor.v1",
-        slotId,
-        agentId: up.agentId,
-        requestId,
-        leaseId: deterministicLeaseId,
-        envName: curGroup.envName,
-        quotaLane: curGroup.quotaLane,
-        platform: meta.platform,
-        hibernateSemantics: meta.hibernateSemantics,
-        sshUser: coldSshUser,
-        tailscaleHost: up.host,
-        host: up.host,
-        ...(up.hostname ? { dnsName: up.hostname } : {}),
-        ephemeralRoot: meta.ephemeralRoot,
-        reposRoot: meta.reposRoot,
-        workDir: resolvePoolRemoteWorkDir(meta.platform, coldSshUser, input.affinity),
-        expiresAt: expIso,
-        leaseExpiresAt: expIso,
-        syncDriver: confirmedSyncDriver,
-        selfCompute: false,
-        preempted: false,
-      });
 
       // Crash Boundary 3: write remote .lock FIRST over SSH, then commit pool_slots + pool_leases
       const coldCandidateSlot: PoolSlotRecord = {
         slotId,
-        agentId: up.agentId,
+        agentId: coldAgentId,
         vmName: reservedVmName,
         envName: curGroup.envName,
         quotaLane: curGroup.quotaLane,
         platform: meta.platform,
         hibernateSemantics: meta.hibernateSemantics,
         state: "LEASED",
-        host: up.host,
+        host: coldHost,
         ...(up.hostname ? { dnsName: up.hostname } : {}),
         sshUser: coldSshUser,
         ephemeralRoot: meta.ephemeralRoot,
@@ -640,38 +755,85 @@ function spawnOrAdoptNextGenerationSlot(input: {
         lastProbedAtMs: regNowMs,
         updatedAt: formatIsoTimestamp(regNowMs),
       };
+      let coldRemoteLockTarget: { readonly leaseId: string; readonly host: string; readonly sshUser: string } | undefined;
       const coldRegRes = yield* Effect.result(
-        acquireRemoteLockAndRegisterColdSlotLease({
-          slot: coldCandidateSlot,
-          requestId,
-          leaseId: deterministicLeaseId,
-          quotaLane: curGroup.quotaLane,
-          ownerId: input.ownerId,
-          priority: input.priority,
-          ttlSeconds: input.ttlSeconds,
-          keepWarmSeconds: input.keepWarmSeconds,
-          descriptor: rawDesc,
-          affinityKey: input.affinity,
-          purpose: input.purpose,
-          keepSimulator: input.keepSimulator,
-        }),
+        Effect.gen(function* () {
+          const rawDesc = yield* operations.validate(() =>
+            assertZeroKeyDescriptor({
+              schema: "cursor-use.pool.descriptor.v1",
+              slotId,
+              agentId: coldAgentId,
+              requestId,
+              leaseId: deterministicLeaseId,
+              envName: curGroup.envName,
+              quotaLane: curGroup.quotaLane,
+              platform: meta.platform,
+              hibernateSemantics: meta.hibernateSemantics,
+              sshUser: coldSshUser,
+              tailscaleHost: coldHost,
+              host: coldHost,
+              ...(up.hostname ? { dnsName: up.hostname } : {}),
+              ephemeralRoot: meta.ephemeralRoot,
+              reposRoot: meta.reposRoot,
+              workDir: resolvePoolRemoteWorkDir(meta.platform, coldSshUser, input.affinity),
+              expiresAt: expIso,
+              leaseExpiresAt: expIso,
+              syncDriver: confirmedSyncDriver,
+              selfCompute: false,
+              preempted: false,
+            }),
+          );
+          return yield* acquireRemoteLockAndRegisterColdSlotLease({
+            slot: coldCandidateSlot,
+            requestId,
+            leaseId: deterministicLeaseId,
+            quotaLane: curGroup.quotaLane,
+            ownerId: input.ownerId,
+            priority: input.priority,
+            ttlSeconds: input.ttlSeconds,
+            keepWarmSeconds: input.keepWarmSeconds,
+            descriptor: rawDesc,
+            affinityKey: input.affinity,
+            purpose: input.purpose,
+            keepSimulator: input.keepSimulator,
+            onRemoteLockWritten: (target) =>
+              Effect.sync(() => {
+                coldRemoteLockTarget = target;
+              }),
+          });
+        }).pipe(
+          Effect.onExit((exit) => {
+            if (Exit.isSuccess(exit) || !Exit.hasInterrupts(exit)) return Effect.void;
+            const errOpt = Cause.findErrorOption(exit.cause);
+            const errMsg = Option.isSome(errOpt) && errOpt.value instanceof Fault
+              ? errOpt.value.message
+              : "rotation-cold-registration-interrupted";
+            return Effect.ignore(
+              quarantineAndAdvanceFailedSlot({
+                groupId: curGroup.groupId,
+                requestId,
+                candidateSlot: coldCandidateSlot,
+                errorMessage: errMsg,
+                lastErrorTag: `crash-recovery:cold-interrupted:${coldAgentId}`,
+                remoteLockTarget: coldRemoteLockTarget,
+              }),
+            );
+          }),
+        ),
       );
       if (coldRegRes._tag === "Failure") {
-        if (isPermanentRemoteLockRejection(coldRegRes.failure)) {
-          yield* poolStore.upsertSlot({
-            ...coldCandidateSlot,
-            state: "ARCHIVE_PENDING",
-            lastError: coldRegRes.failure.message,
-          });
-          const archRes = yield* Effect.result(operations.archiveAgent(up.agentId));
-          if (archRes._tag === "Success") {
-            yield* poolStore.markArchivedByAgent(up.agentId, yield* Clock.currentTimeMillis);
-          }
-          curGroup = yield* poolStore.advanceRotationAttemptAndClearReservation({
-            groupId: curGroup.groupId,
-            clearRequestId: requestId,
-            lastError: `crash-recovery:permanent-lock-reject:${up.agentId}`,
-          });
+        const retryableReject = isPermanentRemoteLockRejection(coldRegRes.failure);
+        curGroup = yield* quarantineAndAdvanceFailedSlot({
+          groupId: curGroup.groupId,
+          requestId,
+          candidateSlot: coldCandidateSlot,
+          errorMessage: coldRegRes.failure.message,
+          lastErrorTag: retryableReject
+            ? `crash-recovery:permanent-lock-reject:${coldAgentId}`
+            : `crash-recovery:cold-registration-failed:${coldAgentId}`,
+          remoteLockTarget: coldRemoteLockTarget,
+        });
+        if (retryableReject) {
           continue;
         }
         return yield* Effect.fail(coldRegRes.failure);
