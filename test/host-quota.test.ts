@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Option } from "effect";
@@ -814,4 +814,211 @@ describe("AH-1968 dual-lane host quota single deduction point & SQLite WAL concu
     },
     20_000,
   );
+
+  test("AH-1967 R1 regressions: [P0-2] cross-language lease JSON formats/release flags/invalidExpiry, [P1-2] O_NOFOLLOW/regular-file/size guards, [P2-2] B_other eco preemption, and [P2-3] 0o600 lockfile mode", async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "cu-ah1967-r1-hq-"));
+    try {
+      const nowMs = 1_800_000_000_000;
+      const quotaDir = join(sandbox, "quota");
+      mkdirSync(quotaDir, { recursive: true });
+      const lockPath = join(quotaDir, "host-quota.lock");
+      const leasesPath = join(quotaDir, "host-quota-leases.json");
+
+      // [P2-3]: Lockfile created with mode 0o600, and pre-existing 0o644 lockfile tightened to 0o600
+      withHostQuotaLock({ CURSOR_USE_HOST_QUOTA_LOCK: lockPath }, () => undefined);
+      expect(statSync(lockPath).mode & 0o777).toBe(0o600);
+      chmodSync(lockPath, 0o644);
+      expect(statSync(lockPath).mode & 0o777).toBe(0o644);
+      withHostQuotaLock({ CURSOR_USE_HOST_QUOTA_LOCK: lockPath }, () => undefined);
+      expect(statSync(lockPath).mode & 0o777).toBe(0o600);
+
+      // [P0-2] (1): Root `{"items": [...]}` format recognized in both production and isolated modes
+      writeFileSync(
+        leasesPath,
+        JSON.stringify({
+          items: [
+            { id: "gate-items-1", slots: 8, standardCap: 5, storageCap: 3, expiresAtMs: nowMs + 600_000 },
+          ],
+        }),
+      );
+      const parsedItemsProd = parseHostQuotaLeases(
+        readHostQuotaEnv({ CURSOR_USE_HOST_QUOTA_LEASES: leasesPath }),
+        nowMs,
+      );
+      expect(parsedItemsProd.otherReservedSlots).toBe(8);
+      const parsedItemsIso = parseHostQuotaLeases(
+        readHostQuotaEnv({
+          CURSOR_USE_HOST_QUOTA_LEASES: leasesPath,
+          CURSOR_USE_HOST_QUOTA_LEASE_ID: "gate-items-1",
+        }),
+        nowMs,
+      );
+      expect(parsedItemsIso.myLease?.slots).toBe(8);
+      expect(parsedItemsIso.otherReservedSlots).toBe(0);
+
+      // [P0-2] (1b): Single-lease root object with `id` or anonymous `slots`
+      writeFileSync(
+        leasesPath,
+        JSON.stringify({ id: "single-root-id", slots: 7, standardCap: 4, storageCap: 3, expiresAtMs: nowMs + 600_000 }),
+      );
+      expect(
+        parseHostQuotaLeases(readHostQuotaEnv({ CURSOR_USE_HOST_QUOTA_LEASES: leasesPath }), nowMs).otherReservedSlots,
+      ).toBe(7);
+      writeFileSync(
+        leasesPath,
+        JSON.stringify({ slots: 6, expiresAtMs: nowMs + 600_000 }),
+      );
+      expect(
+        parseHostQuotaLeases(readHostQuotaEnv({ CURSOR_USE_HOST_QUOTA_LEASES: leasesPath }), nowMs).otherReservedSlots,
+      ).toBe(6);
+
+      // [P0-2] (2): `released / revoked / releasedAtMs / released_at_ms` excluded from B_other and fail-closed if matching LEASE_ID
+      writeFileSync(
+        leasesPath,
+        JSON.stringify({
+          items: [
+            { id: "rel-bool", slots: 4, released: true, expiresAtMs: nowMs + 600_000 },
+            { id: "rev-bool", slots: 4, revoked: true, expiresAtMs: nowMs + 600_000 },
+            { id: "rel-camel", slots: 4, releasedAtMs: nowMs - 10, expiresAtMs: nowMs + 600_000 },
+            { id: "rel-snake", slots: 4, released_at_ms: nowMs - 10 },
+            { id: "still-live", slots: 3, released: false, revoked: false, releasedAtMs: null, expiresAtMs: nowMs + 600_000 },
+          ],
+        }),
+      );
+      expect(
+        parseHostQuotaLeases(readHostQuotaEnv({ CURSOR_USE_HOST_QUOTA_LEASES: leasesPath }), nowMs).otherReservedSlots,
+      ).toBe(3);
+      for (const releasedId of ["rel-bool", "rev-bool", "rel-camel", "rel-snake"]) {
+        expect(() =>
+          parseHostQuotaLeases(
+            readHostQuotaEnv({
+              CURSOR_USE_HOST_QUOTA_LEASES: leasesPath,
+              CURSOR_USE_HOST_QUOTA_LEASE_ID: releasedId,
+            }),
+            nowMs,
+          ),
+        ).toThrow(/released or revoked/);
+      }
+
+      // [P0-2] (3): Production mode (`leaseId === ""`) fails closed on `invalidExpiry` instead of skipping B_other
+      writeFileSync(
+        leasesPath,
+        JSON.stringify({
+          leases: [{ leaseId: "corrupt-exp", slots: 8, expiresAt: "not-a-timestamp" }],
+        }),
+      );
+      expect(() =>
+        parseHostQuotaLeases(
+          readHostQuotaEnv({ CURSOR_USE_HOST_QUOTA_LEASES: leasesPath, CURSOR_USE_HOST_QUOTA_LEASE_ID: "" }),
+          nowMs,
+        ),
+      ).toThrow(/invalid expiry timestamp/i);
+
+      // [P1-2]: Symlink file, symlink parent directory, non-regular directory, and >= 262144-byte file all fail closed
+      writeFileSync(leasesPath, JSON.stringify({ leases: [] }));
+      const symFile = join(sandbox, "sym-leases.json");
+      symlinkSync(leasesPath, symFile);
+      expect(() =>
+        parseHostQuotaLeases(readHostQuotaEnv({ CURSOR_USE_HOST_QUOTA_LEASES: symFile }), nowMs),
+      ).toThrow(/symlink|fail-closed/i);
+
+      const symParent = join(sandbox, "sym-parent");
+      symlinkSync(quotaDir, symParent);
+      expect(() =>
+        parseHostQuotaLeases(
+          readHostQuotaEnv({ CURSOR_USE_HOST_QUOTA_LEASES: join(symParent, "host-quota-leases.json") }),
+          nowMs,
+        ),
+      ).toThrow(/symlink/);
+
+      const dirAsLeases = join(sandbox, "dir-leases.json");
+      mkdirSync(dirAsLeases, { recursive: true });
+      expect(() =>
+        parseHostQuotaLeases(readHostQuotaEnv({ CURSOR_USE_HOST_QUOTA_LEASES: dirAsLeases }), nowMs),
+      ).toThrow(/regular file|fail-closed/i);
+
+      const oversizedPath = join(quotaDir, "oversized-leases.json");
+      writeFileSync(oversizedPath, `{"pad":"${"x".repeat(262_200)}"}`);
+      expect(() =>
+        parseHostQuotaLeases(readHostQuotaEnv({ CURSOR_USE_HOST_QUOTA_LEASES: oversizedPath }), nowMs),
+      ).toThrow(/exceeds|262144|fail-closed/i);
+
+      // [P2-2]: Production mode (`LEASE_ID === ""`, `B_other = 8`) with 10 active `eco` standard leases and 0 idle warm slots
+      // -> high-priority `claimWarmSlots` deducts `B_other` (effective cap 18 - 8 = 10 -> laneDeficit = 1) and marks oldest eco lease `preempted = 1`!
+      writeFileSync(
+        leasesPath,
+        JSON.stringify({
+          items: [{ id: "gate-hold-8", slots: 8, standardCap: 5, storageCap: 3, expiresAtMs: nowMs + 600_000 }],
+        }),
+      );
+      const prodEnv = {
+        CURSOR_USE_HOST_QUOTA_LOCK: lockPath,
+        CURSOR_USE_HOST_QUOTA_LEASES: leasesPath,
+        CURSOR_USE_HOST_QUOTA_LEASE_ID: "",
+      };
+      const preemptStore = makePoolStore(join(sandbox, "preempt-state"));
+      for (let i = 0; i < 10; i += 1) {
+        await Effect.runPromise(
+          preemptStore.upsertSlot({
+            slotId: `slot-eco-${i}`,
+            agentId: `bc-eco0000${i}-1111-2222-3333-444444444444`,
+            vmName: `pool-eco-${i}`,
+            envName: "env-linux",
+            quotaLane: "standard",
+            platform: "linux",
+            hibernateSemantics: "ram_and_disk",
+            state: "HOT_IDLE",
+            host: `100.64.9.${10 + i}`,
+            sshUser: "ubuntu",
+            ephemeralRoot: "/dev/shm/cursor-slot",
+            reposRoot: "/workspace",
+            syncDriver: "rsync",
+            vmLeaseExpiresAtMs: nowMs + 900_000,
+            lastProbedAtMs: nowMs,
+            updatedAt: new Date(nowMs).toISOString(),
+          }),
+        );
+      }
+      const ecoClaim = await Effect.runPromise(
+        preemptStore.claimWarmSlots({
+          envName: "env-linux",
+          quotaLane: "standard",
+          count: 10,
+          requestIdPrefix: "eco-fill",
+          ownerId: "eco-batch",
+          priority: "eco",
+          ttlSeconds: 600,
+          keepWarmSeconds: 900,
+          maxActiveVms: 18,
+          hostQuotaEnv: prodEnv,
+          nowMs,
+        }),
+      );
+      expect(ecoClaim.claimed).toHaveLength(10);
+
+      const highPreempt = await Effect.runPromise(
+        preemptStore.claimWarmSlots({
+          envName: "env-linux",
+          quotaLane: "standard",
+          count: 1,
+          requestIdPrefix: "high-urgent",
+          ownerId: "high-caller",
+          priority: "high",
+          ttlSeconds: 600,
+          keepWarmSeconds: 900,
+          maxActiveVms: 18,
+          hostQuotaEnv: prodEnv,
+          nowMs: nowMs + 1_000,
+        }),
+      );
+      expect(highPreempt.claimed).toHaveLength(0);
+      expect(highPreempt.preemptedLeaseIds).toHaveLength(1);
+      const oldestPreempted = await Effect.runPromise(
+        preemptStore.findLeaseById(highPreempt.preemptedLeaseIds[0]!),
+      );
+      expect(oldestPreempted?.preempted).toBe(true);
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
 });

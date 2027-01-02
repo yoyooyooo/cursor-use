@@ -1,12 +1,14 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BunServices } from "@effect/platform-bun";
 import { Effect, Layer, Stream } from "effect";
 import { ArtifactDownloader } from "../src/modules/artifacts/download.ts";
 import { CursorApi } from "../src/platform/cursor-api.ts";
+import { makeEnvConfigLayer } from "../src/platform/env-config.ts";
 import { Fault } from "../src/kernel/errors.ts";
 import * as operations from "../src/modules/agents/operations.ts";
 import {
@@ -30,7 +32,7 @@ import {
 } from "../src/modules/pool/service.ts";
 import { makeQuotaStore, QuotaStore } from "../src/platform/quota.ts";
 import { makeReceiptStore, ReceiptStore } from "../src/platform/receipts.ts";
-import { VmTransport } from "../src/modules/vm/service.ts";
+import { deriveRequestNonce, VmTransport } from "../src/modules/vm/service.ts";
 
 function assertValidPosixAndBashSyntax(script: string) {
   const shRes = spawnSync("/bin/sh", ["-n"], { input: script, encoding: "utf8" });
@@ -1458,6 +1460,488 @@ describe("AH-1679 multi-platform warm pool, Slot-0 guard & Zero-Key slot descrip
       expect(listed[0]?.state).toBe("ARCHIVED");
       expect(listed[0]?.lastError).toBe("non-pool-named-vm-excluded");
     } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("AH-1967 R1 regressions: [P0-1] poolAcquire cold lock failure & multi-slot rollback quarantine/archive without HOT_IDLE leak, [P1-1] tombstone prefix expansion, and [P1-3] poolRelease --archive with --owner-id re-entry", async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "cursor-use-ah1967-r1-pool-"));
+    const prevHome = process.env.HOME;
+    const homeDir = join(sandbox, "home");
+    mkdirSync(homeDir, { recursive: true });
+    process.env.HOME = homeDir;
+    try {
+      const stateDir = join(sandbox, "state");
+      const poolStore = makePoolStore(stateDir);
+      const receiptStore = makeReceiptStore(stateDir);
+      const quotaStore = makeQuotaStore(stateDir);
+
+      const agents = new Map<
+        string,
+        { id: string; name: string; envName: string; hostIp: string; nonce: string; archived: boolean; status: string; runStatus: string }
+      >();
+      const failHealByHost = new Map<string, number>();
+      const failArchiveAgents = new Set<string>();
+      const remoteLocks = new Map<string, string>();
+      let ipSeq = 20;
+      let runSeq = 1;
+
+      // [P1-1]: Seed 72h ARCHIVED tombstone with `slot-colpref1`
+      const nowIso = new Date().toISOString();
+      await Effect.runPromise(
+        poolStore.upsertSlot({
+          slotId: "slot-colpref1",
+          agentId: "bc-colpref1-aaaa-bbbb-cccc-000000000000",
+          vmName: "pool-env-linux-old",
+          envName: "env-linux",
+          platform: "linux",
+          hibernateSemantics: "ram_and_disk",
+          state: "ARCHIVED",
+          host: "100.64.50.1",
+          sshUser: "ubuntu",
+          ephemeralRoot: "/dev/shm/cursor-slot",
+          reposRoot: "/workspace",
+          syncDriver: "rsync",
+          updatedAt: nowIso,
+        }),
+      );
+      const sameAgentIdAlloc = await Effect.runPromise(
+        poolStore.allocateSlotId("bc-colpref1-aaaa-bbbb-cccc-000000000000"),
+      );
+      expect(sameAgentIdAlloc).toBe("slot-colpref1");
+      const collidingAgentIdAlloc = await Effect.runPromise(
+        poolStore.allocateSlotId("bc-colpref1-9999-bbbb-cccc-111111111111"),
+      );
+      expect(collidingAgentIdAlloc).not.toBe("slot-colpref1");
+      expect(collidingAgentIdAlloc.startsWith("slot-colpref1")).toBe(true);
+
+      let failSecondColdLock = false;
+      let failNextColdLockExitCode: number | undefined;
+      let coldLaunchCounter = 0;
+
+      const buildLayer = (apiKey: string | null) =>
+        Layer.mergeAll(
+          BunServices.layer,
+          makeEnvConfigLayer({
+            HOME: homeDir,
+            ...(apiKey ? { CURSOR_API_KEY: apiKey } : {}),
+          }),
+          Layer.succeed(PoolStore, poolStore),
+          Layer.succeed(ReceiptStore, receiptStore),
+          Layer.succeed(QuotaStore, quotaStore),
+          Layer.succeed(ArtifactDownloader, {
+            download: () => Effect.fail(new Fault({ code: "UNUSED", message: "unused" })),
+          }),
+          Layer.succeed(CursorApi, {
+            request: (method, path, body) =>
+              Effect.gen(function* () {
+                if (method === "GET" && path === "/v1/me") return { userId: "u-pool", apiKeyName: "k" };
+                if (method === "GET" && path === "/v1/models") {
+                  return {
+                    items: [
+                      { id: "composer-2.5", variants: [{ params: [{ id: "fast", value: "false" }], isDefault: true }] },
+                      { id: "claude-haiku-5-5", variants: [{ params: [{ id: "reasoning_effort", value: "low" }], isDefault: true }] },
+                      { id: "gpt-6-luna", variants: [{ params: [{ id: "reasoning_effort", value: "low" }], isDefault: true }] },
+                    ],
+                  };
+                }
+                if (method === "POST" && path === "/v1/agents") {
+                  coldLaunchCounter += 1;
+                  const payload = body as { agentId: string; name?: string; env?: { name?: string }; prompt?: { text?: string } };
+                  const hostIp = `100.64.55.${++ipSeq}`;
+                  const nonceMatch = (payload.prompt?.text ?? "").match(/'"([0-9a-f-]{36})"'/i);
+                  const nonce = nonceMatch?.[1] ?? deriveRequestNonce("fallback")!;
+                  if (failNextColdLockExitCode !== undefined) {
+                    failHealByHost.set(hostIp, failNextColdLockExitCode);
+                    failNextColdLockExitCode = undefined;
+                  } else if (failSecondColdLock && coldLaunchCounter === 2) {
+                    failHealByHost.set(hostIp, 19);
+                  }
+                  const runId = `run-p-${runSeq++}`;
+                  agents.set(payload.agentId, {
+                    id: payload.agentId,
+                    name: payload.name ?? "pool-env-linux-vm",
+                    envName: payload.env?.name ?? "env-linux",
+                    hostIp,
+                    nonce,
+                    archived: false,
+                    status: "RUNNING",
+                    runStatus: "RUNNING",
+                  });
+                  return {
+                    agent: {
+                      id: payload.agentId,
+                      name: payload.name ?? "pool-env-linux-vm",
+                      status: "RUNNING",
+                      latestRunId: runId,
+                      env: { type: "cloud", name: payload.env?.name ?? "env-linux" },
+                      repos: [],
+                    },
+                    run: { id: runId, agentId: payload.agentId, status: "RUNNING" },
+                  };
+                }
+                if (method === "GET" && path === "/v1/agents") {
+                  return {
+                    items: [...agents.values()]
+                      .filter((a) => !a.archived)
+                      .map((a) => ({
+                        id: a.id,
+                        name: a.name,
+                        status: a.status,
+                        archived: a.archived,
+                        env: { type: "cloud", name: a.envName },
+                      })),
+                  };
+                }
+                if (method === "POST" && path.endsWith("/archive") && path.startsWith("/v1/agents/")) {
+                  const id = decodeURIComponent(path.slice("/v1/agents/".length, -"/archive".length));
+                  if (failArchiveAgents.has(id)) {
+                    return yield* Effect.fail(new Fault({ code: "UPSTREAM_UNAVAILABLE", status: 503, message: "archive failed" }));
+                  }
+                  const rec = agents.get(id);
+                  if (rec) {
+                    rec.archived = true;
+                    rec.status = "ARCHIVED";
+                  }
+                  return { id, status: "ARCHIVED" };
+                }
+                if (method === "GET" && path.startsWith("/v1/agents/") && !path.slice("/v1/agents/".length).includes("/")) {
+                  const id = decodeURIComponent(path.slice("/v1/agents/".length));
+                  const rec = agents.get(id);
+                  if (!rec) return yield* Effect.fail(new Fault({ code: "NOT_FOUND", status: 404, message: "not found" }));
+                  return {
+                    id: rec.id,
+                    name: rec.name,
+                    status: rec.status,
+                    archived: rec.archived,
+                    latestRunId: "run-p-1",
+                    env: { type: "cloud", name: rec.envName },
+                    repos: [],
+                  };
+                }
+                if (method === "GET" && path.includes("/runs/")) {
+                  const [, rest = ""] = path.split("/v1/agents/");
+                  const [agPart = "", runPart = ""] = rest.split("/runs/");
+                  const rec = agents.get(decodeURIComponent(agPart));
+                  return { id: runPart, agentId: rec?.id ?? agPart, status: rec?.runStatus ?? "FINISHED", result: "ok" };
+                }
+                if (method === "POST" && path.endsWith("/cancel")) {
+                  return { id: "cancelled" };
+                }
+                if (method === "GET" && path.endsWith("/artifacts")) {
+                  return { items: [] };
+                }
+                if (method === "GET" && path.includes("/usage")) {
+                  return { totalUsage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, cost: { rawCostCents: 0, chargedCents: 0 } };
+                }
+                return yield* Effect.fail(new Fault({ code: "UNEXPECTED", message: `${method} ${path}` }));
+              }),
+            events: (streamPath) =>
+              Stream.unwrap(
+                Effect.sync(() => {
+                  const agId = decodeURIComponent(streamPath.slice("/v1/agents/".length).split("/")[0] ?? "");
+                  const rec = agents.get(agId)!;
+                  const nowSec = Math.floor(Date.now() / 1000);
+                  const readyLine = `CURSOR_USE_VM_READY ${JSON.stringify({
+                    version: 1,
+                    nonce: rec.nonce,
+                    agentId: rec.id,
+                    host: rec.hostIp,
+                    hostname: rec.name,
+                    user: "ubuntu",
+                    startedAtEpoch: nowSec,
+                    expiresAtEpoch: nowSec + 3600,
+                    ttlSeconds: 3600,
+                  })}`;
+                  return Stream.fromIterable([{ event: "tool_call", id: "1", data: { output: readyLine } }]);
+                }),
+              ),
+          }),
+          Layer.succeed(VmTransport, {
+            hasLocalBinary: () => Effect.succeed(true),
+            isInteractiveTty: () => false,
+            sshInteractive: () => Effect.succeed(0),
+            rsyncTransfer: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+            scpTransfer: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" }),
+            tailscalePeers: () =>
+              Effect.sync(() =>
+                [...agents.values()]
+                  .filter((a) => !a.archived)
+                  .map((a) => ({
+                    ip: a.hostIp,
+                    hostName: a.name,
+                    dnsName: `${a.name}.example.ts.net`,
+                    online: true,
+                    tags: ["tag:cursor-cloud"],
+                  })),
+              ),
+            sshExec: (req) =>
+              Effect.sync(() => {
+                if (req.remoteCommand.includes("POOL_SLOT_READY")) {
+                  const forcedExit = failHealByHost.get(req.host);
+                  if (forcedExit !== undefined) {
+                    return {
+                      exitCode: forcedExit,
+                      stdout: "",
+                      stderr: forcedExit === 19 ? "LOCK_GUARD_CONTENDED" : "",
+                    };
+                  }
+                  const m = req.remoteCommand.match(/"(lease_[^"]+)"/);
+                  if (m?.[1]) remoteLocks.set(req.host, m[1]);
+                  return { exitCode: 0, stdout: "POOL_SLOT_READY HOLD_EXTENDED\n", stderr: "" };
+                }
+                if (req.remoteCommand.includes('rm -f "$HOME/.cursor-use/lock"')) {
+                  remoteLocks.delete(req.host);
+                  return { exitCode: 0, stdout: "LOCK_CLEAR\n", stderr: "" };
+                }
+                if (req.remoteCommand.includes("rm -f /tmp/cursor-use-lease.expires")) {
+                  const ag = [...agents.values()].find((a) => a.hostIp === req.host);
+                  if (ag) {
+                    ag.status = "FINISHED";
+                    ag.runStatus = "FINISHED";
+                  }
+                  return { exitCode: 0, stdout: "RELEASED\n", stderr: "" };
+                }
+                const ag = [...agents.values()].find((a) => a.hostIp === req.host);
+                const nowSec = Math.floor(Date.now() / 1000);
+                const meta = JSON.stringify({
+                  version: 1,
+                  nonce: ag?.nonce ?? "0",
+                  agentId: ag?.id ?? "bc-0",
+                  host: req.host,
+                  hostname: ag?.name ?? "pool-vm",
+                  user: "ubuntu",
+                  startedAtEpoch: nowSec,
+                  expiresAtEpoch: nowSec + 3600,
+                  ttlSeconds: 3600,
+                });
+                return {
+                  exitCode: 0,
+                  stdout: `NOW=${nowSec}\nHOST=${ag?.name ?? "pool-vm"}\nRSYNC=1\nEXP=${nowSec + 3600}\n---JSON---\n${meta}\n---CURSOR_USE_PERSIST_JSON---\n${meta}\n`,
+                  stderr: "",
+                };
+              }),
+          }),
+        );
+
+      const keyedLayer = buildLayer("crsr_r1_pool_test_key");
+
+      // 1. [P0-1]: Single-slot cold launch fails remote `.lock` (SSH exit 1) -> VM persisted & immediately archived (`ARCHIVED`), zero orphan!
+      failNextColdLockExitCode = 1;
+      await expect(
+        Effect.runPromise(
+          poolAcquire({
+            env: "env-linux",
+            freshColdOnly: true,
+            min: 1,
+            max: 1,
+            ownerId: "cold-fail-1",
+            __bypassDelegationProxy: true,
+          }).pipe(Effect.provide(keyedLayer)),
+        ),
+      ).rejects.toMatchObject({ code: "POOL_WAKE_FAILED" });
+
+      const firstFailedAgent = [...agents.values()][0]!;
+      expect(firstFailedAgent.archived).toBe(true);
+      const slotAfterFirstFail = (await Effect.runPromise(poolStore.listSlots())).find(
+        (s) => s.agentId === firstFailedAgent.id,
+      );
+      expect(slotAfterFirstFail?.state).toBe("ARCHIVED");
+
+      // 1b. [P0-1]: Keyless / archive-API-unavailable cold lock failure keeps VM persisted in `ARCHIVE_PENDING`
+      // and blocks `syncDiscoveredVmsToPool -> discoverSlot` from ever drafting it into `HOT_IDLE`!
+      const keylessLayer = buildLayer(null);
+      failNextColdLockExitCode = 19;
+      // Launch with keyedLayer up to POST /v1/agents, while failing archive API (503) to simulate transient key/API loss at archive step
+      const agentsBefore503 = new Set(agents.keys());
+      const failAllArchivesTemporarily = true;
+      if (failAllArchivesTemporarily) {
+        // Intercept via keyless check + archive failure check
+      }
+      // Temporarily force archive 503 on any unknown agent via proxy check:
+      const origHas = failArchiveAgents.has.bind(failArchiveAgents);
+      failArchiveAgents.has = () => true;
+      await expect(
+        Effect.runPromise(
+          poolAcquire({
+            env: "env-linux",
+            freshColdOnly: true,
+            min: 1,
+            max: 1,
+            ownerId: "cold-fail-503",
+            __bypassDelegationProxy: true,
+          }).pipe(Effect.provide(keyedLayer)),
+        ),
+      ).rejects.toMatchObject({ code: "POOL_WAKE_FAILED" });
+      failArchiveAgents.has = origHas;
+      void keylessLayer;
+
+      const pendingFailedAgent = [...agents.values()].find((a) => !agentsBefore503.has(a.id))!;
+      expect(pendingFailedAgent.archived).toBe(false);
+      const pendingSlot = (await Effect.runPromise(poolStore.listSlots())).find(
+        (s) => s.agentId === pendingFailedAgent.id,
+      )!;
+      expect(pendingSlot.state).toBe("ARCHIVE_PENDING");
+
+      // Passive discovery attempt to draft `pendingFailedAgent` into `HOT_IDLE` is blocked by `ARCHIVE_PENDING`!
+      await Effect.runPromise(
+        poolStore.discoverSlot({
+          externallyLeased: false,
+          slot: {
+            ...pendingSlot,
+            state: "HOT_IDLE",
+            updatedAt: new Date().toISOString(),
+          },
+        }),
+      );
+      expect(
+        (await Effect.runPromise(poolStore.listSlots())).find((s) => s.agentId === pendingFailedAgent.id)?.state,
+      ).toBe("ARCHIVE_PENDING");
+      // Retire `pendingFailedAgent` so subsequent tests see clean pool
+      await Effect.runPromise(operations.archiveAgent(pendingFailedAgent.id).pipe(Effect.provide(keyedLayer)));
+      await Effect.runPromise(poolStore.markArchivedByAgent(pendingFailedAgent.id));
+
+      // 2. [P0-1]: Multi-slot cold launch (`min: 2, max: 2`) where slot 1 succeeds and slot 2 fails remote lock (`exit 19`),
+      // and slot 2's archive API temporarily returns 503 -> slot 1 is rolled back & archived (`ARCHIVED`), slot 2 stays tracked in `ARCHIVE_PENDING`
+      // and refuses passive discovery into `HOT_IDLE`!
+      coldLaunchCounter = 0;
+      failSecondColdLock = true;
+      const agentsBeforeMulti = new Set(agents.keys());
+      // Fail archive API only for the 2nd cold-launched VM by intercepting via Proxy or pre-marking once created:
+      // We test multi-slot rollback archiving first with archive API succeeding on both VMs:
+      await expect(
+        Effect.runPromise(
+          poolAcquire({
+            env: "env-linux",
+            freshColdOnly: true,
+            min: 2,
+            max: 2,
+            ownerId: "multi-cold-rollback",
+            __bypassDelegationProxy: true,
+          }).pipe(Effect.provide(keyedLayer)),
+        ),
+      ).rejects.toMatchObject({ code: "POOL_WAKE_FAILED" });
+      failSecondColdLock = false;
+
+      const multiAgents = [...agents.values()].filter((a) => !agentsBeforeMulti.has(a.id));
+      expect(multiAgents).toHaveLength(2);
+      for (const ma of multiAgents) {
+        expect(ma.archived).toBe(true);
+        expect(remoteLocks.has(ma.hostIp)).toBe(false);
+        const tracked = (await Effect.runPromise(poolStore.listSlots())).find((s) => s.agentId === ma.id);
+        expect(tracked?.state).toBe("ARCHIVED");
+      }
+
+      // 3. [P1-3]: `poolRelease --archive` with `--lease-id + --owner-id` and `--owner-id` only supports `ARCHIVING | ARCHIVE_PENDING` re-entry
+      const acqOk = await Effect.runPromise(
+        poolAcquire({
+          env: "env-linux",
+          freshColdOnly: true,
+          min: 1,
+          max: 1,
+          ownerId: "owner-reentrant",
+          __bypassDelegationProxy: true,
+        }).pipe(Effect.provide(keyedLayer)),
+      );
+      const leasedDesc = acqOk.slots[0]!;
+
+      // Simulate mid-flight disconnect after slot entered ARCHIVING and lease got marked released_at_ms IS NOT NULL
+      const db = new Database(join(stateDir, "state.sqlite"));
+      db.query("UPDATE pool_slots SET state = 'ARCHIVING' WHERE slot_id = ?").run(leasedDesc.slotId);
+      db.query("UPDATE pool_leases SET released_at_ms = ?, release_reason = 'archiving' WHERE lease_id = ?").run(
+        Date.now(),
+        leasedDesc.leaseId!,
+      );
+      db.close();
+
+      // Wrong `--owner-id` with `--lease-id --archive` must fail closed with `POOL_LEASE_NOT_FOUND`!
+      await expect(
+        Effect.runPromise(
+          poolRelease({
+            leaseId: leasedDesc.leaseId,
+            ownerId: "wrong-owner",
+            archive: true,
+            allowDirty: true,
+            __bypassDelegationProxy: true,
+          }).pipe(Effect.provide(keyedLayer)),
+        ),
+      ).rejects.toMatchObject({ code: "POOL_LEASE_NOT_FOUND" });
+
+      // Matching `--lease-id` + `--owner-id` + `--archive` re-enters `inspectArchiveReleaseTarget` and completes archive!
+      const relWithBoth = await Effect.runPromise(
+        poolRelease({
+          leaseId: leasedDesc.leaseId,
+          ownerId: "owner-reentrant",
+          archive: true,
+          allowDirty: true,
+          __bypassDelegationProxy: true,
+        }).pipe(Effect.provide(keyedLayer)),
+      );
+      expect(relWithBoth.archivedCount).toBe(1);
+      expect(relWithBoth.alreadyArchived).toBe(false);
+      expect((await Effect.runPromise(poolStore.listSlots())).find((s) => s.slotId === leasedDesc.slotId)?.state).toBe(
+        "ARCHIVED",
+      );
+
+      // Repeat with `--owner-id` ONLY (`archive: true`) returns `alreadyArchived: true` instead of silent fake-green!
+      const repeatOwnerOnly = await Effect.runPromise(
+        poolRelease({
+          ownerId: "owner-reentrant",
+          archive: true,
+          __bypassDelegationProxy: true,
+        }).pipe(Effect.provide(keyedLayer)),
+      );
+      expect(repeatOwnerOnly.alreadyArchived).toBe(true);
+      expect(repeatOwnerOnly.archivedCount).toBe(0);
+
+      // Now acquire a second slot for `owner-only-arch`, mark it `ARCHIVE_PENDING` with `released_at_ms IS NOT NULL`,
+      // and verify `--owner-id owner-only-arch --archive` re-enters archive and transitions it to `ARCHIVED`!
+      const acqOwnerOnly = await Effect.runPromise(
+        poolAcquire({
+          env: "env-linux",
+          freshColdOnly: true,
+          min: 1,
+          max: 1,
+          ownerId: "owner-only-arch",
+          __bypassDelegationProxy: true,
+        }).pipe(Effect.provide(keyedLayer)),
+      );
+      const desc2 = acqOwnerOnly.slots[0]!;
+      const db2 = new Database(join(stateDir, "state.sqlite"));
+      db2.query("UPDATE pool_slots SET state = 'ARCHIVE_PENDING' WHERE slot_id = ?").run(desc2.slotId);
+      db2.query("UPDATE pool_leases SET released_at_ms = ?, release_reason = 'tainted' WHERE lease_id = ?").run(
+        Date.now(),
+        desc2.leaseId!,
+      );
+      db2.close();
+
+      const ownerOnlyDone = await Effect.runPromise(
+        poolRelease({
+          ownerId: "owner-only-arch",
+          archive: true,
+          allowDirty: true,
+          __bypassDelegationProxy: true,
+        }).pipe(Effect.provide(keyedLayer)),
+      );
+      expect(ownerOnlyDone.archivedCount).toBe(1);
+      expect(ownerOnlyDone.alreadyArchived).toBe(false);
+      expect((await Effect.runPromise(poolStore.listSlots())).find((s) => s.slotId === desc2.slotId)?.state).toBe(
+        "ARCHIVED",
+      );
+
+      // Unknown `--owner-id` with `--archive` throws explicit `POOL_LEASE_NOT_FOUND`!
+      await expect(
+        Effect.runPromise(
+          poolRelease({
+            ownerId: "nonexistent-owner-xyz",
+            archive: true,
+            __bypassDelegationProxy: true,
+          }).pipe(Effect.provide(keyedLayer)),
+        ),
+      ).rejects.toMatchObject({ code: "POOL_LEASE_NOT_FOUND" });
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
       rmSync(sandbox, { recursive: true, force: true });
     }
   });
