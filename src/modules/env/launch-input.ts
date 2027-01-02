@@ -43,6 +43,7 @@ export type LaunchInput = {
   skipReviewerRequest?: boolean | undefined;
   mode?: string | undefined;
   requestId?: string | undefined;
+  exactFingerprint?: string | undefined;
 };
 
 const PROTECTED_BRANCHES = new Set(["main", "master", "trunk", "prod", "production"]);

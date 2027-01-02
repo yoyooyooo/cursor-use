@@ -235,12 +235,27 @@ export function deriveSubRequestId(requestId: string | undefined, suffix: string
   return `${requestId.slice(0, maxPrefix)}-${hash}-${cleanSuffix}`.slice(0, 128);
 }
 
+export function computeRotationLaunchFingerprint(input: {
+  readonly requestId: string;
+  readonly envName: string;
+  readonly vmName: string;
+}): string {
+  return createHash("sha256")
+    .update(JSON.stringify({
+      requestId: input.requestId,
+      envName: input.envName,
+      vmName: input.vmName,
+    }))
+    .digest("hex");
+}
+
 function newReceipt(input: {
   requestId?: string | undefined;
   operation: Receipt["operation"];
   account: string;
   agentId: string;
   fingerprintPayload: unknown;
+  exactFingerprint?: string | undefined;
   target?: string | undefined;
   environmentName?: string | undefined;
   baselineRunId?: string | undefined;
@@ -255,7 +270,7 @@ function newReceipt(input: {
     requestId,
     operation: input.operation,
     account: input.account,
-    fingerprint: createHash("sha256").update(JSON.stringify({
+    fingerprint: input.exactFingerprint ?? createHash("sha256").update(JSON.stringify({
       operation: input.operation,
       body: input.fingerprintPayload,
       ...(input.operation !== "launch" ? { agentId: input.agentId } : {}),
@@ -401,6 +416,7 @@ export const launch = Effect.fn("agents.launch")(function* (input: LaunchInput) 
       account: String(me.userId),
       agentId: `bc-${randomUUID()}`,
       fingerprintPayload,
+      exactFingerprint: input.exactFingerprint,
       target: input.env ?? input.pr ?? input.repo ?? (input.repos ? "multiple-repositories" : "scratch"),
       environmentName: input.env,
       scratch: input.scratch,

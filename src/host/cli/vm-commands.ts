@@ -548,9 +548,15 @@ export const vmCommand = Command.make("vm").pipe(
         allowDirty: booleanFlag("allow-dirty").pipe(
           Flag.withDescription("Proceed with VM teardown even if dirty/unpushed git worktrees are detected."),
         ),
-        waitTimeout: durationFlag("wait-timeout", { minSeconds: 1, maxSeconds: 3600 }).pipe(
+        waitTimeout: durationFlag("wait-timeout", { minSeconds: 5, maxSeconds: 1800 }).pipe(
           Flag.optional,
-          Flag.withDescription("Duration to wait for terminal run status (e.g. 35s, 2m; default 35s)."),
+          Flag.withDescription("Duration to wait for terminal run status (e.g. 35s, 30m; 5-1800s, default 35s)."),
+        ),
+        requireFinishedArtifacts: Flag.String("require-finished-artifacts").pipe(
+          Flag.atLeast(0),
+          Flag.withDescription(
+            "Require finalized non-zero `/opt/cursor/artifacts/<path>` S3 upload(s) before archiving (repeatable or comma-separated).",
+          ),
         ),
       },
       (args) =>
@@ -569,6 +575,14 @@ export const vmCommand = Command.make("vm").pipe(
             sshUser: optional(args.sshUser),
             tailscaleTag: optional(args.tailscaleTag),
             waitTimeoutSeconds: optional(args.waitTimeout),
+            ...(args.requireFinishedArtifacts.length > 0
+              ? {
+                  requireFinishedArtifacts: args.requireFinishedArtifacts
+                    .flatMap((entry) => entry.split(","))
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                }
+              : {}),
           }),
         ),
     ).pipe(
