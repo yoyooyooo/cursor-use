@@ -1,10 +1,12 @@
 #!/usr/bin/env bun
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -61,6 +63,77 @@ const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const MODELS_DIR = resolve(SCRIPT_DIR, "../models");
 
 const BASELINE_MODELS = ["StorageCutoverFencing", "PoolRotationQuota"] as const;
+
+export const PINNED_TLA2TOOLS_VERSION = "v1.8.0";
+export const PINNED_TLA2TOOLS_URL =
+  "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar";
+export const PINNED_TLA2TOOLS_SHA256 =
+  "31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c";
+
+function sha256OfFile(filePath: string): string {
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+function isUsableJavaBinary(candidate: string): boolean {
+  if (!existsSync(candidate)) {
+    return false;
+  }
+  const probe = Bun.spawnSync([candidate, "-version"], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return probe.exitCode === 0;
+}
+
+function downloadPinnedTla2ToolsJar(destPath: string): string {
+  const destDir = dirname(destPath);
+  mkdirSync(destDir, { recursive: true });
+  const tmpPath = join(destDir, `.tla2tools.${process.pid}.tmp.jar`);
+  rmSync(tmpPath, { force: true });
+
+  try {
+    const curlBin = Bun.which("curl");
+    if (!curlBin) {
+      throw new Error("curl is required to fetch pinned tla2tools.jar when not cached locally");
+    }
+    const res = Bun.spawnSync(
+      [
+        curlBin,
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--retry",
+        "3",
+        "--retry-delay",
+        "2",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "120",
+        "-o",
+        tmpPath,
+        PINNED_TLA2TOOLS_URL,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    if (res.exitCode !== 0 || !existsSync(tmpPath)) {
+      const stderr = new TextDecoder().decode(res.stderr).trim();
+      throw new Error(
+        `Failed to download pinned tla2tools.jar ${PINNED_TLA2TOOLS_VERSION} (exit ${res.exitCode}): ${stderr}`,
+      );
+    }
+    const actualSha = sha256OfFile(tmpPath);
+    if (actualSha !== PINNED_TLA2TOOLS_SHA256) {
+      throw new Error(
+        `SHA-256 mismatch for ${PINNED_TLA2TOOLS_URL}: expected ${PINNED_TLA2TOOLS_SHA256}, got ${actualSha}`,
+      );
+    }
+    renameSync(tmpPath, destPath);
+    return destPath;
+  } finally {
+    rmSync(tmpPath, { force: true });
+  }
+}
 
 export const DESTRUCTIVE_MUTATIONS: ReadonlyArray<{
   readonly id: string;
@@ -120,25 +193,41 @@ export const DESTRUCTIVE_MUTATIONS: ReadonlyArray<{
 ];
 
 export function resolveJavaBinary(env: NodeJS.ProcessEnv = process.env): string {
+  const javaHome = env.JAVA_HOME?.trim();
+  const homeDir = env.HOME?.trim() || homedir();
   const candidates = [
     env.JAVA_BIN,
+    javaHome ? join(javaHome, "bin", "java") : undefined,
     Bun.which("java") ?? undefined,
-    join(homedir(), ".local", "bin", "java"),
+    join(homeDir, ".local", "bin", "java"),
+    "/opt/homebrew/opt/openjdk@21/bin/java",
     "/opt/homebrew/opt/openjdk/bin/java",
+    "/usr/local/opt/openjdk@21/bin/java",
+    "/usr/local/opt/openjdk/bin/java",
     "/usr/bin/java",
   ];
   for (const candidate of candidates) {
-    if (candidate && existsSync(candidate)) {
+    if (candidate && isUsableJavaBinary(candidate)) {
       return candidate;
     }
   }
-  throw new Error("Unable to locate java binary via JAVA_BIN, PATH, or ~/.local/bin/java");
+  throw new Error("Unable to locate a working java runtime via JAVA_BIN, JAVA_HOME, PATH, or ~/.local/bin/java");
 }
 
 export function resolveTla2ToolsJar(env: NodeJS.ProcessEnv = process.env): string {
+  const explicitJar = env.TLA2TOOLS_JAR?.trim();
+  if (explicitJar) {
+    if (existsSync(explicitJar)) {
+      return explicitJar;
+    }
+    throw new Error(`TLA2TOOLS_JAR points to a missing file: ${explicitJar}`);
+  }
+  const homeDir = env.HOME?.trim() || homedir();
+  const xdgCache = env.XDG_CACHE_HOME?.trim();
+  const userCacheJar = join(xdgCache || join(homeDir, ".cache"), "tla2tools", "tla2tools.jar");
   const candidates = [
-    env.TLA2TOOLS_JAR,
-    join(homedir(), ".cache", "tla2tools", "tla2tools.jar"),
+    userCacheJar,
+    join(homeDir, ".cache", "tla2tools", "tla2tools.jar"),
     "/usr/local/share/tla2tools/tla2tools.jar",
   ];
   for (const candidate of candidates) {
@@ -146,7 +235,7 @@ export function resolveTla2ToolsJar(env: NodeJS.ProcessEnv = process.env): strin
       return candidate;
     }
   }
-  throw new Error("Unable to locate tla2tools.jar via TLA2TOOLS_JAR or ~/.cache/tla2tools/tla2tools.jar");
+  return downloadPinnedTla2ToolsJar(userCacheJar);
 }
 
 function parseTlcMetrics(output: string, modelName: string): {

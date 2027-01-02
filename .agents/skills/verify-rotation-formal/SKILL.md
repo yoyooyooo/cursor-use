@@ -34,7 +34,7 @@ The formal specification under `.agents/skills/verify-rotation-formal/models/` s
 
 ## Prerequisites
 
-The runner automatically locates `java` (`JAVA_BIN`, `PATH`, or `~/.local/bin/java`) and `tla2tools.jar` (`TLA2TOOLS_JAR` or `~/.cache/tla2tools/tla2tools.jar`). All TLC `-metadir` scratch directories and Graphviz `.dot` statecharts are materialized strictly under `/tmp/verify-rotation-formal-<pid>-*` and cleaned up on exit so the Git worktree stays clean.
+The runner automatically locates a working `java` runtime (`JAVA_BIN`, `JAVA_HOME/bin/java`, `PATH`, `~/.local/bin/java`, or standard OpenJDK paths) and `tla2tools.jar` (`TLA2TOOLS_JAR`, `$XDG_CACHE_HOME/tla2tools/tla2tools.jar`, `~/.cache/tla2tools/tla2tools.jar`, or `/usr/local/share/tla2tools/tla2tools.jar`). When `TLA2TOOLS_JAR` is unset and no cached JAR is present (such as on a clean CI runner), it downloads the pinned official release (`v1.8.0`) over HTTPS, verifies its SHA-256 digest (`31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c`) before atomically placing it into the user cache, and fails closed on network or checksum mismatch. All TLC `-metadir` scratch directories and Graphviz `.dot` statecharts are materialized strictly under `/tmp/verify-rotation-formal-<pid>-*` and cleaned up on exit so the Git worktree stays clean.
 
 ## Drive
 
